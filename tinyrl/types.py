@@ -5,8 +5,15 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
+from time import time_ns
 
-from tinyrl.control.accounting import Charge
+
+@dataclass
+class Charge:
+  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
+  busy_ms: int = 0
+  gpu_ms: float = 0.0
+
 
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
 Role = StrEnum("Role", "TRAINER SAMPLER")
@@ -14,7 +21,7 @@ Ev = StrEnum("Ev", "RUN_CREATED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
 RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")
 Op = StrEnum(
   "Op",
-  "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER LOAD_WEIGHTS DELETE_MODEL SAMPLE",
+  "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE",
 )
 TaskKind = StrEnum("TaskKind", "TRAIN SAMPLE PARK SAVE DROP STOP")
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
@@ -84,6 +91,7 @@ class Cmd:
   body: bytes
   cost: int = 1
   stability: dict[str, StabSlice] | None = None
+  custom_loss: dict | None = None
 
   @property
   def request_id(self) -> str:

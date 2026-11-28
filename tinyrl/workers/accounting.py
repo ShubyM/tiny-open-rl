@@ -1,14 +1,9 @@
 """GPU service shared equally by the model calls currently executing in a wave."""
 
-from dataclasses import dataclass, field
-from time import monotonic_ns, time_ns
+from dataclasses import dataclass
+from time import monotonic_ns
 
-
-@dataclass
-class Charge:
-  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
-  busy_ms: int = 0
-  gpu_ms: float = 0.0
+from tinyrl.types import Charge
 
 
 @dataclass

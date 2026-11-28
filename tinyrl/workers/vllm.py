@@ -16,13 +16,13 @@ import traceback
 import aiohttp
 import msgspec
 
-from tinyrl.control.process import launch, reap, target_pid
 from tinyrl.helpers import getenv
 from tinyrl.storage import models
 from tinyrl.storage.store import header
 from tinyrl.trace import span
 from tinyrl.types import MAX_LORAS, MAX_SEQS
 from tinyrl.workers import snapshot
+from tinyrl.workers.process import launch, reap, target_pid
 from tinyrl.workers.sampler import Out, Seq
 
 CUDAGRAPH_CONFIG = json.dumps({"cudagraph_capture_sizes": [1 << i for i in range(MAX_SEQS.bit_length())]})
@@ -239,14 +239,23 @@ class VLLM:
 
   async def sample(self, job: dict, name: str | None) -> Out:
     strs, ids = split_stop(job["stop"])
-    scored = job["prompt_logprobs"] or job["topk_prompt"] > 0
+    alt_k = int(job.get("prompt_alt_tokens_k") or 0)
+    scored = (
+      job["prompt_logprobs"] or job["topk_prompt"] > 0 or job.get("target_prompt_logprobs") is not None or alt_k > 0
+    )
+    prompt_k = max(
+      1,
+      job["topk_prompt"],
+      alt_k,
+      STABILITY_TOPK if (job.get("target_prompt_logprobs") is not None or alt_k > 0) else 0,
+    )
     req = {k: job[k] for k in ("prompt", "max_tokens", "temperature", "top_k", "top_p", "seed")} | {
       "model": name if self.lora and name else self.base,
       "n": job["num_samples"],
       "stop": strs,
       "stop_token_ids": ids,
       "logprobs": max(1, job["topk_sample"], STABILITY_TOPK if job.get("record_stability_info") else 0),
-      "prompt_logprobs": max(1, job["topk_prompt"]) if scored else None,
+      "prompt_logprobs": prompt_k if scored else None,
       "return_token_ids": True,
       "return_tokens_as_token_ids": True,  # so logprobs are keyed "token_id:<id>", not by text two tokens can share
     }

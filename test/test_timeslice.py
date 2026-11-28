@@ -4,7 +4,7 @@ import torch
 
 from test.helpers import tiny
 from test.test_api import proto_body
-from tinyrl.api import wire
+from tinyrl import wire
 from tinyrl.workers.model import Model
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}

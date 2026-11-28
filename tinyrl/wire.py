@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 from google.protobuf.message import DecodeError
 
-from tinyrl.api.proto import tinker_public_pb2 as pb
+from tinyrl.proto import tinker_public_pb2 as pb
 
 assert sys.byteorder == "little", "the wire format is little endian"
 
@@ -111,9 +111,12 @@ def chunk_tokens(chunk: pb.Chunk) -> np.ndarray:
 def loss_input(tensor: pb.Tensor) -> np.ndarray:
   if tensor.WhichOneof("encoding") == "sparse_csr":
     raise ValueError("sparse tensors are not supported")
-  if len(tensor.shape) > 1:
-    raise ValueError(f"expected 1-D tensor, got shape {list(tensor.shape)}")
-  return to_numpy(tensor.dtype, tensor.dense)
+  if len(tensor.shape) > 2:
+    raise ValueError(f"expected at most 2-D tensor, got shape {list(tensor.shape)}")
+  arr = to_numpy(tensor.dtype, tensor.dense)
+  if tensor.shape:
+    return arr.reshape(tuple(tensor.shape))
+  return arr.reshape(()) if arr.size == 1 else arr
 
 
 def to_numpy(dtype: int, raw: bytes) -> np.ndarray:
@@ -133,13 +136,22 @@ def loss_config(req: pb.ForwardBackwardRequest) -> dict[str, float | str]:
 
 
 def output(logprobs: list[np.ndarray], metrics: dict[str, float]) -> bytes:
-  """Pack each datum's logprobs into a ForwardBackwardOutput: one ArrayRecord holding every datum's values back to back, sliced apart by byte offsets."""
+  """Pack each datum's logprobs into a ForwardBackwardOutput: one ArrayRecord per distinct trailing shape, sliced apart by byte offsets."""
   out = pb.ForwardBackwardOutput(loss_fn_output_type="ArrayRecord", metrics=metrics)
-  if logprobs:
-    field = out.loss_fn_outputs.add(num_datums=len(logprobs)).fields["logprobs"]
+  i = 0
+  while i < len(logprobs):
+    trailing = logprobs[i].shape[1:]
+    j = i + 1
+    while j < len(logprobs) and logprobs[j].shape[1:] == trailing:
+      j += 1
+    chunk = logprobs[i:j]
+    field = out.loss_fn_outputs.add(num_datums=len(chunk)).fields["logprobs"]
     field.dtype = pb.DTYPE_FLOAT32
-    field.data = np.concatenate(logprobs).astype(np.float32).tobytes()
-    field.offsets = np.cumsum([0] + [4 * len(x) for x in logprobs], dtype=np.int64).tobytes()
+    if trailing:
+      field.trailing_shape.extend(int(d) for d in trailing)
+    field.data = np.concatenate([x.reshape(-1) for x in chunk]).astype(np.float32).tobytes()
+    field.offsets = np.cumsum([0] + [4 * x.size for x in chunk], dtype=np.int64).tobytes()
+    i = j
   return out.SerializeToString()
 
 
@@ -157,10 +169,30 @@ def pack_topk(dst, topk: tuple[np.ndarray, np.ndarray]) -> None:
   dst.k, dst.length = tk_ids.shape[-1], tk_ids.shape[0]
 
 
+def pack_tensor(
+  dst: pb.Tensor,
+  arr: np.ndarray,
+  shape: list[int] | tuple[int, ...],
+  crow: list[int] | None = None,
+  col: list[int] | None = None,
+) -> None:
+  dst.dtype = pb.DTYPE_INT32 if arr.dtype == np.int32 else pb.DTYPE_INT64 if arr.dtype == np.int64 else pb.DTYPE_FLOAT32
+  dst.shape.extend(int(d) for d in shape)
+  raw = arr.tobytes()
+  if crow is not None and col is not None:
+    dst.sparse_csr.values = raw
+    dst.sparse_csr.crow_indices = np.asarray(crow, np.int64).tobytes()
+    dst.sparse_csr.col_indices = np.asarray(col, np.int64).tobytes()
+  else:
+    dst.dense = raw
+
+
 def sample_output(
   sequences: list[SampleOut],
   prompt_logprobs: np.ndarray | None = None,
   topk_prompt: tuple[np.ndarray, np.ndarray] | None = None,
+  target_prompt_logprobs: tuple[np.ndarray, list[int], list[int] | None, list[int] | None] | None = None,
+  prompt_alt_tokens: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> bytes:
   out = pb.SampleResponse()
   for s in sequences:
@@ -173,4 +205,11 @@ def sample_output(
     out.prompt_logprobs = prompt_logprobs.astype(np.float32).tobytes()
   if topk_prompt is not None:
     pack_topk(out.topk_prompt_logprobs, topk_prompt)
+  if target_prompt_logprobs is not None:
+    arr, shape, crow, col = target_prompt_logprobs
+    pack_tensor(out.target_prompt_logprobs, arr.astype(np.float32), shape, crow, col)
+  if prompt_alt_tokens is not None:
+    alt_toks, alt_lps = prompt_alt_tokens
+    pack_tensor(out.prompt_alt_tokens.tokens, alt_toks.astype(np.int32), alt_toks.shape)
+    pack_tensor(out.prompt_alt_tokens.logprobs, alt_lps.astype(np.float32), alt_lps.shape)
   return out.SerializeToString()

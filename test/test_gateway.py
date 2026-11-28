@@ -13,7 +13,7 @@ import msgspec
 from test.helpers import BusTest, serve_control
 from tinyrl.api import gateway
 from tinyrl.control import estimator
-from tinyrl.control.node_daemon import ControlClient
+from tinyrl.node import ControlClient
 from tinyrl.types import ControlMsg, NodeMsg, Op, Role, Run
 
 
@@ -145,7 +145,7 @@ class TestEstimator(unittest.TestCase):
     self.assertEqual(vllm_gpus, 1)
     self.assertGreater(vllm_bytes, 16_000_000_000)
 
-    check = "import sys, tinyrl.api.gateway, tinyrl.control.node_daemon; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
+    check = "import sys, tinyrl.api.gateway, tinyrl.node; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
     res = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True)
     self.assertEqual(res.returncode, 0, res.stderr)
 

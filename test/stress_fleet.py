@@ -31,7 +31,7 @@ from test.helpers import BusTest, FakeEngine, new_id, serve_control, tiny
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
-from tinyrl.control.node_daemon import ControlClient
+from tinyrl.node import ControlClient
 from tinyrl.storage.store import Store
 from tinyrl.types import Op, Role, Run
 from tinyrl.workers.model import Model
@@ -431,7 +431,7 @@ class Stress(BusTest):
       mock.patch("tinyrl.control.policy.REBALANCE_MS", 1000),
     ]
     if CHAOS:  # so that a node cut off from the controller is given up on in seconds
-      patches += [mock.patch(f"tinyrl.control.{m}.LEASE_MS", 3000) for m in ("controller", "node_daemon")]
+      patches += [mock.patch("tinyrl.control.controller.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
     for p in patches:
       p.start()
       self.addCleanup(p.stop)

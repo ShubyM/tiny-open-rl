@@ -9,15 +9,17 @@ import json
 import time
 import uuid
 import weakref
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 
+from tinyrl import custom_loss
 from tinyrl.control import pager, policy
-from tinyrl.control.accounting import Charge
-from tinyrl.control.db import DB, decode
+from tinyrl.control.db import DB
+from tinyrl.control.sample_queue import SampleBroker
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import (
+  Charge,
   Checkpoint,
   Cmd,
   ControlMsg,
@@ -28,9 +30,7 @@ from tinyrl.types import (
   NodeMsg,
   Op,
   Owner,
-  QueueFullError,
   Reply,
-  RequestGoneError,
   Role,
   Run,
   RunStatus,
@@ -38,13 +38,12 @@ from tinyrl.types import (
   TaskKind,
   WorkerSpec,
   entry_sort_key,
+  parse_uri,
 )
 
 GC_S, LIVE_SECONDS, READ_REPLY_TTL = 10, 30, 60
 SESSION_GRACE, TICK_MS = getenv("SESSION_GRACE", 60), getenv("TICK_MS", 100)
 REPLY_TTL, SESSION_TTL = getenv("REPLY_TTL", 3600), getenv("SESSION_TTL", 7 * 24 * 3600)
-SAMPLE_QUEUE_BYTES = getenv("SAMPLE_QUEUE_BYTES", 256 * 2**20)
-SAMPLE_REPLY_BYTES = getenv("SAMPLE_REPLY_BYTES", 256 * 2**20)
 STABILITY_TTL, STABILITY_BYTES = getenv("STABILITY_TTL", 24 * 3600), getenv("STABILITY_BYTES", 512 * 2**20)
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
 
@@ -63,6 +62,7 @@ class QueueItem:
   owner: Owner | None = None
   since: float = 0.0
   attempt: int = 0
+  cloned_sampler_id: int = 0
 
 
 @dataclass
@@ -162,13 +162,10 @@ class Controller:
     self.nodes: dict[str, NodeState] = {}
     self.made, self.scheduler = 0, pager.schedule if scheduler is None else scheduler
     self.service, self.lag, self.seen, self.weights = self.db.load_accounts()
-    seq_row = self.db.one("SELECT v FROM meta WHERE k='seq'")
-    self.seq, self.accounts_dirty = (int(seq_row[0]) if seq_row else 0), False
+    self.seq, self.accounts_dirty = self.db.load_seq(), False
     self.events: deque[Event] = deque(maxlen=100_000)
     self.waiters: weakref.WeakValueDictionary[str, asyncio.Event] = weakref.WeakValueDictionary()
-    self.sample_q_bytes = self.sample_r_bytes = 0
-    self.sample_replies: OrderedDict[str, tuple[Reply, float, bool]] = OrderedDict()
-    self.sample_seen: dict[tuple[str, int], tuple[str, float]] = {}
+    self.samples = SampleBroker()
     self.gc_due = self.sweep_due = self.lag_due = 0.0
     self.next_wake: float | None = None
 
@@ -264,23 +261,78 @@ class Controller:
 
   # --- sessions, runs & checkpoints ---
 
-  def heartbeat_session(self, sid: str, metadata: dict | None = None, *, finish: bool = False) -> None:
+  def heartbeat_session(
+    self, sid: str, metadata: dict | None = None, *, finish: bool = False, extra: dict | None = None
+  ) -> None:
     with self.db:
-      self.db.save_session(sid, time.time(), metadata, finish=finish)
+      self.db.save_session(sid, time.time(), metadata, finish=finish, extra=extra)
 
-  def get_session(self, sid: str) -> dict | None:
-    if (loaded := self.db.load_session(sid)) is None:
-      return None
-    cr, seen, meta = loaded
-    runs = sorted(r for r, s in self.runs.items() if s.run.session == sid)
+  def _format_session(
+    self, sid: str, cr: float, seen: float, meta: dict, extra: dict, active: bool, runs: list[str], now: float
+  ) -> dict:
+    tr_ids = [r for r in runs if self.runs[r].run.role == Role.TRAINER]
+    samp_ids = [r for r in runs if self.runs[r].run.role == Role.SAMPLER]
+    user_meta = {str(k): str(v) for k, v in (extra.get("user_metadata") or meta).items()} or None
     return {
       "session_id": sid,
       "created": cr,
       "seen": seen,
-      "live": time.time() - seen < LIVE_SECONDS,
+      "active": active,
+      "live": now - seen < LIVE_SECONDS,
       "runs": runs,
       "metadata": meta,
+      "training_run_ids": tr_ids,
+      "sampler_ids": samp_ids,
+      "user_metadata": user_meta,
+      "display_name": extra.get("display_name"),
+      "project_id": extra.get("project_id") or "default",
+      "finish_reason": extra.get("finish_reason"),
     }
+
+  def get_session(self, sid: str) -> dict | None:
+    if (loaded := self.db.load_session(sid)) is None:
+      return None
+    cr, seen, meta, extra, active = loaded
+    runs = sorted(r for r, s in self.runs.items() if s.run.session == sid)
+    return self._format_session(sid, cr, seen, meta, extra, active, runs, time.time())
+
+  def list_session_records(self) -> list[dict]:
+    now = time.time()
+    runs_by_session: dict[str, list[str]] = {}
+    for rid, st in sorted(self.runs.items()):
+      if st.run.session:
+        runs_by_session.setdefault(st.run.session, []).append(rid)
+    return [
+      self._format_session(sid, cr, seen, meta, extra, active, runs_by_session.get(sid, []), now)
+      for sid, cr, seen, meta, extra, active in self.db.list_sessions()
+    ]
+
+  def list_sessions(self, limit: int = 20, offset: int = 0) -> list[str]:
+    all_ids = [r[0] for r in self.db.list_sessions()]
+    return all_ids[offset : offset + limit] if limit > 0 else []
+
+  def assign_session_project(self, sid: str, project_id: str) -> bool:
+    if not project_id:
+      raise ValueError("project_id is required")
+    if (loaded := self.db.load_session(sid)) is None:
+      return False
+    _, _, _, extra, _ = loaded
+    with self.db:
+      self.db.save_session(sid, time.time(), extra={**extra, "project_id": project_id})
+    return True
+
+  def create_custom_loss(self, session_id: str, seq_id: int, spec: dict) -> tuple[str, str]:
+    custom_loss.validate_spec(spec)
+    loss_id = f"{session_id}-loss-{seq_id}"
+    req_id = f"{loss_id}/0-0"
+    reply = Reply(True, "application/json", json.dumps({"type": "create_custom_loss", "loss_id": loss_id}).encode())
+    with self.db:
+      self.db.save_custom_loss(loss_id, session_id, {**spec, "session_id": session_id, "loss_id": loss_id})
+      self.db.save_reply(req_id, reply, time.time() + REPLY_TTL)
+    return req_id, loss_id
+
+  def get_custom_loss(self, loss_id: str) -> dict | None:
+    return self.db.get_custom_loss(loss_id)
 
   def end_session(self, sid: str) -> None:
     live = sorted(r for r, s in self.runs.items() if s.live and s.run.session == sid)
@@ -290,9 +342,9 @@ class Controller:
         self.delete_run(r)
     with self.db:
       if any(queued):
-        self.db.execute("UPDATE sessions SET seen=? WHERE id=?", (time.time(), sid))
+        self.db.touch_session(sid, time.time())
       else:
-        self.db.execute("UPDATE sessions SET active=0 WHERE id=?", (sid,))
+        self.db.deactivate_session(sid)
 
   def create_run(self, run: Run) -> None:
     state = RunState(run, time.time())
@@ -302,6 +354,18 @@ class Controller:
     fields = ("role", "base", "rank", "exclusive", "train_run", "gpus")
     self.record_event(Ev.RUN_CREATED, {"run": run.id, **{k: getattr(run, k) for k in fields}})
     self.schedule()
+
+  def register_external_weights(
+    self, run_id: str, base_model: str, rank: int, lora: dict, uri: str, version: str, size: int, meta: dict
+  ) -> Checkpoint:
+    now = time.time()
+    rs = RunState(Run(run_id, base_model, rank, "", None, lora), now, status=RunStatus.SAVED)
+    ckpt = Checkpoint(uri, version, size, now, None, False, meta)
+    with self.db:
+      self.db.save_run(rs)
+      self.db.save_checkpoint(ckpt)
+    self.runs[run_id] = rs
+    return ckpt
 
   def join_sampling_session(self, run_id: str) -> int:
     if (s := self.runs.get(run_id)) is None:
@@ -323,7 +387,7 @@ class Controller:
       deleted_reply, queued = Reply.error(RuntimeError(f"run {run_id} was deleted")), []
       for cid, it in list(s.queue.items()):
         if s.run.role == Role.SAMPLER:
-          self.sample_q_bytes -= len(it.cmd.body)
+          self.samples.release(len(it.cmd.body))
           if it.owner and it.task_id and (n := self.live_node(it.owner)) is not None:
             n.cancel_task(it.task_id)
             n.wake()
@@ -336,7 +400,7 @@ class Controller:
             n.new_tasks = [t for t in n.new_tasks if t.id != it.task_id]
         else:
           queued.append(cid)
-      self.sample_seen = {k: v for k, v in self.sample_seen.items() if k[0] != run_id}
+      self.samples.drop_run(run_id)
       now, dropped = time.time(), list(s.queue)
       u = replace(s, status=RunStatus.DELETED, owner=None, snapshot=None, deleted_at=now)
       with self.db:
@@ -372,15 +436,51 @@ class Controller:
     self.put_checkpoint(replace(ckpt, expires_at=time.time() + ttl if ttl else None))
     return True
 
+  def set_checkpoint_public(self, uri: str, public: bool) -> bool:
+    if (ckpt := self.get_checkpoint(uri)) is None:
+      return False
+    self.put_checkpoint(replace(ckpt, meta={**ckpt.meta, "public": public}))
+    return True
+
+  def copy_weights(
+    self,
+    source_path: str,
+    *,
+    session_id: str | None = None,
+    model_seq_id: int | None = None,
+    destination_project_id: str | None = None,
+    ttl_seconds: int | None = None,
+  ) -> str:
+    src = self.get_checkpoint(source_path)
+    if src is None:
+      raise LookupError(f"no checkpoint at {source_path}")
+    src_run_id, src_cid = parse_uri(source_path)
+    kind = src_cid.split("/", 1)[0]
+    dest_run_id = f"{session_id}-{model_seq_id}" if session_id and model_seq_id is not None else str(uuid.uuid4())
+    src_run = self.runs.get(src_run_id)
+    base = src.meta.get("base") or (src_run.run.base if src_run else "")
+    rank = int(src.meta.get("rank") or (src_run.run.rank if src_run else 0))
+    dest_uri = f"tinker://{dest_run_id}/{kind}/copy-{uuid.uuid4().hex[:8]}"
+    now = time.time()
+    meta = {**src.meta, **({"project_id": destination_project_id} if destination_project_id else {})}
+    copied = Checkpoint(dest_uri, src.version, src.size, now, now + ttl_seconds if ttl_seconds else None, False, meta)
+    with self.db:
+      if dest_run_id not in self.runs:
+        rs = RunState(Run(dest_run_id, base, rank, session_id or ""), now, status=RunStatus.SAVED)
+        self.db.save_run(rs)
+        self.runs[dest_run_id] = rs
+      self.db.save_checkpoint(copied)
+    return dest_uri
+
   def delete_checkpoint(self, uri: str) -> bool:
     if self.get_checkpoint(uri) is None:
       return False
     with self.db:
-      self.db.execute("DELETE FROM checkpoints WHERE uri=?", (uri,))
+      self.db.delete_checkpoint(uri)
     return True
 
   def live_versions(self) -> list[str]:
-    stab = {r for (r,) in self.db.execute("SELECT DISTINCT ref FROM stability WHERE expires>?", (time.time(),))}
+    stab = self.db.active_stability_refs(time.time())
     vers = {c.version for c in self.list_checkpoints() if c.version} | stab
     vers |= {v for n in self.nodes.values() for t in n.tasks.values() for v in (t.version, t.snapshot) if v}
     for s in self.runs.values():
@@ -397,10 +497,8 @@ class Controller:
       return None
     now = time.time()
     if self.is_sampler(run_id):
-      hit = self.sample_seen.get((run_id, seq_id))
-      return hit[0] if hit and hit[1] > now else None
-    row = self.db.one("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run_id, seq_id, now))
-    return row[0] if row else None
+      return self.samples.seen_request(run_id, seq_id, now)
+    return self.db.seen_request(run_id, seq_id, now)
 
   def submit_command(
     self, run_id: str, op: Op, body: bytes, seq_id=None, cost=1, uri=None, stability_refs=None, *, schedule: bool = True
@@ -423,13 +521,12 @@ class Controller:
     cmd = Cmd(run_id, f"{time.time_ns() // 1_000_000}-{self.seq}", Op(op), body, cost)
     req_id = cmd.request_id
     if s.run.role == Role.SAMPLER:
-      if self.sample_q_bytes + len(body) > SAMPLE_QUEUE_BYTES:
-        raise QueueFullError("sampling queue memory limit reached")
-      self.sample_q_bytes += len(body)
+      self.samples.reserve(len(body))
       ckpt = self.get_checkpoint(s.run.model_path) if s.run.model_path else None
-      s.queue[req_id] = QueueItem(cmd, version=ckpt.version if ckpt else None)
+      clone_id = (seq_id // 1_000_000_000) if (seq_id is not None and seq_id >= 0) else 0
+      s.queue[req_id] = QueueItem(cmd, version=ckpt.version if ckpt else None, cloned_sampler_id=clone_id)
       if seq_id is not None:
-        self.sample_seen[run_id, seq_id] = (req_id, now + SESSION_TTL)
+        self.samples.record_seen(run_id, seq_id, req_id, now + SESSION_TTL)
       if s.run.model_path and ckpt is None:
         self.finish_sample(req_id, None, Reply.error(ValueError(f"no checkpoint at {s.run.model_path}")), None, 0)
     else:
@@ -443,13 +540,8 @@ class Controller:
   def read_reply(self, req_id: str) -> Reply | None:
     now, read_ttl, rid = time.time(), min(REPLY_TTL, READ_REPLY_TTL), req_id.partition("/")[0]
     if self.is_sampler(rid, req_id):
-      if (hit := self.sample_replies.get(req_id)) and hit[1] > now:
-        self.sample_replies.move_to_end(req_id)
-        self.sample_replies[req_id] = (hit[0], min(hit[1], now + read_ttl), True)
-        return hit[0]
-      if (s := self.runs.get(rid)) is None or req_id not in s.queue:
-        raise RequestGoneError(f"sampling request gone: {req_id}")
-      return None
+      s = self.runs.get(rid)
+      return self.samples.read_reply(req_id, now, read_ttl, in_queue=bool(s is not None and req_id in s.queue))
     with self.db:
       return self.db.read_reply(req_id, now, read_ttl)
 
@@ -491,9 +583,52 @@ class Controller:
     return heads
 
   def hydrate_cmd(self, req_id: str) -> Cmd:
-    row = self.db.one("SELECT body, stab FROM commands WHERE id=?", (req_id,))
-    body, stab = (bytes(row[0]), decode(row[1]) if row[1] else None) if row else (b"", None)
-    return replace(self.runs[req_id.partition("/")[0]].queue[req_id].cmd, body=body, stability=stab)
+    body, stab = self.db.load_command_payload(req_id)
+    item = self.runs[req_id.partition("/")[0]].queue[req_id]
+    cl = self.get_custom_loss(item.uri) if item.cmd.op == Op.FORWARD_BACKWARD and item.uri else None
+    return replace(item.cmd, body=body, stability=stab, custom_loss=cl)
+
+  def queue_state(self, req_id: str) -> str:
+    rid = req_id.partition("/")[0]
+    s = self.runs.get(rid)
+    if s is None or not s.live or req_id not in s.queue:
+      return "active"
+    if not any(n.gpus >= s.run.spec.gpus for n in self.healthy_nodes().values()):
+      return "paused_capacity"
+    return "active"
+
+  def cancel_request(self, req_id: str) -> bool:
+    rid = req_id.partition("/")[0]
+    s = self.runs.get(rid)
+    item = s.queue.get(req_id) if s else None
+    if s is None or item is None:
+      return False
+    err = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
+    if s.run.role == Role.SAMPLER:
+      if item.owner and item.task_id and (n := self.live_node(item.owner)) is not None:
+        n.cancel_task(item.task_id)
+        n.wake()
+      self.finish_sample(req_id, item.owner, err, None, item.attempt)
+    else:
+      if item.owner and item.task_id and (n := self.live_node(item.owner)) is not None:
+        if any(t.id == item.task_id for t in n.new_tasks):
+          n.tasks.pop(item.task_id, None)
+          n.new_tasks = [t for t in n.new_tasks if t.id != item.task_id]
+      self.finish_train(req_id, item.owner, err)
+    self.schedule()
+    return True
+
+  async def retrieve_futures(
+    self,
+    sampling_session_id: str,
+    cloned_sampler_id: int = 0,
+    prev_cursor: int = 0,
+    timeout: float = 30.0,
+    retrieved_request_ids: Iterable[str] = (),
+  ) -> tuple[list[dict], int]:
+    return await self.samples.retrieve_futures(
+      sampling_session_id, cloned_sampler_id, prev_cursor, timeout, retrieved_request_ids
+    )
 
   def apply_charge(
     self, state: RunState, cmd: Cmd, reply: Reply, charge: Charge | None, counters: dict, service: dict
@@ -580,21 +715,12 @@ class Controller:
     item = s.queue.get(req_id) if s else None
     if s is None or item is None or item.owner != owner or item.attempt != attempt:
       return False
+    now = time.time()
     if reply.ok and reply.stability:
       with self.db:
-        self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
+        self.db.record_stability(reply.stability, now + STABILITY_TTL, STABILITY_BYTES)
     s.queue.pop(req_id)
-    self.sample_q_bytes -= len(item.cmd.body)
-    clean = replace(reply, stability=None)
-    self.sample_replies[req_id] = (clean, time.time() + REPLY_TTL, False)
-    self.sample_r_bytes += len(clean.body)
-    while self.sample_r_bytes > SAMPLE_REPLY_BYTES and len(self.sample_replies) > 1:
-      victim = next((k for k, (r, _, rd) in self.sample_replies.items() if rd and r.body), None) or next(
-        (k for k, (r, _, _) in self.sample_replies.items() if k != req_id and r.body), None
-      )
-      if victim is None:
-        break
-      self.sample_r_bytes -= len(self.sample_replies.pop(victim)[0].body)
+    clean = self.samples.complete(s.run.id, item.cloned_sampler_id, req_id, len(item.cmd.body), reply, now + REPLY_TTL)
     fair_ms = self.apply_charge(s, item.cmd, clean, charge, s.counters, self.service)
     s.fair_ms = fair_ms if s.queue else None
     self.accounts_dirty |= bool(charge and charge.gpu_ms)
@@ -695,7 +821,9 @@ class Controller:
     ver = (
       self.checkpoint_version(item.uri or "")
       if op == Op.LOAD_WEIGHTS
-      else (uuid.uuid4().hex if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER) else None)
+      else (
+        uuid.uuid4().hex if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER, Op.SAVE_WEIGHTS_EXTERNAL) else None
+      )
     )
     snap = s.snapshot if (s.status == RunStatus.SAVED and run_id not in w.loaded and op != Op.LOAD_WEIGHTS) else None
     self._send(
@@ -727,7 +855,7 @@ class Controller:
     if task.kind == TaskKind.TRAIN:
       s = self.runs[task.cmd.run]
       it, at = s.queue[task.cmd.request_id], time.time()
-      slim = replace(task, cmd=replace(task.cmd, body=b"", stability=None))
+      slim = replace(task, cmd=replace(task.cmd, body=b"", stability=None, custom_loss=None))
       with self.db:
         self.db.claim_command(task.cmd.request_id, node.id, node.boot_id, at, slim, replace(s, owner=owner))
       s.owner, it.task_id, it.owner, it.since = owner, task.id, owner, at
@@ -929,9 +1057,7 @@ class Controller:
 
   def maintain(self) -> None:
     changed, now, mono = self.expire_nodes(), time.time(), time.monotonic()
-    for (sid,) in self.db.execute(
-      "SELECT id FROM sessions WHERE active=1 AND seen<=?", (now - SESSION_GRACE,)
-    ).fetchall():
+    for sid in self.db.expired_active_sessions(now - SESSION_GRACE):
       self.end_session(sid)
     self.advance_lag()
     run_gc = mono >= self.gc_due
@@ -943,16 +1069,13 @@ class Controller:
       self.accounts_dirty = False
       if run_gc:
         self.gc_due = mono + GC_S
-        for req_id, (_, exp, _) in list(self.sample_replies.items()):
-          if exp <= now:
-            self.sample_r_bytes -= len(self.sample_replies.pop(req_id)[0].body)
-        self.sample_seen = {k: v for k, v in self.sample_seen.items() if v[1] > now}
-        live_s = {sid for (sid,) in self.db.execute("SELECT id FROM sessions")}
+        live_s = self.db.session_ids()
         cutoff = now - SESSION_TTL
         self.runs = {
           r: s for r, s in self.runs.items() if s.live or s.deleted_at > cutoff or s.queue or s.run.session in live_s
         }
-        self.db.execute("PRAGMA incremental_vacuum(256)")
+        self.samples.gc(now, {r for r, s in self.runs.items() if s.live})
+        self.db.vacuum(256)
     if changed or (self.next_wake is not None and mono >= self.next_wake):
       self.schedule()
 
@@ -1000,8 +1123,6 @@ __all__ = [
   "NodeState",
   "QueueItem",
   "RunState",
-  "SAMPLE_QUEUE_BYTES",
-  "SAMPLE_REPLY_BYTES",
   "TICK_MS",
   "new_task_id",
 ]

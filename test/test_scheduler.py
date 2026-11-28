@@ -15,11 +15,8 @@ from test.helpers import BusTest, FakeEngine, new_id, tiny
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
-from tinyrl.api.proto import tinker_public_pb2 as pb
 from tinyrl.control import policy
-from tinyrl.control.accounting import Charge
 from tinyrl.control.controller import Controller
-from tinyrl.control.node_daemon import NodeDaemon, WorkerHandle
 from tinyrl.control.policy import (
   QUANTUM_MS,
   REBALANCE_MS,
@@ -40,9 +37,12 @@ from tinyrl.control.policy import (
   update_lag,
   waterfill,
 )
+from tinyrl.node import NodeDaemon, WorkerHandle
+from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import (
   MAX_SEQS,
+  Charge,
   Cmd,
   Done,
   Effect,

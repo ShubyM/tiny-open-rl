@@ -20,10 +20,11 @@ from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
-from tinyrl.api import wire
+from tinyrl import wire
 from tinyrl.helpers import getenv
 from tinyrl.storage import models
 from tinyrl.storage.store import nbytes, pinned_bytes
+from tinyrl.workers.losses import LOSSES, eval_custom_loss
 
 LigerFusedLinearCrossEntropyLoss = apply_liger = None
 with contextlib.suppress(ImportError):
@@ -35,124 +36,6 @@ TOKEN_BUDGET = getenv("TOKEN_BUDGET", 0)  # padded tokens per forward/backward p
 MAX_TOKEN_BUDGET = 16384  # past this, bigger passes stop getting faster and only use more memory
 CHUNK = getenv("CHUNK", 1024)  # positions per output head chunk when computing logprobs
 GRAD_CKPT = getenv("GRAD_CKPT", -1)  # gradient checkpointing (-1 leaves LoRA uncheckpointed on >=64 GiB GPUs)
-
-# ***** losses *****
-#
-# Each loss is elementwise over the target tokens, and the trainer sums it. The arguments are
-#   logprobs          the policy's logprob of each target token
-#   weights           per-token weights, 1 unless the client sends them
-#   sampler_logprobs  the logprob the sampler gave each token, for the RL losses
-#   advantages        per-token advantages, for the RL losses
-
-
-def cross_entropy(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  return -logprobs * weights
-
-
-def importance_sampling(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp()
-  return torch.nan_to_num(-ratio * advantages * weights, nan=0.0, posinf=0.0, neginf=0.0)
-
-
-def ppo(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  if bad := set(config) - {"clip_range", "kl_coeff", "clip_low_threshold", "clip_high_threshold"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  c, kl = config.get("clip_range", 0.2), config.get("kl_coeff", 0.0)
-  low, high = config.get("clip_low_threshold", 1 - c), config.get("clip_high_threshold", 1 + c)
-  log_ratio = (logprobs - sampler_logprobs).clamp(-20, 20)
-  ratio = log_ratio.exp()
-  objective = torch.min(ratio * advantages, ratio.clamp(low, high) * advantages)
-  return -(objective - kl * ((ratio - 1) - log_ratio)) * weights
-
-
-def cispo(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  if bad := set(config) - {"clip_low_threshold", "clip_high_threshold"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  low, high = float(config.get("clip_low_threshold", 0.0)), float(config.get("clip_high_threshold", 4.0))
-  ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp().clamp(low, high).detach()
-  return torch.nan_to_num(-ratio * advantages * logprobs * weights, nan=0.0, posinf=0.0, neginf=0.0)
-
-
-def dro(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  if bad := set(config) - {"beta"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  beta = float(config.get("beta", 0.05))
-  return -(logprobs * advantages - 0.5 * beta * (logprobs - sampler_logprobs) ** 2) * weights
-
-
-def gspo(logprobs, weights, sampler_logprobs, advantages, config, *, sequence_ratio_mask=None, **_):
-  """GSPO-token: geometric-mean sequence ratio clipped per token, with local-only policy gradient."""
-  if bad := set(config) - {"clip_low_threshold", "clip_high_threshold"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  low, high = float(config.get("clip_low_threshold", 1 - 3e-4)), float(config.get("clip_high_threshold", 1 + 4e-4))
-  diff = logprobs - sampler_logprobs
-  mask = (weights != 0).float() if sequence_ratio_mask is None else (sequence_ratio_mask != 0).float()
-  mean_log_ratio = (diff * mask).sum(-1, keepdim=True) / mask.sum(-1, keepdim=True).clamp(min=1.0)
-  seq_ratio = (mean_log_ratio.detach() + (logprobs - logprobs.detach())).clamp(-20, 20).exp()
-  objective = torch.min(seq_ratio * advantages, seq_ratio.clamp(low, high) * advantages)
-  return torch.nan_to_num(-objective * weights, nan=0.0, posinf=0.0, neginf=0.0)
-
-
-def stable_reinforce(
-  logprobs,
-  weights,
-  sampler_logprobs,
-  advantages,
-  config,
-  *,
-  train_head_logp=None,
-  samp_head_logp=None,
-  sampled_mask=None,
-  **_,
-):
-  """Truncated importance sampling + top-k tail-rescaled score centering + sampler-learner KL (Marek & Ryabinin 2026)."""
-  if bad := set(config) - {"kl_coeff", "kl_estimator", "tis_cap"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  kl_coeff, kl_est, tis_cap = (
-    float(config.get("kl_coeff", 0.01)),
-    config.get("kl_estimator", "k1"),
-    float(config.get("tis_cap", 2.0)),
-  )
-  if not math.isfinite(kl_coeff) or kl_coeff < 0:
-    raise ValueError(f"kl_coeff must be finite and >= 0, got {kl_coeff}")
-  if kl_est not in ("k1", "k3"):
-    raise ValueError(f"unknown kl_estimator {kl_est!r}, expected 'k1' or 'k3'")
-  if not math.isfinite(tis_cap) or tis_cap <= 0:
-    raise ValueError(f"tis_cap must be finite and > 0, got {tis_cap}")
-  log_ratio = (logprobs - sampler_logprobs).clamp(-20, 20)
-  ratio = log_ratio.exp()
-  w_tok = ratio.clamp(max=tis_cap).detach()
-  mask = torch.ones_like(logprobs) if sampled_mask is None else sampled_mask
-  if train_head_logp is not None and samp_head_logp is not None:
-    valid = samp_head_logp > (wire.MASK_LOGPROB + 1.0)
-    q_head = torch.where(valid, samp_head_logp.exp(), 0.0)
-    p_head = torch.where(valid, train_head_logp.detach().exp(), 0.0)
-    head_ratio = (train_head_logp.detach() - torch.where(valid, samp_head_logp, 0.0)).clamp(-20, 20).exp()
-    head_w = torch.where(valid, head_ratio.clamp(max=tis_cap), 0.0)
-    q_tail = (1.0 - q_head.sum(-1, keepdim=True)).clamp(min=0.0)
-    p_tail = (1.0 - p_head.sum(-1, keepdim=True)).clamp(min=0.0)
-    tail_scale = torch.where(
-      p_tail > 1e-12, (tis_cap * q_tail / p_tail.clamp(min=1e-12)).clamp(max=1.0), (q_tail > 1e-12).to(q_tail.dtype)
-    )
-    residual = (q_head * head_w - tail_scale * p_head).detach()
-    correction = (residual * torch.where(valid, train_head_logp, 0.0)).sum(-1) * mask
-  else:
-    correction = 0.0
-  pg = -advantages * (w_tok * logprobs - correction)
-  kl = (-log_ratio if kl_est == "k1" else (ratio - 1.0) - log_ratio) * mask
-  return torch.nan_to_num((pg + kl_coeff * kl) * weights, nan=0.0, posinf=0.0, neginf=0.0)
-
-
-LOSSES = {
-  "cross_entropy": cross_entropy,
-  "importance_sampling": importance_sampling,
-  "ppo": ppo,
-  "cispo": cispo,
-  "dro": dro,
-  "gspo": gspo,
-  "stable_reinforce": stable_reinforce,
-}
-
 
 # ***** forward pass *****
 
@@ -282,7 +165,11 @@ def target_logprobs(
   softcap = getattr(lm.config.get_text_config(), "final_logit_softcapping", None)  # gemma caps its logits
 
   if (
-    topk_ids is None and lm.device.type == "cuda" and type(head) is torch.nn.Linear and LigerFusedLinearCrossEntropyLoss
+    topk_ids is None
+    and targets.ndim == 2
+    and lm.device.type == "cuda"
+    and type(head) is torch.nn.Linear
+    and LigerFusedLinearCrossEntropyLoss
   ):
     w, b = head.weight.to(hidden.dtype), head.bias.to(hidden.dtype) if head.bias is not None else None
     loss = LigerFusedLinearCrossEntropyLoss(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
@@ -297,9 +184,15 @@ def target_logprobs(
     lp = logits.gather(-1, t[:, None])[:, 0] - lse
     return lp if tk is None else (lp, logits.gather(-1, tk) - lse[:, None])
 
-  if topk_ids is None:
+  if topk_ids is None and targets.ndim == 2:
     chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK))
     return torch.cat([checkpoint(chunk_lp, h, t, use_reentrant=False) for h, t in chunks]).view(targets.shape)
+  if topk_ids is None:
+    k = targets.shape[-1]
+    chunks = zip(hidden.split(CHUNK), targets.reshape(-1, k).split(CHUNK))
+    return torch.cat([checkpoint(chunk_lp, h, tk[:, 0], tk, use_reentrant=False)[1] for h, tk in chunks]).view(
+      targets.shape
+    )
   k = topk_ids.shape[-1]
   chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK), topk_ids.reshape(-1, k).split(CHUNK))
   pairs = [checkpoint(chunk_lp, h, t, tk, use_reentrant=False) for h, t, tk in chunks]
@@ -442,9 +335,13 @@ class Model:
     config: dict,
     forward_only: bool,
     stability: dict[str, bytes] | None = None,
+    custom_loss: dict | None = None,
   ):
     """Run the loss over every datum, accumulating gradients unless forward_only. Returns each datum's target logprobs, and the loss metrics."""
-    if loss_fn not in LOSSES:
+    if loss_fn == "custom":
+      if custom_loss is None:
+        raise ValueError("custom loss_fn requires a registered loss_id")
+    elif loss_fn not in LOSSES:
       raise ValueError(f"unknown loss_fn {loss_fn}, this trainer has {', '.join(LOSSES)}")
 
     lengths = [min(len(d.tokens), len(d.inputs["target_tokens"])) for d in data]
@@ -455,7 +352,7 @@ class Model:
     stab = align_stability(data, lengths, stability) if loss_fn == "stable_reinforce" else None
     lm = self.activate_run(run).train(not forward_only)
     logprobs: list[np.ndarray] = [np.zeros(0, np.float32)] * len(data)
-    total, revision = 0.0, self.state_revision
+    total, custom_metrics, revision = 0.0, {}, self.state_revision
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
     mine = sorted(range(len(lengths)), key=lambda i: lengths[i])[rank::world]
     passes = [[mine[j] for j in p] for p in batches([lengths[i] for i in mine], token_budget(lm))]
@@ -465,13 +362,29 @@ class Model:
 
     # on the gpu autocast runs the adapters' matmuls in bf16 anyway, so PEFT's upcast of each layer's input to the fp32 adapter only adds casts
     gpu = lm.device.type == "cuda"
+    rank2_targets = bool(data and data[0].inputs["target_tokens"].ndim == 2)
     try:
       with torch.set_grad_enabled(not forward_only), disable_input_dtype_casting(lm, active=gpu):
         for step in range(steps):
           batch = passes[step] if step < len(passes) else []
-          seq = [data[i] for i in batch] or [wire.Datum(np.zeros(1, np.int32), {"weights": np.zeros(1, np.float32)})]
+          if rank2_targets:
+            k_tgt = data[0].inputs["target_tokens"].shape[1]
+            dummy = wire.Datum(
+              np.zeros(1, np.int32),
+              {"target_tokens": np.zeros((1, k_tgt), np.int64), "weights": np.zeros(1, np.float32)},
+            )
+          else:
+            dummy = wire.Datum(np.zeros(1, np.int32), {"weights": np.zeros(1, np.float32)})
+          seq = [data[i] for i in batch] or [dummy]
           blens = [lengths[i] for i in batch] or [1]
-          x = batch_tensors(seq, blens, lm.device)
+          x = (
+            batch_tensors(seq, blens, lm.device)
+            if loss_fn != "custom"
+            else {
+              "ids": pad([d.tokens for d in seq], blens, np.int64, lm.device),
+              "targets": pad([d.inputs["target_tokens"] for d in seq], blens, np.int64, lm.device),
+            }
+          )
           extra: dict[str, torch.Tensor] = {}
           if "sequence_ratio_mask" in x:
             extra["sequence_ratio_mask"] = x["sequence_ratio_mask"]
@@ -487,7 +400,23 @@ class Model:
           with torch.autocast(lm.device.type, dtype=torch.bfloat16, enabled=gpu):
             res = target_logprobs(lm, x["ids"], x["targets"], topk_ids)
           lp, extra["train_head_logp"] = res if topk_ids is not None else (res, None)
-          loss = LOSSES[loss_fn](lp, x["weights"], x["sampler_logprobs"], x["advantages"], config, **extra).sum()
+          if loss_fn == "custom":
+            if batch:
+              loss = None
+              for row, i in enumerate(batch):
+                d_in = {
+                  inp["name"]: torch.from_numpy(np.array(data[i].inputs[inp["name"]], copy=True)).to(lm.device)
+                  for inp in custom_loss["inputs"]
+                  if inp["name"] != "logprobs"
+                }
+                d_loss, d_metrics = eval_custom_loss(custom_loss, lp[row, : lengths[i]], d_in)
+                loss = d_loss if loss is None else loss + d_loss
+                for mk, mv in d_metrics.items():
+                  custom_metrics[mk] = custom_metrics.get(mk, 0.0) + mv
+            else:
+              loss = lp.sum() * 0.0
+          else:
+            loss = LOSSES[loss_fn](lp, x["weights"], x["sampler_logprobs"], x["advantages"], config, **extra).sum()
           if not forward_only:
             self.state_revision += 1
             (loss * world).backward()  # FSDP averages gradients over ranks, and the loss is a sum
@@ -502,11 +431,18 @@ class Model:
         for p in self.params[run].values() if self.lora and not forward_only else ():
           if p.grad is not None:  # FSDP doesn't manage adapters added after it wrapped the model
             dist.all_reduce(p.grad.div_(world))
-        dist.all_gather_object(gathered := [None] * world, (total, [(i, logprobs[i]) for i in mine]))
-        total = sum(t for t, _ in gathered)
-        for i, lp_i in (x for _, items in gathered for x in items):
-          logprobs[i] = lp_i
-      return logprobs, {"loss:sum": total, "loss:mean": total / max(1, len(data))}
+        dist.all_gather_object(gathered := [None] * world, (total, custom_metrics, [(i, logprobs[i]) for i in mine]))
+        total = sum(t for t, _, _ in gathered)
+        custom_metrics = {}
+        for _, cm, items in gathered:
+          for mk, mv in cm.items():
+            custom_metrics[mk] = custom_metrics.get(mk, 0.0) + mv
+          for i, lp_i in items:
+            logprobs[i] = lp_i
+      metrics = {"loss:sum": total, "loss:mean": total / max(1, len(data))}
+      for mk, mv in custom_metrics.items():
+        metrics[mk] = mv / max(1, len(data)) if mk.endswith(":mean") else mv
+      return logprobs, metrics
     except Exception:
       if self.state_revision != revision:
         self.needs_recovery.add(run)

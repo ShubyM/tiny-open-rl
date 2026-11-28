@@ -16,7 +16,7 @@ from test.helpers import BusTest, new_id, serve_control, tiny
 from test.test_api import proto_body
 from test.test_process import require_unix
 from test.test_sampler import JOB
-from tinyrl.control.node_daemon import ControlClient, NodeDaemon, WorkerHandle
+from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
 from tinyrl.types import Checkpoint, Done, NodeMsg, Op, Reply, Role, Run, TaskKind, WorkerInfo, WorkerSpec
 
@@ -563,7 +563,7 @@ class TestNodeDaemon(BusTest):
   async def test_worker_handle_close_bounds_retries_and_clears_resident(self):
     model = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("stuck")))
     handle = WorkerHandle("w1", WorkerSpec(), model, resident=(0,))
-    with patch("tinyrl.control.node_daemon.TICK", 0.001):
+    with patch("tinyrl.node.TICK", 0.001):
       await asyncio.wait_for(handle.close(), 1.0)
     self.assertEqual(handle.resident, ())
     self.assertEqual(model.close.await_count, 5)

@@ -15,7 +15,7 @@ import tinyrl.workers.model
 from test.execution import TestNode
 from test.helpers import BusTest, new_id, tiny
 from test.test_api import proto_body
-from tinyrl.api import wire
+from tinyrl import wire
 from tinyrl.storage.store import Store
 from tinyrl.types import Cmd, Op, Run
 from tinyrl.workers.model import LOSSES, Model, batches, target_logprobs
@@ -566,7 +566,7 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
     import sys
 
     from test.test_process import require_unix
-    from tinyrl.control.process import Process
+    from tinyrl.workers.process import Process
 
     require_unix()
     base = tempfile.mkdtemp()

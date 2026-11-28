@@ -23,7 +23,7 @@ flowchart LR
 
 ### Deploy
 
-1. Build and push [Dockerfile](../Dockerfile) to your container registry.
+1. Build and push [Dockerfile](../Dockerfile) to your container registry (default stage `node` for GPU pods; optional `--target gateway` builds a slim CPU-only image for `gateway`).
 2. Update `CKPT` and `images[0].newName` in [k8s/kustomization.yaml](../k8s/kustomization.yaml).
 3. Label GPU nodes with `tinyrl-gpu=true` (and adjust `GPUS` / `nvidia.com/gpu` in [k8s/node-daemon.yaml](../k8s/node-daemon.yaml) to match your node GPU count).
 4. Apply and verify:

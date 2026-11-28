@@ -4,7 +4,7 @@ import asyncio
 
 from test.helpers import FakeEngine, tiny
 from tinyrl.control.controller import LiveWorker
-from tinyrl.control.node_daemon import NodeDaemon
+from tinyrl.node import NodeDaemon
 from tinyrl.types import Role
 from tinyrl.workers.model import Model
 from tinyrl.workers.trainer import Trainer

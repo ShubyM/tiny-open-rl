@@ -10,14 +10,14 @@ import numpy as np
 
 from test.execution import TestNode
 from test.helpers import BusTest, FakeEngine, tiny
-from tinyrl.api import wire
+from tinyrl import wire
 from tinyrl.api.gateway import app
-from tinyrl.api.proto import tinker_public_pb2 as pb
-from tinyrl.control.accounting import Charge, Wave
 from tinyrl.control.controller import Controller
 from tinyrl.control.db import DB
+from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
-from tinyrl.types import Cmd, NodeMsg, Op, Role, Run, TaskKind
+from tinyrl.types import Charge, Cmd, NodeMsg, Op, Role, Run, TaskKind
+from tinyrl.workers.accounting import Wave
 from tinyrl.workers.sampler import Out, Sampler, Seq, encode
 
 JOB = {

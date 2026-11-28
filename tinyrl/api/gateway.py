@@ -1,31 +1,37 @@
-"""Tinker HTTP API and full-duplex `/internal/ws` node channel (zero Store, fsspec, or ML imports)."""
+"""Tinker HTTP API entrypoint: core train/sample routes, `/metrics`, and router wiring (zero Store or ML imports)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import datetime
 import json
 import sys
 import time
 import uuid
 from typing import Any
 
-import msgspec
 import uvicorn
-from fastapi import Body, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-from tinyrl.api import wire
+from tinyrl import wire
+from tinyrl.api import catalog, ws
+from tinyrl.api.catalog import check_ttl, ckpt_uri
 from tinyrl.control import estimator
 from tinyrl.control.controller import COUNTERS, TICK_MS, Controller
 from tinyrl.helpers import getenv
-from tinyrl.types import Checkpoint, FencedError, NodeMsg, Op, QueueFullError, RequestGoneError, Role, Run, parse_uri
+from tinyrl.types import FencedError, Op, QueueFullError, RequestGoneError, Role, Run, parse_uri
 
-WAIT, CKPT_TTL, MAX_TTL_SECONDS = getenv("WAIT", 30.0), getenv("CKPT_TTL", 0), 10 * 365 * 24 * 3600
-CHECKPOINT_KINDS = {"weights": "training", "sampler_weights": "sampler"}
-ERROR_CODES = {ValueError: 400, KeyError: 400, FencedError: 409, RequestGoneError: 410, QueueFullError: 429}
+WAIT, CKPT_TTL = getenv("WAIT", 30.0), getenv("CKPT_TTL", 0)
+ERROR_CODES = {
+  ValueError: 400,
+  KeyError: 400,
+  LookupError: 404,
+  FencedError: 409,
+  RequestGoneError: 410,
+  QueueFullError: 429,
+}
 
 
 class ModelReq(BaseModel):
@@ -52,38 +58,35 @@ class SamplingReq(BaseModel):
   session_id: str | None = None
 
 
-def check_ttl(seconds: int | None) -> int | None:
-  if seconds is not None and not 3600 <= seconds <= MAX_TTL_SECONDS:
-    raise HTTPException(400, "ttl_seconds must be between 3600 and 10 years")
-  return seconds
+def validate_target_prompt_logprobs(raw: Any, prompt_len: int) -> dict | None:
+  if raw is None:
+    return None
+  if not isinstance(raw, dict):
+    raise ValueError("target_prompt_logprobs must be a TensorData object")
+  if raw.get("dtype") != "int64":
+    raise ValueError("target_prompt_logprobs dtype must be int64")
+  shape = raw.get("shape")
+  if not (isinstance(shape, list) and len(shape) == 2 and all(isinstance(d, int) and d >= 0 for d in shape)):
+    raise ValueError("target_prompt_logprobs shape must be [prompt_len - 1, k]")
+  if shape[0] != prompt_len - 1:
+    raise ValueError(f"target_prompt_logprobs rows {shape[0]} != prompt_len - 1 ({prompt_len - 1})")
+  data = raw.get("data")
+  if not isinstance(data, list):
+    raise ValueError("target_prompt_logprobs data must be a list of ints")
+  crow, col = raw.get("sparse_crow_indices"), raw.get("sparse_col_indices")
+  if (crow is None) != (col is None):
+    raise ValueError("target_prompt_logprobs requires both sparse_crow_indices and sparse_col_indices")
+  if crow is not None:
+    if not (isinstance(crow, list) and isinstance(col, list) and len(crow) == shape[0] + 1 and len(col) == len(data)):
+      raise ValueError("invalid CSR indices in target_prompt_logprobs")
+  elif len(data) != shape[0] * shape[1]:
+    raise ValueError("target_prompt_logprobs data length does not match shape")
+  return raw
 
 
-def iso(timestamp: float | None) -> str | None:
-  return datetime.datetime.fromtimestamp(timestamp, datetime.UTC).isoformat() if timestamp else None
-
-
-def public(ckpt: Checkpoint) -> dict:
-  _, cid = parse_uri(ckpt.uri)
-  prefix = cid.split("/", 1)[0]
-  return {
-    "checkpoint_id": cid,
-    "checkpoint_type": CHECKPOINT_KINDS.get(prefix, prefix),
-    "tinker_path": ckpt.uri,
-    "size_bytes": ckpt.size,
-    "time": iso(ckpt.time),
-    "expires_at": iso(ckpt.expires_at),
-  }
-
-
-def ckpt_uri(run: str, kind: str, name: str) -> str:
-  owner, cid = parse_uri(name if name.startswith("tinker://") else f"tinker://{run}/{kind}/{name}")
-  if not cid.partition("/")[2]:
-    raise ValueError(f"bad checkpoint name {name}")
-  return f"tinker://{owner}/{cid}"
-
-
-def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
+def app(ctrl: Controller | None = None, *, control: bool = False, store=None) -> FastAPI:
   ctrl = Controller() if ctrl is None else ctrl
+  catalog_router, transfers = catalog.router(ctrl, store=store)
 
   @contextlib.asynccontextmanager
   async def lifespan(_: FastAPI):
@@ -92,6 +95,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
       while True:
         try:
           ctrl.maintain()
+          transfers.purge_expired()
         except Exception as exc:
           print(f"controller maintain failed: {exc!r}", file=sys.stderr, flush=True)
         due = ctrl.next_wake - time.monotonic() if ctrl.next_wake is not None else tick_s
@@ -104,6 +108,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
       maint_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await maint_task
+      transfers.close()
       await ctrl.aclose()
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
@@ -112,70 +117,8 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
       exc_type, lambda _, err, code=status_code: JSONResponse({"error": f"{type(err).__name__}: {err}"}, code)
     )
 
-  live_ws: dict[str, tuple[WebSocket, asyncio.Task | None]] = {}
-  closing: set[asyncio.Task] = set()
-
-  def close_later(old: WebSocket) -> None:
-    async def _close() -> None:
-      with contextlib.suppress(BaseException):
-        await old.close()
-
-    t = asyncio.create_task(_close())
-    closing.add(t)
-    t.add_done_callback(closing.discard)
-
-  @api.websocket("/internal/ws")
-  async def node_ws(ws: WebSocket) -> None:
-    await ws.accept()
-    bound_node: tuple[str, str] | None = None
-    pusher: asyncio.Task | None = None
-    send_lock = asyncio.Lock()
-
-    async def push_loop(node_id: str, boot_id: str) -> None:
-      while (node := ctrl.nodes.get(node_id)) is not None and node.boot_id == boot_id:
-        await node.push_ev.wait()
-        async with send_lock:
-          node = ctrl.nodes.get(node_id)
-          if live_ws.get(node_id, (None, None))[0] is not ws or node is None or node.boot_id != boot_id:
-            return
-          out = node.drain_push()
-          if out.tasks or out.cancel or out.stage or out.sweep is not None or out.ack:
-            await ws.send_bytes(msgspec.msgpack.encode(out))
-
-    try:
-      while True:
-        msg = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodeMsg)
-        async with send_lock:
-          if bound_node is not None and live_ws.get(bound_node[0], (None, None))[0] is not ws:
-            await ws.close()
-            return
-          reply = ctrl.handle(msg)
-          if not reply.reset:
-            old_ws, old_pusher = live_ws.get(msg.node, (None, None))
-            if old_ws is not None and old_ws is not ws:
-              if old_pusher is not None:
-                old_pusher.cancel()
-              close_later(old_ws)
-            live_ws[msg.node] = (ws, pusher if bound_node == (msg.node, msg.boot_id) else None)
-          await ws.send_bytes(msgspec.msgpack.encode(reply))
-          if reply.reset or live_ws.get(msg.node, (None, None))[0] is not ws:
-            await ws.close()
-            return
-          if bound_node != (msg.node, msg.boot_id):
-            if pusher is not None:
-              pusher.cancel()
-            bound_node = (msg.node, msg.boot_id)
-            pusher = asyncio.create_task(push_loop(*bound_node))
-            live_ws[msg.node] = (ws, pusher)
-    except (WebSocketDisconnect, RuntimeError):
-      pass
-    finally:
-      if pusher is not None:
-        pusher.cancel()
-        with contextlib.suppress(BaseException):
-          await pusher
-      if bound_node is not None and live_ws.get(bound_node[0], (None, None))[0] is ws:
-        live_ws.pop(bound_node[0], None)
+  api.include_router(ws.router(ctrl))
+  api.include_router(catalog_router)
 
   def require_run(run_id: str | None) -> dict:
     if not run_id or (record := ctrl.get_run(run_id)) is None:
@@ -230,21 +173,44 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
   api.get("/api/v1/scheduling")(ctrl.snapshot_scheduling)
   api.get("/api/v1/healthz")(lambda: {"status": "ok"})
   api.post("/api/v1/telemetry")(lambda: {"status": "accepted"})
-  api.post("/api/v1/client/config")(lambda: {"parallel_fwdbwd_chunks": False})
-  api.post("/api/v1/client/dynamic_config")(lambda: {})
+  api.post("/api/v1/client/config")(
+    lambda: {
+      "parallel_fwdbwd_chunks": False,
+      "custom_loss_server_side": True,
+      "sample_use_retrieve_futures": True,
+      "sample_join_sampling_session": True,
+    }
+  )
+  api.post("/api/v1/client/dynamic_config")(lambda: {"sample_cancel_enabled": True})
   api.get("/api/v1/get_server_capabilities")(lambda: {"supported_models": []})
 
   @api.post("/api/v1/sessions/{session_id}/finish")
-  async def finish_session(session_id: str):
-    ctrl.heartbeat_session(session_id, finish=True)
+  async def finish_session(session_id: str, req: dict[str, Any] | None = Body(None)):
+    body = req or {}
+    reason = body.get("reason")
+    rtype = reason.get("type") if isinstance(reason, dict) else reason
+    ctrl.heartbeat_session(
+      session_id, finish=True, extra={"finish_reason": rtype or "success", "finish_detail": body.get("detail")}
+    )
     return {"status": "ok"}
 
   @api.post("/api/v1/create_session")
   async def create_session(req: dict[str, Any] | None = Body(None)):
     session_id, body = f"sess-{uuid.uuid4().hex[:12]}", req or {}
     tag_meta = dict(tag.partition("=")[::2] for tag in (body.get("tags") or ()))
-    ctrl.heartbeat_session(session_id, tag_meta | (body.get("user_metadata") or {}))
+    user_meta = body.get("user_metadata") or {}
+    extra = {
+      "display_name": body.get("display_name"),
+      "project_id": body.get("project_id") or "default",
+      "user_metadata": {str(k): str(v) for k, v in user_meta.items()},
+    }
+    ctrl.heartbeat_session(session_id, tag_meta | user_meta, extra=extra)
     return {"type": "create_session", "session_id": session_id}
+
+  @api.post("/api/v1/create_custom_loss")
+  async def create_custom_loss(req: dict[str, Any] = Body()):
+    req_id, _ = ctrl.create_custom_loss(req["session_id"], int(req["custom_loss_seq_id"]), req)
+    return {"request_id": req_id}
 
   @api.post("/api/v1/session_heartbeat")
   async def session_heartbeat(session_id: str = Body(embed=True)):
@@ -299,7 +265,18 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
     body = await request.body()
     parsed = wire.parse(body)
     refs = wire.referenced_sequences(parsed) if parsed.loss_fn == "stable_reinforce" else None
-    return submit(parsed.model_id, Op.FORWARD_BACKWARD, body, parsed.seq_id or None, wire.cost(parsed), refs=refs)
+    loss_uri = None
+    if parsed.loss_fn == "custom":
+      loss_id = wire.loss_config(parsed).get("loss_id")
+      if not isinstance(loss_id, str) or (spec := ctrl.get_custom_loss(loss_id)) is None:
+        raise ValueError(f"unknown custom loss_id {loss_id!r}")
+      rec = require_run(parsed.model_id)
+      if rec.get("session") and spec.get("session_id") and spec["session_id"] != rec["session"]:
+        raise ValueError(f"custom loss {loss_id!r} belongs to another session")
+      loss_uri = loss_id
+    return submit(
+      parsed.model_id, Op.FORWARD_BACKWARD, body, parsed.seq_id or None, wire.cost(parsed), uri=loss_uri, refs=refs
+    )
 
   @api.post("/api/v1/optim_step")
   async def optim_step(model_id: str = Body(), seq_id: int | None = Body(None), adam_params: dict[str, Any] = Body({})):
@@ -326,6 +303,10 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
       args |= {"sampling_session_id": sampler.id, "owned": True}
     return submit(req.model_id, Op.SAVE_WEIGHTS_FOR_SAMPLER, args, req.seq_id)
 
+  @api.post("/api/v1/save_weights_external")
+  async def save_weights_external(req: SaveReq):
+    return submit(req.model_id, Op.SAVE_WEIGHTS_EXTERNAL, req.checkpoint("external_weights"), req.seq_id)
+
   @api.post("/api/v1/load_weights")
   async def load_weights(
     model_id: str = Body(), path: str = Body(), seq_id: int | None = Body(None), optimizer: bool = Body(False)
@@ -351,8 +332,29 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
   @api.post("/api/v1/retrieve_future")
   async def retrieve_future(request_id: str = Body(embed=True)):
     if (reply := await ctrl.wait_for_reply(request_id, WAIT)) is None:
-      return {"type": "try_again", "request_id": request_id, "queue_state": "active"}
+      return {"type": "try_again", "request_id": request_id, "queue_state": ctrl.queue_state(request_id)}
     return Response(reply.body, media_type=reply.content_type)
+
+  @api.post("/api/v1/cancel_future")
+  async def cancel_future(request_id: str = Body(embed=True)):
+    ctrl.cancel_request(request_id)
+    return {"status": "ok"}
+
+  @api.post("/api/v1/retrieve_futures")
+  async def retrieve_futures(req: dict[str, Any] = Body()):
+    target = req.get("target") or {}
+    sid = target.get("sampling_session_id")
+    if not sid:
+      raise ValueError("target.sampling_session_id is required")
+    timeout = WAIT if req.get("timeout") is None else float(req["timeout"])
+    items, cursor = await ctrl.retrieve_futures(
+      sid,
+      int(target.get("cloned_sampler_id") or 0),
+      int(req.get("prev_cursor") or 0),
+      timeout,
+      req.get("retrieved_request_ids") or (),
+    )
+    return {"completions": items, "cursor": cursor}
 
   @api.post("/api/v1/create_sampling_session")
   async def create_sampling_session(req: SamplingReq):
@@ -380,8 +382,10 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
     tokens = [int(tok) for c in chunks for tok in c.get("tokens", [])]
     if not tokens:
       raise ValueError("empty prompt is not supported")
-    if body.get("target_prompt_logprobs") is not None or (body.get("prompt_alt_tokens_k") or 0) > 0:
-      raise ValueError("target_prompt_logprobs and prompt_alt_tokens are not supported")
+    target_plp = validate_target_prompt_logprobs(body.get("target_prompt_logprobs"), len(tokens))
+    alt_k = int(body.get("prompt_alt_tokens_k") or 0)
+    if alt_k < 0:
+      raise ValueError("prompt_alt_tokens_k must be >= 0")
     last_n = body.get("prompt_logprobs_last_n")
     if last_n is not None and (not body.get("prompt_logprobs") or not 1 <= last_n <= len(tokens) - 1):
       raise ValueError("invalid prompt_logprobs_last_n")
@@ -404,46 +408,14 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
       "prompt_logprobs_last_n": last_n,
       "topk_prompt": int(body.get("topk_prompt_logprobs", 0)),
       "topk_sample": int(body.get("topk_sample_logprobs", 0)),
+      "target_prompt_logprobs": target_plp,
+      "prompt_alt_tokens_k": alt_k,
       "record_stability_info": bool(body.get("record_stability_info")),
     }
     req_id = submit(sampler_id, Op.SAMPLE, job, body.get("seq_id"), len(tokens) + num_samples * max_tokens)[
       "request_id"
     ]
     return {"request_id": req_id, "sample_sequence_ids": [f"{req_id}:{i}" for i in range(num_samples)]}
-
-  @api.get("/api/v1/training_runs/{run}/checkpoints")
-  async def list_checkpoints(run: str):
-    return {"checkpoints": [public(c) for c in ctrl.list_checkpoints(run)]}
-
-  @api.get("/api/v1/checkpoints")
-  async def list_user_checkpoints(limit: int = 100, offset: int = 0):
-    visible = ctrl.list_checkpoints()
-    window = visible[offset : offset + limit] if limit > 0 else []
-    return {
-      "checkpoints": [public(c) for c in window],
-      "cursor": {"offset": offset, "limit": limit, "total_count": len(visible)},
-    }
-
-  @api.delete("/api/v1/training_runs/{run}/checkpoints/{cid:path}")
-  async def delete_checkpoint(run: str, cid: str):
-    if not ctrl.delete_checkpoint(f"tinker://{run}/{cid}"):
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
-
-  @api.put("/api/v1/training_runs/{run}/checkpoints/{cid:path}/ttl")
-  async def set_checkpoint_ttl(run: str, cid: str, ttl_seconds: int | None = Body(None, embed=True)):
-    if not ctrl.set_checkpoint_ttl(f"tinker://{run}/{cid}", check_ttl(ttl_seconds)):
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
-
-  @api.get("/api/v1/runs/{run_id}")
-  async def run_info(run_id: str):
-    rec, workers = require_run(run_id), ctrl.workers_of(run_id)
-    return {**rec, "procs": workers, **ctrl.queued_and_in_flight(run_id), **({"worker": workers[0]} if workers else {})}
-
-  @api.get("/api/v1/sessions/{session_id}")
-  async def session_info(session_id: str):
-    if (session := ctrl.get_session(session_id)) is None:
-      raise HTTPException(404, f"no session {session_id}")
-    return session
 
   @api.get("/metrics")
   async def metrics():
@@ -477,7 +449,11 @@ def app(ctrl: Controller | None = None, *, control: bool = False) -> FastAPI:
   return api
 
 
-if __name__ == "__main__":
+def main() -> None:
   uvicorn.run(
     app(control=True), host="0.0.0.0", port=getenv("PORT", 8000), ws_max_size=getenv("WS_MAX_BYTES", 64 * 2**20)
   )
+
+
+if __name__ == "__main__":
+  main()
