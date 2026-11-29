@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 
-from tinyrl.control.process import launch, reap, target_pid
+from tinyrl.workers.process import launch, reap, target_pid
 
 RUN = "/run/tinyrl-vllm"  # each server's socket and log, private to every restored copy
 # CRIU can't save an io_uring, and uvloop's bundled libuv opens one for every loop: run vLLM's server on asyncio instead

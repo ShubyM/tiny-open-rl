@@ -97,7 +97,7 @@ def trainer_process(worker: str) -> tuple[str, int]:
   pid = state["pid"]
   assert state["kind"]["role"] == "trainer" and isinstance(pid, int) and pid > 1, state
   args = processes(pod)[pid][2]
-  assert "-m tinyrl.control.process " in args and "-m tinyrl.workers.trainer " in args, args
+  assert "-m tinyrl.workers.process " in args and "-m tinyrl.workers.trainer " in args, args
   return pod, pid
 
 
@@ -108,7 +108,7 @@ def check_processes(placed: dict, workers: dict, procs: dict, owners: list[str])
     missing = [worker for worker, s in local.items() if s["kind"]["role"] == "trainer" and s["pid"] is None]
     assert not missing, (pod, "trainers without a process", missing)
     expected = [s["pid"] for s in local.values() if s["pid"] is not None]
-    supervisors = {pid for pid, (_, _, args) in ps.items() if "-m tinyrl.control.process " in args}
+    supervisors = {pid for pid, (_, _, args) in ps.items() if "-m tinyrl.workers.process " in args}
     assert len(expected) == len(set(expected)) and set(expected) == supervisors, (pod, expected, supervisors)
     owned, groups = set(expected), {ps[pid][1] for pid in expected}
     while children := {pid for pid, (parent, _, _) in ps.items() if parent in owned} - owned:

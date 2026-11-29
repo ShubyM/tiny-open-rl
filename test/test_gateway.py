@@ -13,8 +13,8 @@ import msgspec
 from test.helpers import BusTest, serve_control
 from tinyrl.api import gateway
 from tinyrl.control import estimator
-from tinyrl.control.node_daemon import ControlClient
 from tinyrl.types import ControlMsg, NodeMsg, Op, Role, Run
+from tinyrl.workers.node_daemon import ControlClient
 
 
 class TestGatewayDedupe(BusTest):
@@ -145,9 +145,60 @@ class TestEstimator(unittest.TestCase):
     self.assertEqual(vllm_gpus, 1)
     self.assertGreater(vllm_bytes, 16_000_000_000)
 
-    check = "import sys, tinyrl.api.gateway, tinyrl.control.node_daemon; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
+    check = (
+      "import sys, tinyrl.api.gateway; "
+      "assert not ({'fsspec', 'tinyrl.storage.store'} & sys.modules.keys()); "
+      "import tinyrl.workers.node_daemon; "
+      "assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
+    )
     res = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True)
     self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class TestArchitectureInvariants(unittest.TestCase):
+  def test_one_way_layer_imports_and_sql_ownership(self):
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "tinyrl"
+    leaves = {"tinyrl", "tinyrl.types", "tinyrl.helpers", "tinyrl.trace"}
+    for path in sorted(root.rglob("*.py")):
+      if "proto" in path.parts:
+        continue
+      mod = ".".join(path.relative_to(root.parent).with_suffix("").parts).removesuffix(".__init__")
+      src = path.read_text()
+      tree = ast.parse(src, str(path))
+      deps: set[str] = set()
+      for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+          deps.update(a.name for a in node.names if a.name.startswith("tinyrl"))
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("tinyrl"):
+          deps.add(node.module)
+          for a in node.names:
+            if (root.parent / Path(*node.module.split(".")) / f"{a.name}.py").exists():
+              deps.add(f"{node.module}.{a.name}")
+      if mod in {"tinyrl.types", "tinyrl.helpers", "tinyrl.trace"}:
+        self.assertEqual(deps, set(), f"leaf {mod} must not import tinyrl modules: {deps}")
+      elif mod.startswith("tinyrl.storage"):
+        self.assertTrue(all(d in leaves or d.startswith("tinyrl.storage") for d in deps), f"{mod} -> {deps}")
+      elif mod.startswith("tinyrl.control"):
+        self.assertTrue(all(d in leaves or d.startswith("tinyrl.control") for d in deps), f"{mod} -> {deps}")
+        if mod == "tinyrl.control.controller":
+          self.assertNotIn("tinyrl.control.policy", deps)
+      elif mod.startswith("tinyrl.workers"):
+        for d in deps:
+          self.assertFalse(d.startswith("tinyrl.control"), f"{mod} must not import control: {d}")
+          self.assertNotEqual(d, "tinyrl.api.gateway")
+          self.assertNotEqual(d, "tinyrl.api.external")
+      elif mod.startswith("tinyrl.api"):
+        for d in deps:
+          self.assertFalse(d.startswith("tinyrl.workers"), f"{mod} must not import workers: {d}")
+          if mod == "tinyrl.api.gateway":
+            self.assertFalse(d.startswith("tinyrl.storage"), f"gateway must not import storage: {d}")
+        self.assertNotIn("ctrl.db", src, f"{mod} must not touch ctrl.db directly")
+      if mod != "tinyrl.control.db":
+        self.assertNotIn(".db.execute(", src, f"raw SQL outside db.py in {mod}")
+        self.assertNotIn(".db.one(", src, f"raw SQL outside db.py in {mod}")
 
 
 if __name__ == "__main__":

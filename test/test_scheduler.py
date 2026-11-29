@@ -17,9 +17,7 @@ from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
 from tinyrl.api.proto import tinker_public_pb2 as pb
 from tinyrl.control import policy
-from tinyrl.control.accounting import Charge
 from tinyrl.control.controller import Controller
-from tinyrl.control.node_daemon import NodeDaemon, WorkerHandle
 from tinyrl.control.policy import (
   QUANTUM_MS,
   REBALANCE_MS,
@@ -43,6 +41,7 @@ from tinyrl.control.policy import (
 from tinyrl.storage.store import Store
 from tinyrl.types import (
   MAX_SEQS,
+  Charge,
   Cmd,
   Done,
   Effect,
@@ -56,6 +55,7 @@ from tinyrl.types import (
   WorkerSpec,
 )
 from tinyrl.workers.model import Model
+from tinyrl.workers.node_daemon import NodeDaemon, WorkerHandle
 
 GIB = 2**30
 
@@ -115,7 +115,7 @@ class FleetSim:
   def serve(self, run: str, gpu_ms: float) -> None:
     acct = self.ctrl.account(run)
     self.ctrl.service[acct] = self.ctrl.service.get(acct, 0.0) + gpu_ms
-    self.ctrl.advance_lag()
+    self.ctrl.scheduler.advance_lag(self.ctrl)
 
   def delete(self, run: str) -> None:
     self.queue(run, 0)
@@ -144,10 +144,9 @@ class FleetSim:
 
   def _step(self, run_one_create: str | None = None) -> None:
     for _ in range(12):
-      for n in self.ctrl.nodes.values():
-        for w in n.workers.values():
-          w.hold_until = w.idle_until = 0.0
-      self.ctrl.lag_due = 0.0
+      for p in self.ctrl.scheduler.pacing.values():
+        p.hold_until = p.idle_until = 0.0
+      self.ctrl.scheduler.lag_due = 0.0
       self.ctrl.schedule()
       progressed = False
       for nid, n in list(self.ctrl.nodes.items()):
@@ -173,7 +172,7 @@ class FleetSim:
             ):
               progressed = True
             rs.fair_ms = (rs.fair_ms or 0.0) + 1.0
-            w.gpu_ms += 1.0
+            self.ctrl.scheduler.pace(nid, t.worker).gpu_ms += 1.0
             if it := rs.queue.get(t.cmd.request_id):
               it.owner = None
             n.tasks.pop(tid, None)
@@ -1229,7 +1228,7 @@ class TestMultiNodeExecution(BusTest):
     await self.create(a, account="alice")
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))
     pa = self.bus.snapshot_scheduling()["state"]["home"][a]
-    cw_a = self.bus.nodes["node-a"].workers[pa]
+    cw_a = self.bus.scheduler.pace("node-a", pa)
     self.assertGreaterEqual(cw_a.hold_until, before)
     cw_a.hold_until = expired = time.monotonic() - 1.0
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))

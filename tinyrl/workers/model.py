@@ -6,6 +6,7 @@ import contextlib
 import copy
 import logging
 import math
+import operator
 from collections.abc import Callable
 
 import numpy as np
@@ -24,6 +25,7 @@ from tinyrl.api import wire
 from tinyrl.helpers import getenv
 from tinyrl.storage import models
 from tinyrl.storage.store import nbytes, pinned_bytes
+from tinyrl.types import CUSTOM_LOSS_HOST_METHODS, validate_custom_loss_fn
 
 LigerFusedLinearCrossEntropyLoss = apply_liger = None
 with contextlib.suppress(ImportError):
@@ -152,6 +154,90 @@ LOSSES = {
   "gspo": gspo,
   "stable_reinforce": stable_reinforce,
 }
+
+_CUSTOM_ROOTS = {"torch": torch, "math": math, "operator": operator, "_operator": operator}
+
+
+def _safe_getattr(obj, name: str):
+  if (
+    not isinstance(obj, (torch.Tensor, torch.Size))
+    or not isinstance(name, str)
+    or name.startswith("_")
+    or name in CUSTOM_LOSS_HOST_METHODS
+  ):
+    raise ValueError(f"disallowed custom loss getattr {name!r}")
+  return getattr(obj, name)
+
+
+def _resolve_custom_fn(target: str):
+  if target == "builtins.getattr":
+    return _safe_getattr
+  validate_custom_loss_fn(target)
+  head, *parts = target.split(".")
+  obj = _CUSTOM_ROOTS[head]
+  for p in parts:
+    obj = getattr(obj, p)
+  if not callable(obj):
+    raise ValueError(f"custom loss target {target!r} is not callable")
+  return obj
+
+
+def _decode_custom_arg(arg, env: dict):
+  if isinstance(arg, list):
+    return [_decode_custom_arg(a, env) for a in arg]
+  if not isinstance(arg, dict) or len(arg) != 1:
+    return arg
+  k, v = next(iter(arg.items()))
+  if k == "ref":
+    return env[v]
+  if k == "tuple":
+    return tuple(_decode_custom_arg(a, env) for a in v)
+  if k == "dict":
+    return {dk: _decode_custom_arg(dv, env) for dk, dv in v.items()}
+  if k == "slice":
+    return slice(*(_decode_custom_arg(a, env) for a in v))
+  if k == "ellipsis":
+    return Ellipsis
+  if k == "float":
+    return float(v)
+  if k in ("dtype", "layout", "memory_format"):
+    val = getattr(torch, v, None) if isinstance(v, str) and not v.startswith("_") else None
+    if not isinstance(val, getattr(torch, k)):
+      raise ValueError(f"invalid custom loss {k} {v!r}")
+    return val
+  if k == "device":
+    return torch.device(v)
+  raise ValueError(f"unsupported custom loss argument encoding {k!r}")
+
+
+def eval_custom_loss(spec: dict, logprobs: torch.Tensor, datum_inputs: dict[str, torch.Tensor]):
+  """Safely execute a validated Tinker FX custom-loss graph on one datum."""
+  env: dict = {}
+  for node in spec["graph"]["nodes"]:
+    op, name, target = node["op"], node["name"], node["target"]
+    raw_args, raw_kwargs = node.get("args", ()), node.get("kwargs", {})
+    args = [_decode_custom_arg(a, env) for a in raw_args]
+    kwargs = {k: _decode_custom_arg(v, env) for k, v in raw_kwargs.items()}
+    if op == "placeholder":
+      env[name] = logprobs if target == "logprobs" else datum_inputs[target]
+    elif op == "call_function":
+      validate_custom_loss_fn(target, raw_args, raw_kwargs)
+      env[name] = _resolve_custom_fn(target)(*args, **kwargs)
+    elif op == "call_method":
+      if target in CUSTOM_LOSS_HOST_METHODS or target.startswith("_") or not hasattr(torch.Tensor, target):
+        raise ValueError(f"disallowed custom loss method {target!r}")
+      env[name] = getattr(args[0], target)(*args[1:], **kwargs)
+    elif op == "output":
+      res = args[0]
+      if not isinstance(res, tuple) or len(res) != 2 or not isinstance(res[1], dict):
+        raise ValueError("custom loss must return (scalar_loss, metrics_dict)")
+      loss, metrics = res
+      if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
+        raise ValueError(f"custom loss must return a scalar tensor, got {type(loss).__name__}")
+      return loss, {k: float(v.detach().item() if isinstance(v, torch.Tensor) else v) for k, v in metrics.items()}
+    else:
+      raise ValueError(f"disallowed custom loss op {op!r}")
+  raise ValueError("custom loss graph missing output node")
 
 
 # ***** forward pass *****
@@ -282,7 +368,11 @@ def target_logprobs(
   softcap = getattr(lm.config.get_text_config(), "final_logit_softcapping", None)  # gemma caps its logits
 
   if (
-    topk_ids is None and lm.device.type == "cuda" and type(head) is torch.nn.Linear and LigerFusedLinearCrossEntropyLoss
+    topk_ids is None
+    and targets.ndim == 2
+    and lm.device.type == "cuda"
+    and type(head) is torch.nn.Linear
+    and LigerFusedLinearCrossEntropyLoss
   ):
     w, b = head.weight.to(hidden.dtype), head.bias.to(hidden.dtype) if head.bias is not None else None
     loss = LigerFusedLinearCrossEntropyLoss(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
@@ -297,9 +387,15 @@ def target_logprobs(
     lp = logits.gather(-1, t[:, None])[:, 0] - lse
     return lp if tk is None else (lp, logits.gather(-1, tk) - lse[:, None])
 
-  if topk_ids is None:
+  if topk_ids is None and targets.ndim == 2:
     chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK))
     return torch.cat([checkpoint(chunk_lp, h, t, use_reentrant=False) for h, t in chunks]).view(targets.shape)
+  if topk_ids is None:
+    k = targets.shape[-1]
+    chunks = zip(hidden.split(CHUNK), targets.reshape(-1, k).split(CHUNK))
+    return torch.cat([checkpoint(chunk_lp, h, tk[:, 0], tk, use_reentrant=False)[1] for h, tk in chunks]).view(
+      targets.shape
+    )
   k = topk_ids.shape[-1]
   chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK), topk_ids.reshape(-1, k).split(CHUNK))
   pairs = [checkpoint(chunk_lp, h, t, tk, use_reentrant=False) for h, t, tk in chunks]
@@ -442,9 +538,13 @@ class Model:
     config: dict,
     forward_only: bool,
     stability: dict[str, bytes] | None = None,
+    custom_loss: dict | None = None,
   ):
     """Run the loss over every datum, accumulating gradients unless forward_only. Returns each datum's target logprobs, and the loss metrics."""
-    if loss_fn not in LOSSES:
+    if loss_fn == "custom":
+      if custom_loss is None:
+        raise ValueError("custom loss_fn requires a registered loss_id")
+    elif loss_fn not in LOSSES:
       raise ValueError(f"unknown loss_fn {loss_fn}, this trainer has {', '.join(LOSSES)}")
 
     lengths = [min(len(d.tokens), len(d.inputs["target_tokens"])) for d in data]
@@ -455,7 +555,7 @@ class Model:
     stab = align_stability(data, lengths, stability) if loss_fn == "stable_reinforce" else None
     lm = self.activate_run(run).train(not forward_only)
     logprobs: list[np.ndarray] = [np.zeros(0, np.float32)] * len(data)
-    total, revision = 0.0, self.state_revision
+    total, custom_metrics, revision = 0.0, {}, self.state_revision
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
     mine = sorted(range(len(lengths)), key=lambda i: lengths[i])[rank::world]
     passes = [[mine[j] for j in p] for p in batches([lengths[i] for i in mine], token_budget(lm))]
@@ -465,13 +565,29 @@ class Model:
 
     # on the gpu autocast runs the adapters' matmuls in bf16 anyway, so PEFT's upcast of each layer's input to the fp32 adapter only adds casts
     gpu = lm.device.type == "cuda"
+    rank2_targets = bool(data and data[0].inputs["target_tokens"].ndim == 2)
     try:
       with torch.set_grad_enabled(not forward_only), disable_input_dtype_casting(lm, active=gpu):
         for step in range(steps):
           batch = passes[step] if step < len(passes) else []
-          seq = [data[i] for i in batch] or [wire.Datum(np.zeros(1, np.int32), {"weights": np.zeros(1, np.float32)})]
+          if rank2_targets:
+            k_tgt = data[0].inputs["target_tokens"].shape[1]
+            dummy = wire.Datum(
+              np.zeros(1, np.int32),
+              {"target_tokens": np.zeros((1, k_tgt), np.int64), "weights": np.zeros(1, np.float32)},
+            )
+          else:
+            dummy = wire.Datum(np.zeros(1, np.int32), {"weights": np.zeros(1, np.float32)})
+          seq = [data[i] for i in batch] or [dummy]
           blens = [lengths[i] for i in batch] or [1]
-          x = batch_tensors(seq, blens, lm.device)
+          x = (
+            batch_tensors(seq, blens, lm.device)
+            if loss_fn != "custom"
+            else {
+              "ids": pad([d.tokens for d in seq], blens, np.int64, lm.device),
+              "targets": pad([d.inputs["target_tokens"] for d in seq], blens, np.int64, lm.device),
+            }
+          )
           extra: dict[str, torch.Tensor] = {}
           if "sequence_ratio_mask" in x:
             extra["sequence_ratio_mask"] = x["sequence_ratio_mask"]
@@ -487,7 +603,23 @@ class Model:
           with torch.autocast(lm.device.type, dtype=torch.bfloat16, enabled=gpu):
             res = target_logprobs(lm, x["ids"], x["targets"], topk_ids)
           lp, extra["train_head_logp"] = res if topk_ids is not None else (res, None)
-          loss = LOSSES[loss_fn](lp, x["weights"], x["sampler_logprobs"], x["advantages"], config, **extra).sum()
+          if loss_fn == "custom":
+            if batch:
+              loss = None
+              for row, i in enumerate(batch):
+                d_in = {
+                  inp["name"]: torch.from_numpy(np.array(data[i].inputs[inp["name"]], copy=True)).to(lm.device)
+                  for inp in custom_loss["inputs"]
+                  if inp["name"] != "logprobs"
+                }
+                d_loss, d_metrics = eval_custom_loss(custom_loss, lp[row, : lengths[i]], d_in)
+                loss = d_loss if loss is None else loss + d_loss
+                for mk, mv in d_metrics.items():
+                  custom_metrics[mk] = custom_metrics.get(mk, 0.0) + mv
+            else:
+              loss = lp.sum() * 0.0
+          else:
+            loss = LOSSES[loss_fn](lp, x["weights"], x["sampler_logprobs"], x["advantages"], config, **extra).sum()
           if not forward_only:
             self.state_revision += 1
             (loss * world).backward()  # FSDP averages gradients over ranks, and the loss is a sum
@@ -502,11 +634,18 @@ class Model:
         for p in self.params[run].values() if self.lora and not forward_only else ():
           if p.grad is not None:  # FSDP doesn't manage adapters added after it wrapped the model
             dist.all_reduce(p.grad.div_(world))
-        dist.all_gather_object(gathered := [None] * world, (total, [(i, logprobs[i]) for i in mine]))
-        total = sum(t for t, _ in gathered)
-        for i, lp_i in (x for _, items in gathered for x in items):
-          logprobs[i] = lp_i
-      return logprobs, {"loss:sum": total, "loss:mean": total / max(1, len(data))}
+        dist.all_gather_object(gathered := [None] * world, (total, custom_metrics, [(i, logprobs[i]) for i in mine]))
+        total = sum(t for t, _, _ in gathered)
+        custom_metrics = {}
+        for _, cm, items in gathered:
+          for mk, mv in cm.items():
+            custom_metrics[mk] = custom_metrics.get(mk, 0.0) + mv
+          for i, lp_i in items:
+            logprobs[i] = lp_i
+      metrics = {"loss:sum": total, "loss:mean": total / max(1, len(data))}
+      for mk, mv in custom_metrics.items():
+        metrics[mk] = mv / max(1, len(data)) if mk.endswith(":mean") else mv
+      return logprobs, metrics
     except Exception:
       if self.state_revision != revision:
         self.needs_recovery.add(run)

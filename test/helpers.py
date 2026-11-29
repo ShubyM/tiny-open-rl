@@ -4,15 +4,15 @@ import time
 import unittest
 import uuid
 
-import torch
-from transformers import LlamaConfig, LlamaForCausalLM
-
 from tinyrl.control.controller import Controller
 from tinyrl.types import Checkpoint
 
 
-def tiny(name: str = "") -> LlamaForCausalLM:
+def tiny(name: str = ""):
   """A two layer Llama with random weights: the same every time, and nothing to download."""
+  import torch
+  from transformers import LlamaConfig, LlamaForCausalLM
+
   torch.manual_seed(0)
   config = LlamaConfig(
     vocab_size=96,
@@ -57,7 +57,7 @@ async def serve_control(ledger: Controller, host: str = "127.0.0.1", port: int =
 
 
 class BusTest(unittest.IsolatedAsyncioTestCase):
-  """Starts an isolated SQLite Ledger per test."""
+  """Starts an isolated SQLite Controller per test."""
 
   def seed_checkpoint(self, uri, size, *, ttl=None, owned=False, version=None, meta=None):
     now = time.time()

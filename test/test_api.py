@@ -472,7 +472,15 @@ class TestAPI(BusTest):
     from unittest.mock import patch
 
     cfg = await self.post("client/config", json={})
-    self.assertEqual(cfg.json(), {"parallel_fwdbwd_chunks": False})
+    self.assertEqual(
+      cfg.json(),
+      {
+        "parallel_fwdbwd_chunks": False,
+        "custom_loss_server_side": True,
+        "sample_use_retrieve_futures": True,
+        "sample_join_sampling_session": True,
+      },
+    )
     gone = await self.post("retrieve_future", json={"request_id": "samp-missing/1-1"})
     self.assertEqual(gone.status_code, 410)
 
@@ -656,6 +664,264 @@ class TestAPI(BusTest):
       "asample", json={"base_model": "tiny", "prompt": {"chunks": [{"tokens": [1, 2]}]}, "target_prompt_logprobs": True}
     )
     self.assertEqual(bad.status_code, 400)
+
+  async def test_cancel_future_retrieve_futures_and_paused_capacity(self):
+    from unittest.mock import patch
+
+    # With a 1-GPU node registered, a 4-GPU run reports paused_capacity while a 1-GPU run reports active.
+    self.bus.handle(NodeMsg("hello", "n1", "b1", gpus=1))
+    wide = await self.post(
+      "create_model", json={"base_model": "tiny", "lora_config": {"rank": 4}, "user_metadata": {"openrl.gpus": 4}}
+    )
+    with patch.object(gateway, "WAIT", 0.02):
+      pending = (await self.post("retrieve_future", json={"request_id": wide.json()["request_id"]})).json()
+    self.assertEqual((pending["type"], pending["queue_state"]), ("try_again", "paused_capacity"))
+
+    # A 1-GPU run reports active while queued, and cancel_future cancels it cleanly.
+    narrow = await self.post("create_model", json={"base_model": "tiny", "lora_config": {"rank": 4}})
+    req_id = narrow.json()["request_id"]
+    with patch.object(gateway, "WAIT", 0.02):
+      active = (await self.post("retrieve_future", json={"request_id": req_id})).json()
+    self.assertEqual((active["type"], active["queue_state"]), ("try_again", "active"))
+    self.assertEqual((await self.post("cancel_future", json={"request_id": req_id})).status_code, 200)
+    cancelled = await self.post("retrieve_future", json={"request_id": req_id})
+    self.assertEqual(cancelled.status_code, 200)
+    self.assertIn("cancelled", cancelled.json()["error"])
+    self.bus.nodes.pop("n1", None)
+
+    # retrieve_futures returns completed samples with advancing cursor and cleans up retrieved_request_ids.
+    sid = (await self.post("create_sampling_session", json={"base_model": "tiny"})).json()["sampling_session_id"]
+    sub = await self.post(
+      "asample",
+      json={
+        "sampling_session_id": sid,
+        "seq_id": 1,
+        "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1, 2, 3, 4]}]},
+        "sampling_params": {"max_tokens": 3, "seed": 7},
+        "num_samples": 1,
+        "target_prompt_logprobs": {"dtype": "int64", "shape": [3, 2], "data": [2, 0, 3, 9, 4, -1]},
+        "prompt_alt_tokens_k": 2,
+      },
+    )
+    self.assertEqual(sub.status_code, 200)
+    sample_rid = sub.json()["request_id"]
+    await self.drain(sid)
+    polled = (
+      await self.post(
+        "retrieve_futures",
+        json={"target": {"type": "sampling_session", "sampling_session_id": sid, "cloned_sampler_id": 0}, "timeout": 1},
+      )
+    ).json()
+    self.assertEqual(len(polled["completions"]), 1)
+    self.assertEqual(
+      (polled["completions"][0]["state"], polled["completions"][0]["request_id"]), ("finished", sample_rid)
+    )
+    self.assertGreater(polled["cursor"], 0)
+    raw = await self.post("retrieve_future", json={"request_id": sample_rid}, headers={"accept": wire.PROTO})
+    resp = pb.SampleResponse.FromString(raw.content)
+    self.assertEqual(list(resp.target_prompt_logprobs.shape), [3, 2])
+    got_tplp = np.frombuffer(resp.target_prompt_logprobs.dense, np.float32).reshape(3, 2)
+    self.assertAlmostEqual(float(got_tplp[0, 0]), -1.0)
+    self.assertAlmostEqual(float(got_tplp[0, 1]), -2.0)
+    self.assertAlmostEqual(float(got_tplp[1, 1]), wire.MASK_LOGPROB)
+    self.assertAlmostEqual(float(got_tplp[2, 1]), 0.0)
+    self.assertEqual(list(resp.prompt_alt_tokens.tokens.shape), [3, 2])
+    self.assertEqual(list(resp.prompt_alt_tokens.logprobs.shape), [3, 2])
+
+    # Acknowledging retrieved_request_ids evicts the completion and advances past cursor.
+    polled2 = (
+      await self.post(
+        "retrieve_futures",
+        json={
+          "target": {"type": "sampling_session", "sampling_session_id": sid, "cloned_sampler_id": 0},
+          "prev_cursor": polled["cursor"],
+          "retrieved_request_ids": [sample_rid],
+          "timeout": 0.02,
+        },
+      )
+    ).json()
+    self.assertEqual(polled2["completions"], [])
+
+  async def test_custom_loss_and_asample_validation(self):
+    sess1 = (await self.post("create_session", json={})).json()["session_id"]
+    sess2 = (await self.post("create_session", json={})).json()["session_id"]
+    run1 = await self.create_model(session_id=sess1, model_seq_id=0)
+    run2 = await self.create_model(session_id=sess2, model_seq_id=0)
+
+    # Disallowed functions (including sandbox escapes) are rejected at creation time.
+    for seq, target, args in (
+      (0, "os.system", ["echo hi"]),
+      (10, "builtins.getattr", [{"ref": "logprobs"}, "__class__"]),
+      (11, "operator.attrgetter", ["__class__"]),
+      (12, "torch.load", ["/etc/passwd"]),
+    ):
+      bad_graph = {
+        "session_id": sess1,
+        "custom_loss_seq_id": seq,
+        "name": "evil",
+        "inputs": [{"name": "logprobs", "rank": 1}],
+        "graph": {
+          "format": 1,
+          "nodes": [
+            {"op": "placeholder", "name": "logprobs", "target": "logprobs"},
+            {"op": "call_function", "name": "x", "target": target, "args": args},
+            {"op": "output", "name": "out", "target": "output", "args": [{"tuple": [{"ref": "x"}, {"dict": {}}]}]},
+          ],
+        },
+      }
+      self.assertEqual((await self.post("create_custom_loss", json=bad_graph)).status_code, 400, target)
+
+    # Safe builtins.getattr on tensor metadata (e.g. shape) still works end to end.
+    shape_graph = {
+      "session_id": sess1,
+      "custom_loss_seq_id": 2,
+      "name": "mean_via_shape",
+      "inputs": [{"name": "logprobs", "rank": 1}],
+      "graph": {
+        "format": 1,
+        "nodes": [
+          {"op": "placeholder", "name": "logprobs", "target": "logprobs"},
+          {"op": "call_function", "name": "sh", "target": "builtins.getattr", "args": [{"ref": "logprobs"}, "shape"]},
+          {"op": "call_function", "name": "n", "target": "operator.getitem", "args": [{"ref": "sh"}, 0]},
+          {"op": "call_method", "name": "s", "target": "sum", "args": [{"ref": "logprobs"}]},
+          {"op": "call_function", "name": "d", "target": "operator.truediv", "args": [{"ref": "s"}, {"ref": "n"}]},
+          {"op": "call_function", "name": "neg", "target": "operator.neg", "args": [{"ref": "d"}]},
+          {"op": "output", "name": "out", "target": "output", "args": [{"tuple": [{"ref": "neg"}, {"dict": {}}]}]},
+        ],
+      },
+    }
+    sh_created = await self.post("create_custom_loss", json=shape_graph)
+    self.assertEqual(sh_created.status_code, 200)
+    sh_id = (await self.post("retrieve_future", json={"request_id": sh_created.json()["request_id"]})).json()["loss_id"]
+    req_sh = pb.ForwardBackwardRequest.FromString(proto_body(run1, n=3, loss_fn="custom"))
+    req_sh.loss_fn_config_v2["loss_id"].text = sh_id
+    self.assertEqual(
+      (
+        await self.result(await self.post("forward_backward", content=req_sh.SerializeToString(), headers=PROTO))
+      ).status_code,
+      200,
+    )
+
+    from tinyrl.workers.model import eval_custom_loss
+
+    with self.assertRaises(ValueError):
+      eval_custom_loss(
+        {
+          "graph": {
+            "format": 1,
+            "nodes": [
+              {"op": "placeholder", "name": "lp", "target": "logprobs"},
+              {"op": "call_function", "name": "c", "target": "builtins.getattr", "args": [{"ref": "lp"}, "__class__"]},
+              {"op": "output", "name": "o", "target": "output", "args": [{"tuple": [{"ref": "c"}, {"dict": {}}]}]},
+            ],
+          }
+        },
+        torch.zeros(2),
+        {},
+      )
+
+    # Valid loss in sess1 cannot be used by run2 in sess2.
+    good_graph = {
+      "session_id": sess1,
+      "custom_loss_seq_id": 1,
+      "name": "neg_sum",
+      "inputs": [{"name": "logprobs", "rank": 1}],
+      "graph": {
+        "format": 1,
+        "nodes": [
+          {"op": "placeholder", "name": "logprobs", "target": "logprobs"},
+          {"op": "call_method", "name": "s", "target": "sum", "args": [{"ref": "logprobs"}]},
+          {"op": "call_function", "name": "neg", "target": "operator.neg", "args": [{"ref": "s"}]},
+          {"op": "output", "name": "out", "target": "output", "args": [{"tuple": [{"ref": "neg"}, {"dict": {}}]}]},
+        ],
+      },
+    }
+    created = await self.post("create_custom_loss", json=good_graph)
+    self.assertEqual(created.status_code, 200)
+    loss_id = (await self.post("retrieve_future", json={"request_id": created.json()["request_id"]})).json()["loss_id"]
+    req = pb.ForwardBackwardRequest.FromString(proto_body(run2, n=3, loss_fn="custom"))
+    req.loss_fn_config_v2["loss_id"].text = loss_id
+    self.assertEqual(
+      (await self.post("forward_backward", content=req.SerializeToString(), headers=PROTO)).status_code, 400
+    )
+    req_ok = pb.ForwardBackwardRequest.FromString(proto_body(run1, n=3, loss_fn="custom"))
+    req_ok.loss_fn_config_v2["loss_id"].text = loss_id
+    res = await self.result(await self.post("forward_backward", content=req_ok.SerializeToString(), headers=PROTO))
+    self.assertEqual(res.status_code, 200)
+    self.assertIn("loss:sum", pb.ForwardBackwardOutput.FromString(res.content).metrics)
+
+    # Validation checks on target_prompt_logprobs and prompt_alt_tokens_k.
+    for extra in (
+      {"target_prompt_logprobs": {"dtype": "float32", "shape": [2, 1], "data": [1, 2]}},
+      {"target_prompt_logprobs": {"dtype": "int64", "shape": [9, 1], "data": [1] * 9}},
+      {"target_prompt_logprobs": {"dtype": "int64", "shape": [2, 2], "data": [1], "sparse_crow_indices": [0, 1, 1]}},
+      {"prompt_alt_tokens_k": -1},
+    ):
+      resp = await self.post(
+        "asample", json={"base_model": "tiny", "prompt": {"chunks": [{"tokens": [1, 2, 3]}]}, **extra}
+      )
+      self.assertEqual(resp.status_code, 400)
+
+  async def test_gc_cleans_completions_custom_losses_and_external_staging(self):
+    # delete_run clears sample_completions for that sampler.
+    sid = (await self.post("create_sampling_session", json={"base_model": "tiny"})).json()["sampling_session_id"]
+    await self.post(
+      "asample", json={"sampling_session_id": sid, "prompt": {"chunks": [{"tokens": [1, 2]}]}, "num_samples": 1}
+    )
+    await self.drain(sid)
+    self.assertIn((sid, 0), self.bus.sample_completions)
+    self.bus.delete_run(sid)
+    self.assertNotIn((sid, 0), self.bus.sample_completions)
+
+    # Expired inactive sessions have their custom_losses pruned on GC.
+    s_old = (await self.post("create_session", json={})).json()["session_id"]
+    s_live = (await self.post("create_session", json={})).json()["session_id"]
+    spec = {
+      "inputs": [{"name": "logprobs", "rank": 1}],
+      "graph": {
+        "format": 1,
+        "nodes": [
+          {"op": "placeholder", "name": "lp", "target": "logprobs"},
+          {"op": "call_method", "name": "s", "target": "sum", "args": [{"ref": "lp"}]},
+          {"op": "output", "name": "o", "target": "output", "args": [{"tuple": [{"ref": "s"}, {"dict": {}}]}]},
+        ],
+      },
+    }
+    _, lid_old = self.bus.create_custom_loss(s_old, 0, spec)
+    _, lid_live = self.bus.create_custom_loss(s_live, 0, spec)
+    with self.bus.db:
+      self.bus.db.execute("UPDATE sessions SET active=0, seen=0 WHERE id=?", (s_old,))
+      self.bus.db.gc(time.time(), 60)
+    self.assertIsNone(self.bus.get_custom_loss(lid_old))
+    self.assertIsNotNone(self.bus.get_custom_loss(lid_live))
+
+    # ExternalWeights sweeps expired upload dirs and download tokens, and streams round-trip bytes.
+    ext_api = gateway.app(self.bus, store=self.store)
+    ext = ext_api.state.external
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ext_api), base_url="http://tinyrl") as client:
+      up = (await client.post("/api/v1/external_weights_upload_start", json={"base_model": "tiny"})).json()
+      stage_dir = ext.uploads[up["upload_id"]]["dir"]
+      self.assertTrue(os.path.isdir(stage_dir))
+      ext.uploads[up["upload_id"]]["expires"] = 0.0
+      ext.downloads["stale-tok"] = (stage_dir, 0.0)
+      ext.sweep()
+      self.assertFalse(os.path.isdir(stage_dir))
+      self.assertEqual((ext.uploads, ext.downloads), ({}, {}))
+
+      up2 = (await client.post("/api/v1/external_weights_upload_start", json={"base_model": "tiny"})).json()
+      payloads = {"adapter_config.json": b'{"r": 4}', "adapter_model.safetensors": b"weights-bytes"}
+      for name, url in up2["urls"].items():
+        r = await client.put(url.removeprefix("http://tinyrl"), content=payloads[name])
+        self.assertEqual(r.status_code, 200)
+      fin = (await client.post("/api/v1/external_weights_upload_finish", json={"upload_id": up2["upload_id"]})).json()
+      run_id, cid = fin["tinker_path"].removeprefix("tinker://").split("/", 1)
+      urls = (await client.get(f"/api/v1/training_runs/{run_id}/checkpoints/{cid}/external_weights_urls")).json()[
+        "urls"
+      ]
+      for name, expected in payloads.items():
+        dl = await client.get(urls[name].removeprefix("http://tinyrl"))
+        self.assertEqual((dl.status_code, dl.content), (200, expected))
+    await ext.close()
 
 
 if __name__ == "__main__":

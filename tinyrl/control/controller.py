@@ -13,11 +13,11 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 
-from tinyrl.control import pager, policy
-from tinyrl.control.accounting import Charge
-from tinyrl.control.db import DB, decode
+from tinyrl.control import pager
+from tinyrl.control.db import DB
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import (
+  Charge,
   Checkpoint,
   Cmd,
   ControlMsg,
@@ -38,6 +38,8 @@ from tinyrl.types import (
   TaskKind,
   WorkerSpec,
   entry_sort_key,
+  parse_uri,
+  validate_custom_loss,
 )
 
 GC_S, LIVE_SECONDS, READ_REPLY_TTL = 10, 30, 60
@@ -63,6 +65,7 @@ class QueueItem:
   owner: Owner | None = None
   since: float = 0.0
   attempt: int = 0
+  cloned_sampler_id: int = 0
 
 
 @dataclass
@@ -92,11 +95,6 @@ class LiveWorker:
   loaded: dict[str, bool] = field(default_factory=dict)
   pid: int | None = None
   started: bool = False
-  resumed_at: float = 0.0
-  hold_until: float = 0.0
-  idle_until: float = 0.0
-  park_s: float = 0.0
-  gpu_ms: float = 0.0
   stopping: bool = False
   failed_saves: set[str] = field(default_factory=set)
   retry_save_at: float = 0.0
@@ -160,16 +158,18 @@ class Controller:
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
     self.runs: dict[str, RunState] = {}
     self.nodes: dict[str, NodeState] = {}
-    self.made, self.scheduler = 0, pager.schedule if scheduler is None else scheduler
+    self.made, self.scheduler = 0, pager.Pager() if scheduler is None else scheduler
     self.service, self.lag, self.seen, self.weights = self.db.load_accounts()
-    seq_row = self.db.one("SELECT v FROM meta WHERE k='seq'")
-    self.seq, self.accounts_dirty = (int(seq_row[0]) if seq_row else 0), False
+    self.seq, self.accounts_dirty = self.db.load_seq(), False
     self.events: deque[Event] = deque(maxlen=100_000)
     self.waiters: weakref.WeakValueDictionary[str, asyncio.Event] = weakref.WeakValueDictionary()
     self.sample_q_bytes = self.sample_r_bytes = 0
     self.sample_replies: OrderedDict[str, tuple[Reply, float, bool]] = OrderedDict()
     self.sample_seen: dict[tuple[str, int], tuple[str, float]] = {}
-    self.gc_due = self.sweep_due = self.lag_due = 0.0
+    self.sample_completions: dict[tuple[str, int], list[tuple[int, str, bool, int | None]]] = {}
+    self.completion_events: weakref.WeakValueDictionary[tuple[str, int], asyncio.Event] = weakref.WeakValueDictionary()
+    self.completion_cursor = 0
+    self.gc_due = self.sweep_due = 0.0
     self.next_wake: float | None = None
 
     grace = time.monotonic() + LEASE_MS / 1000
@@ -203,8 +203,14 @@ class Controller:
       self.db.close()
       self.db = None
 
-  def flush_sql(self, service: dict[str, float] | None = None) -> None:
-    self.db.save_accounts(self.service if service is None else service, self.lag, self.seen, self.weights, self.seq)
+  def _sched_hook(self, name: str, *args) -> None:
+    if cb := getattr(self.scheduler, name, None):
+      cb(*args)
+
+  def flush_sql(self, service: dict[str, float] | None = None, accounts: Iterable[str] | None = None) -> None:
+    self.db.save_accounts(
+      self.service if service is None else service, self.lag, self.seen, self.weights, self.seq, accounts
+    )
 
   def notify(self, req_id: str) -> None:
     if waiter := self.waiters.pop(req_id, None):
@@ -252,35 +258,78 @@ class Controller:
   def demand_runs(self) -> list[tuple[str, WorkerSpec, int]]:
     return [(self.account(r), s.run.spec, len(s.queue)) for r, s in self.runs.items() if self.has_live_spec(s)]
 
-  def advance_lag(self, capacity: dict[str, int] | None = None) -> None:
-    cap = {nid: n.gpus for nid, n in self.nodes.items() if n.gpus and not n.draining} if capacity is None else capacity
-    demand = policy.account_demand(self.demand_runs(), cap)
-    lg, sn = policy.update_lag(self.lag, self.seen, self.service, float(sum(cap.values())), demand, self.weights)
-    if lg != self.lag or sn != self.seen:
-      self.lag, self.seen, self.accounts_dirty = lg, sn, True
-
-  def ready_lag(self, run_id: str) -> float:
-    return policy.ready_lag(self.lag, self.seen, self.service, self.account(run_id))
-
   # --- sessions, runs & checkpoints ---
 
-  def heartbeat_session(self, sid: str, metadata: dict | None = None, *, finish: bool = False) -> None:
+  def heartbeat_session(
+    self, sid: str, metadata: dict | None = None, *, finish: bool = False, extra: dict | None = None
+  ) -> None:
     with self.db:
-      self.db.save_session(sid, time.time(), metadata, finish=finish)
+      self.db.save_session(sid, time.time(), metadata, finish=finish, extra=extra)
 
-  def get_session(self, sid: str) -> dict | None:
-    if (loaded := self.db.load_session(sid)) is None:
-      return None
-    cr, seen, meta = loaded
-    runs = sorted(r for r, s in self.runs.items() if s.run.session == sid)
+  def _format_session(
+    self, sid: str, cr: float, seen: float, meta: dict, extra: dict, active: bool, runs: list[str], now: float
+  ) -> dict:
+    tr_ids = [r for r in runs if self.runs[r].run.role == Role.TRAINER]
+    samp_ids = [r for r in runs if self.runs[r].run.role == Role.SAMPLER]
+    user_meta = {str(k): str(v) for k, v in (extra.get("user_metadata") or meta).items()} or None
     return {
       "session_id": sid,
       "created": cr,
       "seen": seen,
-      "live": time.time() - seen < LIVE_SECONDS,
+      "active": active,
+      "live": now - seen < LIVE_SECONDS,
       "runs": runs,
       "metadata": meta,
+      "training_run_ids": tr_ids,
+      "sampler_ids": samp_ids,
+      "user_metadata": user_meta,
+      "display_name": extra.get("display_name"),
+      "project_id": extra.get("project_id") or "default",
+      "finish_reason": extra.get("finish_reason"),
     }
+
+  def get_session(self, sid: str) -> dict | None:
+    if (loaded := self.db.load_session(sid)) is None:
+      return None
+    runs = sorted(r for r, s in self.runs.items() if s.run.session == sid)
+    return self._format_session(sid, *loaded, runs, time.time())
+
+  def list_session_records(self) -> list[dict]:
+    now, by_sess = time.time(), {}
+    for r, s in self.runs.items():
+      if s.run.session:
+        by_sess.setdefault(s.run.session, []).append(r)
+    return [
+      self._format_session(sid, cr, seen, meta, extra, active, sorted(by_sess.get(sid, ())), now)
+      for sid, cr, seen, meta, extra, active in self.db.list_sessions()
+    ]
+
+  def list_sessions(self, limit: int = 20, offset: int = 0) -> list[str]:
+    all_ids = [r[0] for r in self.db.list_sessions()]
+    return all_ids[offset : offset + limit] if limit > 0 else []
+
+  def assign_session_project(self, sid: str, project_id: str) -> bool:
+    if not project_id:
+      raise ValueError("project_id is required")
+    if (loaded := self.db.load_session(sid)) is None:
+      return False
+    _, _, _, extra, _ = loaded
+    with self.db:
+      self.db.save_session(sid, time.time(), extra={**extra, "project_id": project_id})
+    return True
+
+  def create_custom_loss(self, session_id: str, seq_id: int, spec: dict) -> tuple[str, str]:
+    validate_custom_loss(spec)
+    loss_id = f"{session_id}-loss-{seq_id}"
+    req_id = f"{loss_id}/0-0"
+    reply = Reply(True, "application/json", json.dumps({"type": "create_custom_loss", "loss_id": loss_id}).encode())
+    with self.db:
+      self.db.save_custom_loss(loss_id, session_id, {**spec, "session_id": session_id, "loss_id": loss_id})
+      self.db.save_reply(req_id, reply, time.time() + REPLY_TTL)
+    return req_id, loss_id
+
+  def get_custom_loss(self, loss_id: str) -> dict | None:
+    return self.db.get_custom_loss(loss_id)
 
   def end_session(self, sid: str) -> None:
     live = sorted(r for r, s in self.runs.items() if s.live and s.run.session == sid)
@@ -290,9 +339,9 @@ class Controller:
         self.delete_run(r)
     with self.db:
       if any(queued):
-        self.db.execute("UPDATE sessions SET seen=? WHERE id=?", (time.time(), sid))
+        self.db.touch_session(sid, time.time())
       else:
-        self.db.execute("UPDATE sessions SET active=0 WHERE id=?", (sid,))
+        self.db.deactivate_session(sid)
 
   def create_run(self, run: Run) -> None:
     state = RunState(run, time.time())
@@ -337,6 +386,10 @@ class Controller:
         else:
           queued.append(cid)
       self.sample_seen = {k: v for k, v in self.sample_seen.items() if k[0] != run_id}
+      self.sample_completions = {k: v for k, v in self.sample_completions.items() if k[0] != run_id}
+      for k in [k for k in list(self.completion_events) if k[0] == run_id]:
+        if ev := self.completion_events.pop(k, None):
+          ev.set()
       now, dropped = time.time(), list(s.queue)
       u = replace(s, status=RunStatus.DELETED, owner=None, snapshot=None, deleted_at=now)
       with self.db:
@@ -372,15 +425,67 @@ class Controller:
     self.put_checkpoint(replace(ckpt, expires_at=time.time() + ttl if ttl else None))
     return True
 
+  def set_checkpoint_public(self, uri: str, public: bool) -> bool:
+    if (ckpt := self.get_checkpoint(uri)) is None:
+      return False
+    self.put_checkpoint(replace(ckpt, meta={**ckpt.meta, "public": public}))
+    return True
+
+  def copy_weights(
+    self,
+    source_path: str,
+    *,
+    session_id: str | None = None,
+    model_seq_id: int | None = None,
+    destination_project_id: str | None = None,
+    ttl_seconds: int | None = None,
+  ) -> str:
+    src = self.get_checkpoint(source_path)
+    if src is None:
+      raise LookupError(f"no checkpoint at {source_path}")
+    src_run_id, src_cid = parse_uri(source_path)
+    kind = src_cid.split("/", 1)[0]
+    if session_id and model_seq_id is not None:
+      dest_run_id = f"{session_id}-{model_seq_id}"
+    else:
+      dest_run_id = str(uuid.uuid4())
+    src_run = self.runs.get(src_run_id)
+    base = src.meta.get("base") or (src_run.run.base if src_run else "")
+    rank = int(src.meta.get("rank") or (src_run.run.rank if src_run else 0))
+    dest_uri = f"tinker://{dest_run_id}/{kind}/copy-{uuid.uuid4().hex[:8]}"
+    now = time.time()
+    meta = {**src.meta, **({"project_id": destination_project_id} if destination_project_id else {})}
+    copied = Checkpoint(dest_uri, src.version, src.size, now, now + ttl_seconds if ttl_seconds else None, False, meta)
+    with self.db:
+      if dest_run_id not in self.runs:
+        rs = RunState(Run(dest_run_id, base, rank, session_id or ""), now, status=RunStatus.SAVED)
+        self.db.save_run(rs)
+        self.runs[dest_run_id] = rs
+      self.db.save_checkpoint(copied)
+    return dest_uri
+
+  def register_uploaded_checkpoint(
+    self, base_model: str, rank: int, lora: dict, version: str, size: int, meta: dict
+  ) -> str:
+    run_id, now = str(uuid.uuid4()), time.time()
+    uri = f"tinker://{run_id}/external_weights/uploaded"
+    rs = RunState(Run(run_id, base_model, rank, "", None, lora), now, status=RunStatus.SAVED)
+    ckpt = Checkpoint(uri, version, size, now, None, False, meta)
+    with self.db:
+      self.db.save_run(rs)
+      self.db.save_checkpoint(ckpt)
+    self.runs[run_id] = rs
+    return uri
+
   def delete_checkpoint(self, uri: str) -> bool:
     if self.get_checkpoint(uri) is None:
       return False
     with self.db:
-      self.db.execute("DELETE FROM checkpoints WHERE uri=?", (uri,))
+      self.db.delete_checkpoint(uri)
     return True
 
   def live_versions(self) -> list[str]:
-    stab = {r for (r,) in self.db.execute("SELECT DISTINCT ref FROM stability WHERE expires>?", (time.time(),))}
+    stab = self.db.live_stability_refs(time.time())
     vers = {c.version for c in self.list_checkpoints() if c.version} | stab
     vers |= {v for n in self.nodes.values() for t in n.tasks.values() for v in (t.version, t.snapshot) if v}
     for s in self.runs.values():
@@ -399,8 +504,7 @@ class Controller:
     if self.is_sampler(run_id):
       hit = self.sample_seen.get((run_id, seq_id))
       return hit[0] if hit and hit[1] > now else None
-    row = self.db.one("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run_id, seq_id, now))
-    return row[0] if row else None
+    return self.db.find_dedup(run_id, seq_id, now)
 
   def submit_command(
     self, run_id: str, op: Op, body: bytes, seq_id=None, cost=1, uri=None, stability_refs=None, *, schedule: bool = True
@@ -427,7 +531,8 @@ class Controller:
         raise QueueFullError("sampling queue memory limit reached")
       self.sample_q_bytes += len(body)
       ckpt = self.get_checkpoint(s.run.model_path) if s.run.model_path else None
-      s.queue[req_id] = QueueItem(cmd, version=ckpt.version if ckpt else None)
+      clone_id = (seq_id // 1_000_000_000) if (seq_id is not None and seq_id >= 0) else 0
+      s.queue[req_id] = QueueItem(cmd, version=ckpt.version if ckpt else None, cloned_sampler_id=clone_id)
       if seq_id is not None:
         self.sample_seen[run_id, seq_id] = (req_id, now + SESSION_TTL)
       if s.run.model_path and ckpt is None:
@@ -491,9 +596,82 @@ class Controller:
     return heads
 
   def hydrate_cmd(self, req_id: str) -> Cmd:
-    row = self.db.one("SELECT body, stab FROM commands WHERE id=?", (req_id,))
-    body, stab = (bytes(row[0]), decode(row[1]) if row[1] else None) if row else (b"", None)
-    return replace(self.runs[req_id.partition("/")[0]].queue[req_id].cmd, body=body, stability=stab)
+    body, stab = self.db.load_command_payload(req_id)
+    item = self.runs[req_id.partition("/")[0]].queue[req_id]
+    cl = self.get_custom_loss(item.uri) if item.cmd.op == Op.FORWARD_BACKWARD and item.uri else None
+    return replace(item.cmd, body=body, stability=stab, custom_loss=cl)
+
+  def queue_state(self, req_id: str) -> str:
+    rid = req_id.partition("/")[0]
+    s = self.runs.get(rid)
+    if s is None or not s.live or req_id not in s.queue:
+      return "active"
+    if not any(n.gpus >= s.run.spec.gpus for n in self.healthy_nodes().values()):
+      return "paused_capacity"
+    return "active"
+
+  def cancel_request(self, req_id: str) -> bool:
+    rid = req_id.partition("/")[0]
+    s = self.runs.get(rid)
+    item = s.queue.get(req_id) if s else None
+    if s is None or item is None:
+      return False
+    err = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
+    if s.run.role == Role.SAMPLER:
+      if item.owner and item.task_id and (n := self.live_node(item.owner)) is not None:
+        n.cancel_task(item.task_id)
+        n.wake()
+      self.finish_sample(req_id, item.owner, err, None, item.attempt)
+    else:
+      if item.owner and item.task_id and (n := self.live_node(item.owner)) is not None:
+        if any(t.id == item.task_id for t in n.new_tasks):
+          n.tasks.pop(item.task_id, None)
+          n.new_tasks = [t for t in n.new_tasks if t.id != item.task_id]
+      self.finish_train(req_id, item.owner, err)
+    self.schedule()
+    return True
+
+  async def retrieve_futures(
+    self,
+    sampling_session_id: str,
+    cloned_sampler_id: int = 0,
+    prev_cursor: int = 0,
+    timeout: float = 30.0,
+    retrieved_request_ids: list[str] = (),
+  ) -> tuple[list[dict], int]:
+    key = (sampling_session_id, cloned_sampler_id)
+    for rid in retrieved_request_ids:
+      if popped := self.sample_replies.pop(rid, None):
+        self.sample_r_bytes -= len(popped[0].body)
+    if key in self.sample_completions:
+      kept = [c for c in self.sample_completions[key] if c[0] > prev_cursor]
+      if kept:
+        self.sample_completions[key] = kept
+      else:
+        del self.sample_completions[key]
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+      ready = [c for c in self.sample_completions.get(key, ()) if c[0] > prev_cursor]
+      if ready or (rem := deadline - time.monotonic()) <= 0:
+        break
+      ev = self.completion_events.get(key)
+      if ev is None:
+        ev = asyncio.Event()
+        self.completion_events[key] = ev
+      ev.clear()
+      with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(ev.wait(), rem)
+
+    ready = [c for c in self.sample_completions.get(key, ()) if c[0] > prev_cursor]
+    cursor = ready[-1][0] if ready else prev_cursor
+    items = [
+      {"state": "finished", "request_id": rid, "response_payload_uncompressed_size": sz}
+      if ok
+      else {"state": "failed", "request_id": rid}
+      for _, rid, ok, sz in ready
+    ]
+    return items, cursor
 
   def apply_charge(
     self, state: RunState, cmd: Cmd, reply: Reply, charge: Charge | None, counters: dict, service: dict
@@ -551,6 +729,8 @@ class Controller:
         nxt.owner = None
 
     updates = [*peers, nxt]
+    charged = self.account(cmd.run) if (charge and charge.gpu_ms) else ""
+    dirty_accts = None if self.accounts_dirty else ((charged,) if charged else ())
     with self.db:
       self.db.remove_command(req_id, cmd.run, deleting=deleting)
       self.db.save_reply(req_id, reply, now + REPLY_TTL)
@@ -559,13 +739,15 @@ class Controller:
         for cid in s.queue:
           if cid != req_id:
             self.db.save_reply(cid, err, now + REPLY_TTL)
-      self.flush_sql(service)
+      self.flush_sql(service, dirty_accts)
       if checkpoint and reply.ok:
         self.db.save_checkpoint(checkpoint)
       for u in updates:
         self.db.save_run(u)
 
     self.service = service
+    if dirty_accts is None:
+      self.accounts_dirty = False
     for u in updates:
       self.runs[u.run.id] = u
     for cid in list(s.queue) if deleting else [req_id]:
@@ -598,6 +780,13 @@ class Controller:
     fair_ms = self.apply_charge(s, item.cmd, clean, charge, s.counters, self.service)
     s.fair_ms = fair_ms if s.queue else None
     self.accounts_dirty |= bool(charge and charge.gpu_ms)
+    self.completion_cursor += 1
+    ckey = (s.run.id, item.cloned_sampler_id)
+    self.sample_completions.setdefault(ckey, []).append(
+      (self.completion_cursor, req_id, clean.ok, len(clean.body) if clean.ok else None)
+    )
+    if ev := self.completion_events.get(ckey):
+      ev.set()
     self.notify(req_id)
     return True
 
@@ -678,6 +867,7 @@ class Controller:
   def discard_worker(self, node: NodeState, wid: str) -> None:
     if (w := node.workers.get(wid)) is not None and not w.started and not node.worker_tasks(wid):
       del node.workers[wid]
+      self._sched_hook("on_drop", node.id, wid)
 
   def set_stage(self, node: NodeState, versions: Iterable[str]) -> None:
     node.stage = tuple(sorted(versions))
@@ -695,7 +885,9 @@ class Controller:
     ver = (
       self.checkpoint_version(item.uri or "")
       if op == Op.LOAD_WEIGHTS
-      else (uuid.uuid4().hex if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER) else None)
+      else (
+        uuid.uuid4().hex if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER, Op.SAVE_WEIGHTS_EXTERNAL) else None
+      )
     )
     snap = s.snapshot if (s.status == RunStatus.SAVED and run_id not in w.loaded and op != Op.LOAD_WEIGHTS) else None
     self._send(
@@ -727,7 +919,7 @@ class Controller:
     if task.kind == TaskKind.TRAIN:
       s = self.runs[task.cmd.run]
       it, at = s.queue[task.cmd.request_id], time.time()
-      slim = replace(task, cmd=replace(task.cmd, body=b"", stability=None))
+      slim = replace(task, cmd=replace(task.cmd, body=b"", stability=None, custom_loss=None))
       with self.db:
         self.db.claim_command(task.cmd.request_id, node.id, node.boot_id, at, slim, replace(s, owner=owner))
       s.owner, it.task_id, it.owner, it.since = owner, task.id, owner, at
@@ -759,6 +951,7 @@ class Controller:
         self._send(node, TaskKind.STOP, w, now)
       else:
         node.workers.pop(w.id, None)
+        self._sched_hook("on_drop", node.id, w.id)
 
   # --- node liveness & protocol ---
 
@@ -767,8 +960,10 @@ class Controller:
     return {nid: n.gpus for nid, n in self.nodes.items() if n.gpus}
 
   def expire_node(self, nid: str, bid: str) -> None:
-    if self.live_node(("", nid, bid)) is not None:
+    if (old := self.live_node(("", nid, bid))) is not None:
       del self.nodes[nid]
+      for wid in old.workers:
+        self._sched_hook("on_drop", nid, wid)
     self.record_event(Ev.NODE_LOST, {"node": nid})
     for s in list(self.runs.values()):
       if s.run.role == Role.TRAINER:
@@ -790,6 +985,7 @@ class Controller:
 
   def drop_worker(self, node: NodeState, wid: str) -> None:
     w, owner = node.workers.pop(wid, None), (wid, node.id, node.boot_id)
+    self._sched_hook("on_drop", node.id, wid)
     self.reclaim_samples(lambda it: it.owner == owner)
     self.clear_owners(lambda s: s.owner == owner)
     if w and w.started:
@@ -834,9 +1030,8 @@ class Controller:
       if done.dead or (failed and task.kind == TaskKind.TRAIN):
         self.drop_worker(node, task.worker)
       elif w:
-        w.started, w.gpu_ms = True, w.gpu_ms + (done.charge.gpu_ms if done.charge else 0.0)
-        if cb := getattr(self.scheduler, "on_done", None):
-          cb(w, task, done, now)
+        w.started = True
+        self._sched_hook("on_done", node.id, task.worker, task, done, now)
         if task.kind == TaskKind.TRAIN:
           w.loaded.pop(task.cmd.run, None)
           if eff.loaded:
@@ -848,7 +1043,8 @@ class Controller:
       if failed:
         self.drop_worker(node, task.worker)
       elif w:
-        w.gpus, w.park_s, w.hold_until, w.idle_until = (), done.duration_s, 0.0, 0.0
+        w.gpus = ()
+        self._sched_hook("on_park", node.id, task.worker, done.duration_s)
     elif task.kind == TaskKind.DROP:
       if done.dead:
         self.drop_worker(node, task.worker)
@@ -929,11 +1125,9 @@ class Controller:
 
   def maintain(self) -> None:
     changed, now, mono = self.expire_nodes(), time.time(), time.monotonic()
-    for (sid,) in self.db.execute(
-      "SELECT id FROM sessions WHERE active=1 AND seen<=?", (now - SESSION_GRACE,)
-    ).fetchall():
+    for sid in self.db.stale_sessions(now - SESSION_GRACE):
       self.end_session(sid)
-    self.advance_lag()
+    self._sched_hook("on_maintain", self)
     run_gc = mono >= self.gc_due
     if run_gc or self.accounts_dirty:
       with self.db:
@@ -943,16 +1137,25 @@ class Controller:
       self.accounts_dirty = False
       if run_gc:
         self.gc_due = mono + GC_S
+        expired: set[str] = set()
         for req_id, (_, exp, _) in list(self.sample_replies.items()):
           if exp <= now:
             self.sample_r_bytes -= len(self.sample_replies.pop(req_id)[0].body)
+            expired.add(req_id)
+        if expired:
+          for k in list(self.sample_completions):
+            kept = [c for c in self.sample_completions[k] if c[1] not in expired]
+            if kept:
+              self.sample_completions[k] = kept
+            else:
+              del self.sample_completions[k]
         self.sample_seen = {k: v for k, v in self.sample_seen.items() if v[1] > now}
-        live_s = {sid for (sid,) in self.db.execute("SELECT id FROM sessions")}
+        live_s = self.db.session_ids()
         cutoff = now - SESSION_TTL
         self.runs = {
           r: s for r, s in self.runs.items() if s.live or s.deleted_at > cutoff or s.queue or s.run.session in live_s
         }
-        self.db.execute("PRAGMA incremental_vacuum(256)")
+        self.db.vacuum()
     if changed or (self.next_wake is not None and mono >= self.next_wake):
       self.schedule()
 
