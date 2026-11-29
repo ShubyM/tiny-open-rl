@@ -14,12 +14,24 @@ import uuid
 
 import msgspec
 
-from tinyrl.control.accounting import Charge, Wave
-from tinyrl.control.process import Process
 from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv
 from tinyrl.storage.store import Store
 from tinyrl.trace import span
-from tinyrl.types import ControlMsg, Done, FencedError, NodeMsg, Reply, Role, Task, TaskKind, WorkerInfo, WorkerSpec
+from tinyrl.types import (
+  Charge,
+  ControlMsg,
+  Done,
+  FencedError,
+  NodeMsg,
+  Reply,
+  Role,
+  Task,
+  TaskKind,
+  WorkerInfo,
+  WorkerSpec,
+)
+from tinyrl.workers.accounting import Wave
+from tinyrl.workers.process import Process
 from tinyrl.workers.sampler import Sampler
 
 GPUS, DRAIN_S, TICK = getenv("GPUS", 1), getenv("DRAIN_S", 20.0), getenv("TICK", 0.25)

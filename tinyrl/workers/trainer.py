@@ -91,7 +91,9 @@ class Trainer:
       if cmd.op == Op.FORWARD_BACKWARD:
         req = wire.parse(cmd.body)
         fb = (cmd.run, wire.datums(req), req.loss_fn or "cross_entropy", wire.loss_config(req), req.forward_only)
-        logprobs, metrics = self.call_model("forward_backward", *fb, self.read_stability(cmd.stability))
+        logprobs, metrics = self.call_model(
+          "forward_backward", *fb, self.read_stability(cmd.stability), cmd.custom_loss
+        )
         reply = Reply(True, wire.PROTO, wire.output(logprobs, metrics))
       else:
         args = json.loads(cmd.body)
@@ -100,8 +102,8 @@ class Trainer:
             self.call_model("create_run", cmd.run, args["base_model"], args["rank"], args["lora"])
           case Op.OPTIM_STEP:
             reply = ok({"type": cmd.op, "metrics": self.call_model("optim_step", cmd.run, args["adam_params"])})
-          case Op.SAVE_WEIGHTS | Op.SAVE_WEIGHTS_FOR_SAMPLER:
-            sampler = cmd.op == Op.SAVE_WEIGHTS_FOR_SAMPLER
+          case Op.SAVE_WEIGHTS | Op.SAVE_WEIGHTS_FOR_SAMPLER | Op.SAVE_WEIGHTS_EXTERNAL:
+            sampler = cmd.op != Op.SAVE_WEIGHTS
             checkpoint = self.save(
               cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), version
             )
@@ -143,7 +145,7 @@ class Trainer:
 
 
 def main(path: str) -> None:
-  from tinyrl.control.process import die_with_parent, serve
+  from tinyrl.workers.process import die_with_parent, serve
 
   die_with_parent()  # also for torchrun ranks, whose sessions are outside their launcher's process group
   if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:

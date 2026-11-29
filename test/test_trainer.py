@@ -566,7 +566,7 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
     import sys
 
     from test.test_process import require_unix
-    from tinyrl.control.process import Process
+    from tinyrl.workers.process import Process
 
     require_unix()
     base = tempfile.mkdtemp()

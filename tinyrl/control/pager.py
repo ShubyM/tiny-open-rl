@@ -16,6 +16,18 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class WorkerPacing:
+  resumed_at: float = 0.0
+  hold_until: float = 0.0
+  idle_until: float = 0.0
+  park_s: float = 0.0
+  gpu_ms: float = 0.0
+
+
+_ZERO_PACING = WorkerPacing()
+
+
+@dataclass
 class FleetView:
   nodes: dict[str, NodeState]
   cap: dict[str, int]
@@ -36,7 +48,7 @@ def eligible_stage(w: LiveWorker, active: list[Task], staged: set[str]) -> tuple
   return ({v} & staged if v is not None else set()), v is None
 
 
-def build_view(ctrl: Controller, nodes: dict[str, NodeState]) -> FleetView:
+def build_view(ctrl: Controller, nodes: dict[str, NodeState], ready_lag: Callable[[str], float]) -> FleetView:
   cap = {nid: n.gpus for nid, n in nodes.items()}
   live = [(nid, w) for nid, n in nodes.items() for w in n.workers.values() if not w.stopping]
   s_runs: dict[WorkerSpec, list[str]] = {}
@@ -56,7 +68,7 @@ def build_view(ctrl: Controller, nodes: dict[str, NodeState]) -> FleetView:
     owned = s_runs.get(w.spec, ()) if w.spec.role == Role.SAMPLER else t_runs[nid, w.id]
     ready = [r for r in owned if ctrl.runs[r].queue]
     placed[nid, w.id] = policy.Placed(
-      nid, w.id, w.spec, bool(ready), max(map(ctrl.ready_lag, ready), default=0.0), len(owned)
+      nid, w.id, w.spec, bool(ready), max(map(ready_lag, ready), default=0.0), len(owned)
     )
   return FleetView(nodes, cap, s_runs, s_specs, s_want, t_runs, placed)
 
@@ -118,7 +130,7 @@ def evict_workers(ctrl: Controller, v: FleetView, now: float) -> None:
         ctrl.evict_worker(node, w, now)
 
 
-def place_workers(ctrl: Controller, v: FleetView) -> None:
+def place_workers(ctrl: Controller, v: FleetView, ready_lag: Callable[[str], float]) -> None:
   """Page in workers for unowned ready runs, scale sampler pools, and set declarative checkpoint staging."""
   sampled = {s.run.train_run for s in ctrl.runs.values() if s.live and s.run.train_run}
   spares = {
@@ -157,13 +169,13 @@ def place_workers(ctrl: Controller, v: FleetView) -> None:
         spares.remove(reused)
         chosen = reused
       else:
-        v.t_runs[target, add(target, spec, True, ctrl.ready_lag(rid), 1)] = [rid]
+        v.t_runs[target, add(target, spec, True, ready_lag(rid), 1)] = [rid]
         continue
     else:
       continue
     v.t_runs[chosen].append(rid)
     cur = v.placed[chosen]
-    v.placed[chosen] = replace(cur, busy=True, lag=max(cur.lag, ctrl.ready_lag(rid)), runs=len(v.t_runs[chosen]))
+    v.placed[chosen] = replace(cur, busy=True, lag=max(cur.lag, ready_lag(rid)), runs=len(v.t_runs[chosen]))
 
   for nid, wid in spares:
     ctrl.discard_worker(v.nodes[nid], wid)
@@ -185,7 +197,15 @@ def place_workers(ctrl: Controller, v: FleetView) -> None:
     ctrl.set_stage(v.nodes[nid], vers)
 
 
-def plan_node(ctrl: Controller, nid: str, node: NodeState, t_runs: dict, lag_of: Callable, now: float):
+def plan_node(
+  ctrl: Controller,
+  nid: str,
+  node: NodeState,
+  t_runs: dict,
+  pacing: dict[tuple[str, str], WorkerPacing],
+  lag_of: Callable,
+  now: float,
+):
   fixed, occupied, inputs, ready_map, dl = {}, set(), {}, {}, []
   for wid, w in node.workers.items():
     active = node.worker_tasks(wid)
@@ -200,11 +220,12 @@ def plan_node(ctrl: Controller, nid: str, node: NodeState, t_runs: dict, lag_of:
         ready_map[wid] = set(ctrl.sample_heads(w.spec, elig, allow_base))
       continue
 
+    pw = pacing.get((nid, wid), _ZERO_PACING)
     if w.spec.role == Role.TRAINER:
       heads = {r: h for r in t_runs.get((nid, wid), ()) if (h := ctrl.train_head(r)) is not None}
-      in_grace = bool(w.gpus and w.idle_until > now)
+      in_grace = bool(w.gpus and pw.idle_until > now)
       if in_grace:
-        dl.append(w.idle_until)
+        dl.append(pw.idle_until)
       fin = any(
         og and ((r in heads and heads[r].cmd.op == Op.OPTIM_STEP) or (not heads and in_grace))
         for r, og in w.loaded.items()
@@ -218,9 +239,9 @@ def plan_node(ctrl: Controller, nid: str, node: NodeState, t_runs: dict, lag_of:
       demand, gang = (policy.Demand.READY if ready_runs else policy.Demand.IDLE), False
 
     ready_map[wid] = ready_runs
-    lag = max(map(lag_of, ready_runs), default=-w.gpu_ms)
+    lag = max(map(lag_of, ready_runs), default=-pw.gpu_ms)
     inputs[wid] = policy.Worker(
-      w.spec.gpus, w.spec.exclusive, demand, w.gpus, w.bound, gang, w.hold_until, lag, w.gpu_ms
+      w.spec.gpus, w.spec.exclusive, demand, w.gpus, w.bound, gang, pw.hold_until, lag, pw.gpu_ms
     )
 
   chosen, wake_at = policy.plan_gpus(inputs, node.gpus, now, occupied, {g for b in fixed.values() for g in b})
@@ -236,7 +257,8 @@ def plan_node(ctrl: Controller, nid: str, node: NodeState, t_runs: dict, lag_of:
       continue
     if any(not set(o.gpus).isdisjoint(block) for oid, o in node.workers.items() if oid != wid):
       continue
-    prio = (w.spec.exclusive, round(max(map(lag_of, rr)), 3), round(-w.gpu_ms, 3), bool(w.gpus), nid, wid)
+    gpu_ms = pacing.get((nid, wid), _ZERO_PACING).gpu_ms
+    prio = (w.spec.exclusive, round(max(map(lag_of, rr)), 3), round(-gpu_ms, 3), bool(w.gpus), nid, wid)
     cands.append((prio, node, w, block))
   return keep, dl, cands
 
@@ -249,11 +271,13 @@ def grant_worker(
   block: tuple[int, ...],
   fair: dict,
   lag_of: Callable,
+  pace: Callable[[str, str], WorkerPacing],
   now: float,
 ) -> bool:
   def arm() -> None:
     if block and w.gpus != block:
-      w.resumed_at, w.hold_until = now, now + policy.QUANTUM_MS / 1000
+      p = pace(node.id, w.id)
+      p.resumed_at, p.hold_until = now, now + policy.QUANTUM_MS / 1000
 
   if w.spec.role == Role.TRAINER:
     heads = [h.cmd for r in v.t_runs.get((node.id, w.id), ()) if (h := ctrl.train_head(r)) is not None]
@@ -307,7 +331,7 @@ def worker_holds(ctrl: Controller, node: NodeState, wid: str) -> list[tuple[str,
   return [(a, width * c / len(tasks)) for a, c in counts.items()]
 
 
-def dispatch_and_park(ctrl: Controller, v: FleetView, now: float, deadlines: list[float]) -> None:
+def dispatch_and_park(ctrl: Controller, v: FleetView, pager: Pager, now: float, deadlines: list[float]) -> None:
   fair = {r: s.fair_ms or 0.0 for r, s in ctrl.runs.items() if s.live and s.queue}
   demand = ctrl.demand_runs()
   holds = {(nid, wid): sh for nid, n in v.nodes.items() for wid in n.workers if (sh := worker_holds(ctrl, n, wid))}
@@ -322,13 +346,13 @@ def dispatch_and_park(ctrl: Controller, v: FleetView, now: float, deadlines: lis
 
     cands, keeps, final_dl = [], {}, []
     for nid, node in v.nodes.items():
-      keeps[nid], dl, nc = plan_node(ctrl, nid, node, v.t_runs, lag_of, now)
+      keeps[nid], dl, nc = plan_node(ctrl, nid, node, v.t_runs, pager.pacing, lag_of, now)
       final_dl.extend(dl)
       cands.extend(nc)
 
     cands.sort(key=lambda e: e[0], reverse=True)
     for _, node, w, block in cands:
-      if grant_worker(ctrl, v, node, w, block, fair, lag_of, now):
+      if grant_worker(ctrl, v, node, w, block, fair, lag_of, pager.pace, now):
         holds[node.id, w.id] = worker_holds(ctrl, node, w.id)
         break
     else:
@@ -341,24 +365,55 @@ def dispatch_and_park(ctrl: Controller, v: FleetView, now: float, deadlines: lis
         ctrl.park_worker(node, w, now)
 
 
-def on_done(w: LiveWorker, task: Task, done: Done, now: float) -> None:
-  if done.duration_s > 0 and w.park_s > 0:
-    w.hold_until = max(w.hold_until, w.resumed_at + policy.quantum_s(w.park_s + done.duration_s))
-  if task.kind == TaskKind.TRAIN:
-    w.idle_until = now + policy.CYCLE_GRACE_S
+class Pager:
+  """Default swappable EEVDF fleet scheduler owning its cadence and per-worker pacing state."""
 
+  def __init__(self) -> None:
+    self.lag_due: float = 0.0
+    self.pacing: dict[tuple[str, str], WorkerPacing] = {}
 
-def schedule(ctrl: Controller, now: float) -> list[float]:
-  """Single policy pass over healthy nodes: advance EEVDF lag, evict, place + stage, grant GPU turns, and park idle."""
-  if now >= ctrl.lag_due:
-    ctrl.lag_due = now + ctrl.tick_s
-    ctrl.advance_lag()
-  deadlines: list[float] = []
-  v = build_view(ctrl, ctrl.healthy_nodes())
-  evict_workers(ctrl, v, now)
-  place_workers(ctrl, v)
-  dispatch_and_park(ctrl, v, now, deadlines)
-  return deadlines
+  def pace(self, node_id: str, wid: str) -> WorkerPacing:
+    return self.pacing.setdefault((node_id, wid), WorkerPacing())
 
+  def advance_lag(self, ctrl: Controller, capacity: dict[str, int] | None = None) -> None:
+    cap = {nid: n.gpus for nid, n in ctrl.nodes.items() if n.gpus and not n.draining} if capacity is None else capacity
+    demand = policy.account_demand(ctrl.demand_runs(), cap)
+    lg, sn = policy.update_lag(ctrl.lag, ctrl.seen, ctrl.service, float(sum(cap.values())), demand, ctrl.weights)
+    if lg != ctrl.lag or sn != ctrl.seen:
+      ctrl.lag, ctrl.seen, ctrl.accounts_dirty = lg, sn, True
 
-schedule.on_done = on_done
+  def ready_lag(self, ctrl: Controller, run_id: str) -> float:
+    return policy.ready_lag(ctrl.lag, ctrl.seen, ctrl.service, ctrl.account(run_id))
+
+  def on_done(self, node_id: str, wid: str, task: Task, done: Done, now: float) -> None:
+    p = self.pace(node_id, wid)
+    p.gpu_ms += done.charge.gpu_ms if done.charge else 0.0
+    if done.duration_s > 0 and p.park_s > 0:
+      p.hold_until = max(p.hold_until, p.resumed_at + policy.quantum_s(p.park_s + done.duration_s))
+    if task.kind == TaskKind.TRAIN:
+      p.idle_until = now + policy.CYCLE_GRACE_S
+
+  def on_park(self, node_id: str, wid: str, duration_s: float) -> None:
+    p = self.pace(node_id, wid)
+    p.park_s, p.hold_until, p.idle_until = duration_s, 0.0, 0.0
+
+  def on_drop(self, node_id: str, wid: str) -> None:
+    self.pacing.pop((node_id, wid), None)
+
+  def on_maintain(self, ctrl: Controller) -> None:
+    self.advance_lag(ctrl)
+
+  def __call__(self, ctrl: Controller, now: float) -> list[float]:
+    if now >= self.lag_due:
+      self.lag_due = now + ctrl.tick_s
+      self.advance_lag(ctrl)
+    deadlines: list[float] = []
+
+    def rl(rid: str) -> float:
+      return self.ready_lag(ctrl, rid)
+
+    v = build_view(ctrl, ctrl.healthy_nodes(), rl)
+    evict_workers(ctrl, v, now)
+    place_workers(ctrl, v, rl)
+    dispatch_and_park(ctrl, v, self, now, deadlines)
+    return deadlines

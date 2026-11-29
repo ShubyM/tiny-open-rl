@@ -10,13 +10,12 @@ from unittest import mock
 import msgspec
 
 from test.helpers import BusTest, new_id, serve_control
-from tinyrl.control.accounting import Charge
 from tinyrl.control.controller import Controller
 from tinyrl.control.db import DB, SCHEMA_VERSION
-from tinyrl.control.node_daemon import ControlClient, NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
 from tinyrl.types import (
   MAX_SEQS,
+  Charge,
   Checkpoint,
   ControlMsg,
   Done,
@@ -34,6 +33,7 @@ from tinyrl.types import (
   WorkerInfo,
   WorkerSpec,
 )
+from tinyrl.workers.node_daemon import ControlClient, NodeDaemon, WorkerHandle
 
 
 def ok(**body) -> Reply:
@@ -458,7 +458,7 @@ class TestLedger(BusTest):
       store.put_blob(b"orphan", version="a" * 32)
       daemon = NodeDaemon(self.bus, gpus=1, node="n1", gpu_mib=0, store=store)
       self.addAsyncCleanup(daemon.close)
-      with mock.patch("tinyrl.control.node_daemon.SWEEP_GRACE_S", 0):
+      with mock.patch("tinyrl.workers.node_daemon.SWEEP_GRACE_S", 0):
         daemon.apply(ControlMsg(sweep=()))
         await daemon.sweep_task
       self.assertEqual(store.versions(), set())
@@ -810,7 +810,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
   async def test_permanent_save_error_never_publishes_a_snapshot_during_forced_drain(self):
     self.model.call.side_effect = OSError("storage unavailable")
     self.node.begin_drain()
-    with mock.patch("tinyrl.control.node_daemon.TICK", 0.01), mock.patch("tinyrl.control.node_daemon.DRAIN_S", 0.15):
+    with mock.patch("tinyrl.workers.node_daemon.TICK", 0.01), mock.patch("tinyrl.workers.node_daemon.DRAIN_S", 0.15):
       await asyncio.wait_for(self.node.serve(), 2)
     self.assertGreater(self.model.call.await_count, 2)
     self.assertIsNone(self.ctrl.get_run("a").get("snapshot"))

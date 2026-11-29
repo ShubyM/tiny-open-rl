@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Iterable
 
 import msgspec
 
@@ -11,6 +12,16 @@ from tinyrl.types import Checkpoint, Cmd, Op, Reply, Run, RunStatus, StabSlice, 
 
 SCHEMA_VERSION, MAX_FENCED = 1, 1024
 encode, decode = msgspec.msgpack.encode, msgspec.msgpack.decode
+
+
+def _decode_session(blob: bytes) -> tuple[float, dict, dict]:
+  decoded = decode(blob)
+  return decoded if len(decoded) == 3 else (decoded[0], decoded[1], {})
+
+
+def _uri_range(run: str) -> tuple[str, str]:
+  return f"tinker://{run}/", f"tinker://{run}0"  # ord('/') + 1 == ord('0'), enables PK B-tree range scan
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, active INT, seen REAL, data BLOB);
@@ -22,6 +33,7 @@ CREATE TABLE IF NOT EXISTS dedup (run_id TEXT, seq_id INT, req_id TEXT, expires 
 CREATE TABLE IF NOT EXISTS stability (seq_id TEXT PRIMARY KEY, ref TEXT NOT NULL, offset INT NOT NULL, length INT NOT NULL, expires REAL NOT NULL, start_byte INT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, service REAL, lag REAL, seen REAL, weight REAL);
 CREATE TABLE IF NOT EXISTS fenced (seq INTEGER PRIMARY KEY AUTOINCREMENT, boot_id TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS custom_losses (id TEXT PRIMARY KEY, session_id TEXT, data BLOB);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INT);
 CREATE INDEX IF NOT EXISTS idx_commands_run_seq ON commands(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_replies_expires ON replies(expires);
@@ -62,19 +74,59 @@ class DB:
   def one(self, sql: str, params: tuple = ()):
     return self.conn.execute(sql, params).fetchone()
 
-  def save_session(self, sid: str, now: float, meta: dict | None = None, *, finish: bool = False) -> None:
+  def save_session(
+    self,
+    sid: str,
+    now: float,
+    meta: dict | None = None,
+    *,
+    finish: bool = False,
+    extra: dict | None = None,
+  ) -> None:
     row = self.one("SELECT active, data FROM sessions WHERE id=?", (sid,))
     if finish and (row is None or not row[0]):
       return
-    created, prev = decode(row[1]) if row else (now, {})
-    data = encode((created, meta if (not finish and meta) else prev))
+    created, prev_meta, prev_extra = _decode_session(row[1]) if row else (now, {}, {})
+    merged_meta = meta if (not finish and meta) else prev_meta
+    merged_extra = {**prev_extra, **(extra or {})}
+    data = encode((created, merged_meta, merged_extra))
     self.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?)", (sid, 1, 0.0 if finish else now, data))
 
-  def load_session(self, sid: str) -> tuple[float, float, dict] | None:
-    if (row := self.one("SELECT seen, data FROM sessions WHERE id=?", (sid,))) is None:
+  def load_session(self, sid: str) -> tuple[float, float, dict, dict, bool] | None:
+    if (row := self.one("SELECT active, seen, data FROM sessions WHERE id=?", (sid,))) is None:
       return None
-    created, meta = decode(row[1])
-    return created, row[0], meta
+    created, meta, extra = _decode_session(row[2])
+    return created, row[1], meta, extra, bool(row[0])
+
+  def list_sessions(self) -> list[tuple[str, float, float, dict, dict, bool]]:
+    out = []
+    for sid, active, seen, blob in self.execute("SELECT id, active, seen, data FROM sessions"):
+      cr, meta, extra = _decode_session(blob)
+      out.append((sid, cr, seen, meta, extra, bool(active)))
+    return sorted(out, key=lambda r: (-r[1], r[0]))
+
+  def touch_session(self, sid: str, seen: float) -> None:
+    self.execute("UPDATE sessions SET seen=? WHERE id=?", (seen, sid))
+
+  def deactivate_session(self, sid: str) -> None:
+    self.execute("UPDATE sessions SET active=0 WHERE id=?", (sid,))
+
+  def stale_sessions(self, cutoff: float) -> list[str]:
+    return [r[0] for r in self.execute("SELECT id FROM sessions WHERE active=1 AND seen<=?", (cutoff,)).fetchall()]
+
+  def session_ids(self) -> set[str]:
+    return {r[0] for r in self.execute("SELECT id FROM sessions")}
+
+  def load_seq(self) -> int:
+    row = self.one("SELECT v FROM meta WHERE k='seq'")
+    return int(row[0]) if row else 0
+
+  def save_custom_loss(self, loss_id: str, session_id: str, spec: dict) -> None:
+    self.execute("INSERT OR REPLACE INTO custom_losses VALUES (?,?,?)", (loss_id, session_id, encode(spec)))
+
+  def get_custom_loss(self, loss_id: str) -> dict | None:
+    row = self.one("SELECT data FROM custom_losses WHERE id=?", (loss_id,))
+    return decode(row[0]) if row else None
 
   def load_runs(self) -> list[tuple]:
     out = []
@@ -93,8 +145,11 @@ class DB:
       service[a], lag[a], seen[a], weights[a] = svc, lg, sn, wt
     return service, lag, seen, weights
 
-  def save_accounts(self, service: dict, lag: dict, seen: dict, weights: dict, seq: int) -> None:
-    for a in service.keys() | lag.keys() | seen.keys() | weights.keys():
+  def save_accounts(
+    self, service: dict, lag: dict, seen: dict, weights: dict, seq: int, accounts: Iterable[str] | None = None
+  ) -> None:
+    keys = service.keys() | lag.keys() | seen.keys() | weights.keys() if accounts is None else accounts
+    for a in keys:
       vals = (a, service.get(a, 0.0), lag.get(a, 0.0), seen.get(a, 0.0), weights.get(a, 1.0))
       self.execute("INSERT OR REPLACE INTO accounts VALUES (?,?,?,?,?)", vals)
     self.execute("INSERT OR REPLACE INTO meta VALUES ('seq', ?)", (seq,))
@@ -127,10 +182,18 @@ class DB:
   def remove_command(self, req_id: str | None, run_id: str, *, deleting: bool) -> None:
     if deleting:
       self.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
-      prefix = f"tinker://{run_id}/"
-      self.execute("DELETE FROM checkpoints WHERE owned=1 AND substr(uri, 1, ?) = ?", (len(prefix), prefix))
+      lo, hi = _uri_range(run_id)
+      self.execute("DELETE FROM checkpoints WHERE owned=1 AND uri>=? AND uri<?", (lo, hi))
     elif req_id is not None:
       self.execute("DELETE FROM commands WHERE id=?", (req_id,))
+
+  def find_dedup(self, run_id: str, seq_id: int, now: float) -> str | None:
+    row = self.one("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run_id, seq_id, now))
+    return row[0] if row else None
+
+  def load_command_payload(self, req_id: str) -> tuple[bytes, dict[str, StabSlice] | None]:
+    row = self.one("SELECT body, stab FROM commands WHERE id=?", (req_id,))
+    return (bytes(row[0]), decode(row[1]) if row[1] else None) if row else (b"", None)
 
   def save_reply(self, req_id: str, reply: Reply, expires: float) -> None:
     self.execute("INSERT OR REPLACE INTO replies VALUES (?,?,?)", (req_id, expires, encode(reply)))
@@ -145,14 +208,23 @@ class DB:
   def save_checkpoint(self, c: Checkpoint) -> None:
     self.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?)", (c.uri, c.expires_at, int(c.owned), encode(c)))
 
+  def delete_checkpoint(self, uri: str) -> None:
+    self.execute("DELETE FROM checkpoints WHERE uri=?", (uri,))
+
   def get_checkpoint(self, uri: str, now: float) -> Checkpoint | None:
     parse_uri(uri)
     row = self.one("SELECT data FROM checkpoints WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (uri, now))
     return decode(row[0], type=Checkpoint) if row else None
 
   def list_checkpoints(self, now: float, run: str | None = None) -> list[Checkpoint]:
-    rows = self.execute("SELECT uri, data FROM checkpoints WHERE expires_at IS NULL OR expires_at>?", (now,))
-    found = [decode(blob, type=Checkpoint) for uri, blob in rows if run is None or parse_uri(uri)[0] == run]
+    if run is None:
+      rows = self.execute("SELECT data FROM checkpoints WHERE expires_at IS NULL OR expires_at>?", (now,))
+    else:
+      lo, hi = _uri_range(run)
+      rows = self.execute(
+        "SELECT data FROM checkpoints WHERE uri>=? AND uri<? AND (expires_at IS NULL OR expires_at>?)", (lo, hi, now)
+      )
+    found = [decode(blob, type=Checkpoint) for (blob,) in rows]
     return sorted(found, key=lambda c: c.time, reverse=(run is None))
 
   def add_fenced(self, boot_id: str) -> None:
@@ -176,11 +248,20 @@ class DB:
     sql = "SELECT ref, offset, length FROM stability WHERE seq_id=? AND expires>?"
     return {s: r for s in seq_ids if (r := self.one(sql, (s, now))) is not None}
 
+  def live_stability_refs(self, now: float) -> set[str]:
+    return {r for (r,) in self.execute("SELECT DISTINCT ref FROM stability WHERE expires>?", (now,))}
+
   def gc(self, now: float, session_ttl: float) -> None:
     for table in ("replies", "dedup", "stability"):
       self.execute(f"DELETE FROM {table} WHERE expires<=?", (now,))
     self.execute("DELETE FROM checkpoints WHERE expires_at IS NOT NULL AND expires_at<=?", (now,))
     stale = now - session_ttl
+    self.execute(
+      "DELETE FROM custom_losses WHERE session_id IN (SELECT id FROM sessions WHERE active=0 AND seen<=?)", (stale,)
+    )
     self.execute("DELETE FROM sessions WHERE active=0 AND seen<=?", (stale,))
     sql = "DELETE FROM runs WHERE deleted_at>0 AND deleted_at<=? AND id NOT IN (SELECT run_id FROM commands)"
     self.execute(sql, (stale,))
+
+  def vacuum(self, pages: int = 256) -> None:
+    self.execute(f"PRAGMA incremental_vacuum({pages})")

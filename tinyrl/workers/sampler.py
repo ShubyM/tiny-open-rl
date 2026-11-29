@@ -12,8 +12,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from tinyrl.api import wire
-from tinyrl.control.accounting import Charge, Wave
-from tinyrl.types import Cmd, Reply, StabSlice
+from tinyrl.types import Charge, Cmd, Reply, StabSlice
+from tinyrl.workers.accounting import Wave
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,49 @@ def topk(rows: list[dict[int, float] | None], k: int) -> tuple[np.ndarray, np.nd
   return ids, np.array([[lp for _, lp in p] for p in padded], np.float32).reshape(len(rows), k)
 
 
+def encode_target_prompt(
+  spec: dict, prompt_rows: list[dict[int, float] | None]
+) -> tuple[np.ndarray, list[int], list[int] | None, list[int] | None]:
+  shape, data = [int(d) for d in spec["shape"]], spec["data"]
+  crow, col = spec.get("sparse_crow_indices"), spec.get("sparse_col_indices")
+  if crow is not None and col is not None:
+    vals = []
+    for r in range(shape[0]):
+      row = prompt_rows[r + 1] if r + 1 < len(prompt_rows) else None
+      for idx in range(crow[r], crow[r + 1]):
+        tid = int(data[idx])
+        vals.append(0.0 if tid < 0 else (row.get(tid, wire.MASK_LOGPROB) if row else wire.MASK_LOGPROB))
+    return np.array(vals, np.float32), shape, crow, col
+  n, k = shape
+  vals = np.full((n, k), wire.MASK_LOGPROB, np.float32)
+  for r in range(n):
+    row = prompt_rows[r + 1] if r + 1 < len(prompt_rows) else None
+    for c in range(k):
+      tid = int(data[r * k + c])
+      vals[r, c] = 0.0 if tid < 0 else (row.get(tid, wire.MASK_LOGPROB) if row else wire.MASK_LOGPROB)
+  return vals.reshape(-1), shape, None, None
+
+
+def encode_prompt_alt(
+  k: int, prompt_len: int, prompt_rows: list[dict[int, float] | None], seed: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+  n = max(0, prompt_len - 1)
+  rng = np.random.default_rng(seed)
+  toks, lps = np.zeros((n, k), np.int32), np.full((n, k), wire.MASK_LOGPROB, np.float32)
+  for r in range(n):
+    row = prompt_rows[r + 1] if r + 1 < len(prompt_rows) else None
+    if not row:
+      continue
+    items = sorted(row.items(), key=lambda kv: -kv[1])
+    ids = np.array([t for t, _ in items], np.int32)
+    raw_lp = np.array([lp for _, lp in items], np.float64)
+    probs = np.exp(raw_lp - raw_lp.max())
+    probs /= probs.sum()
+    picks = rng.choice(len(ids), size=k, p=probs)
+    toks[r], lps[r] = ids[picks], raw_lp[picks].astype(np.float32)
+  return toks, lps
+
+
 def encode(job: dict, out: Out) -> bytes:
   prompt, last_n, k = job["prompt"], job["prompt_logprobs_last_n"], job["topk_sample"]
   rows = [r if i >= (len(prompt) - last_n if last_n else 1) else None for i, r in enumerate(out.prompt)]
@@ -47,7 +90,10 @@ def encode(job: dict, out: Out) -> bytes:
     )
     for s in out.seqs
   ]
-  return wire.sample_output(seqs, plp, topk(rows, job["topk_prompt"]) if job["topk_prompt"] else None)
+  tplp = encode_target_prompt(job["target_prompt_logprobs"], out.prompt) if job.get("target_prompt_logprobs") else None
+  alt_k = int(job.get("prompt_alt_tokens_k") or 0)
+  alt = encode_prompt_alt(alt_k, len(prompt), out.prompt, job.get("seed")) if alt_k > 0 else None
+  return wire.sample_output(seqs, plp, topk(rows, job["topk_prompt"]) if job["topk_prompt"] else None, tplp, alt)
 
 
 @dataclass

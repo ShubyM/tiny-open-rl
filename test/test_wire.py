@@ -66,11 +66,22 @@ class TestOutputs(unittest.TestCase):
 
 
 class TestG2Wire(unittest.TestCase):
-  def test_2d_reject(self):
+  def test_2d_accept_and_3d_reject(self):
     array_2d = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
-    tensor = pb.Tensor(dense=array_2d.tobytes(), dtype=pb.DTYPE_INT64, shape=array_2d.shape)
+    tensor_2d = pb.Tensor(dense=array_2d.tobytes(), dtype=pb.DTYPE_INT64, shape=array_2d.shape)
+    np.testing.assert_equal(wire.loss_input(tensor_2d), array_2d)
+
+    out = pb.ForwardBackwardOutput.FromString(
+      wire.output([np.zeros((2, 3), np.float32), np.ones((1, 4), np.float32)], {})
+    )
+    self.assertEqual(len(out.loss_fn_outputs), 2)
+    self.assertEqual(list(out.loss_fn_outputs[0].fields["logprobs"].trailing_shape), [3])
+    self.assertEqual(list(out.loss_fn_outputs[1].fields["logprobs"].trailing_shape), [4])
+
+    array_3d = np.zeros((2, 2, 2), dtype=np.int64)
+    tensor_3d = pb.Tensor(dense=array_3d.tobytes(), dtype=pb.DTYPE_INT64, shape=array_3d.shape)
     with self.assertRaisesRegex(ValueError, "shape"):
-      wire.loss_input(tensor)
+      wire.loss_input(tensor_3d)
 
 
 if __name__ == "__main__":

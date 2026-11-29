@@ -5,8 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
-
-from tinyrl.control.accounting import Charge
+from time import time_ns
 
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
 Role = StrEnum("Role", "TRAINER SAMPLER")
@@ -14,11 +13,40 @@ Ev = StrEnum("Ev", "RUN_CREATED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
 RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")
 Op = StrEnum(
   "Op",
-  "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER LOAD_WEIGHTS DELETE_MODEL SAMPLE",
+  "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE",
 )
 TaskKind = StrEnum("TaskKind", "TRAIN SAMPLE PARK SAVE DROP STOP")
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
 StabSlice = tuple[str, int, int]  # (store_reference, byte_offset, byte_length)
+
+CUSTOM_LOSS_ROOTS = frozenset({"torch", "math", "operator", "_operator"})
+CUSTOM_LOSS_HOST_METHODS = frozenset({"item", "numpy", "tolist", "backward"})
+CUSTOM_LOSS_BLOCKED_TORCH = frozenset(
+  {
+    "load",
+    "save",
+    "hub",
+    "serialization",
+    "package",
+    "jit",
+    "onnx",
+    "export",
+    "compile",
+    "utils",
+    "distributed",
+    "library",
+    "compiler",
+    "fx",
+  }
+)
+CUSTOM_LOSS_BLOCKED_OPERATOR = frozenset({"attrgetter", "methodcaller"})
+
+
+@dataclass
+class Charge:
+  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
+  busy_ms: int = 0
+  gpu_ms: float = 0.0
 
 
 class FencedError(RuntimeError):
@@ -84,6 +112,7 @@ class Cmd:
   body: bytes
   cost: int = 1
   stability: dict[str, StabSlice] | None = None
+  custom_loss: dict | None = None
 
   @property
   def request_id(self) -> str:
@@ -222,3 +251,45 @@ def parse_uri(uri: str) -> tuple[str, str]:
   if not sep or "" in parts or ".." in parts:
     raise ValueError(f"bad checkpoint URI {uri}")
   return run, checkpoint_id
+
+
+def validate_custom_loss_fn(target: str, args=(), kwargs=None) -> None:
+  if target == "builtins.getattr":
+    if (
+      kwargs
+      or len(args) != 2
+      or not isinstance(args[1], str)
+      or args[1].startswith("_")
+      or args[1] in CUSTOM_LOSS_HOST_METHODS
+    ):
+      raise ValueError(f"disallowed custom loss getattr {args!r}")
+    return
+  head, *parts = target.split(".")
+  if head not in CUSTOM_LOSS_ROOTS or not parts or any(not p or p.startswith("_") for p in parts):
+    raise ValueError(f"disallowed custom loss function {target!r}")
+  if head == "torch" and parts[0] in CUSTOM_LOSS_BLOCKED_TORCH:
+    raise ValueError(f"disallowed custom loss function {target!r}")
+  if head in ("operator", "_operator") and parts[0] in CUSTOM_LOSS_BLOCKED_OPERATOR:
+    raise ValueError(f"disallowed custom loss function {target!r}")
+
+
+def validate_custom_loss(spec: dict) -> None:
+  inputs = spec.get("inputs") or []
+  if not inputs or inputs[0].get("name") != "logprobs" or inputs[0].get("rank") not in (1, 2):
+    raise ValueError("custom loss must declare 'logprobs' first with rank 1 or 2")
+  for inp in inputs:
+    if inp.get("rank") not in (0, 1, 2) or not inp.get("name"):
+      raise ValueError(f"invalid custom loss input {inp!r}")
+  graph = spec.get("graph") or {}
+  nodes = graph.get("nodes") or []
+  if graph.get("format") != 1 or not nodes or nodes[-1].get("op") != "output":
+    raise ValueError("invalid custom loss graph")
+  for n in nodes:
+    op, target = n.get("op"), str(n.get("target") or "")
+    if op == "call_function":
+      validate_custom_loss_fn(target, n.get("args") or (), n.get("kwargs") or {})
+    elif op == "call_method":
+      if target in CUSTOM_LOSS_HOST_METHODS or target.startswith("_"):
+        raise ValueError(f"disallowed custom loss method {target!r}")
+    elif op not in ("placeholder", "output"):
+      raise ValueError(f"disallowed custom loss op {op!r}")

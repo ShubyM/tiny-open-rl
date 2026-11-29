@@ -32,7 +32,7 @@ ASSUME {UseDelta, KeepNegLag, AmortizeCost} \subseteq BOOLEAN
 ASSUME \A k \in 1..(Cardinality(Accounts) + 1) : Unit % k = 0
 
 VARIABLES
-  service,       \* [Accounts -> 0..MaxWork]       node-incremented service counter in Redis
+  service,       \* [Accounts -> 0..MaxWork]       controller-persisted monotonic service counter
   execTotal,     \* [Accounts -> 0..MaxWork]       ghost: true total work executed by nodes
   accounted,     \* [Accounts -> 0..MaxWork]       ghost: total work absorbed by planner lag updates
   seen,          \* [Accounts -> 0..MaxWork]       planner's last observed service[a]

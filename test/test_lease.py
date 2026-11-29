@@ -12,9 +12,9 @@ from unittest import mock
 
 from test.helpers import BusTest, new_id, serve_control, tiny
 from test.test_process import require_unix
-from tinyrl.control.node_daemon import NodeDaemon
 from tinyrl.storage.store import Store
 from tinyrl.types import Op, Reply, Run
+from tinyrl.workers.node_daemon import NodeDaemon
 
 LEASE_MS = 2000
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
@@ -56,7 +56,7 @@ class TestLease(BusTest):
       "TICK": "0.05",
       "CKPT": self.folder.name,
     }
-    proc = subprocess.Popen([sys.executable, "-m", "tinyrl.control.node_daemon"], env=env)
+    proc = subprocess.Popen([sys.executable, "-m", "tinyrl.workers.node_daemon"], env=env)
     self.processes.append(proc)
     return proc
 
@@ -178,7 +178,7 @@ class TestLease(BusTest):
     ws = SilentWS()
     daemon = NodeDaemon(SimpleNamespace(), gpus=1, node="n1", gpu_mib=0, store=self.store)
     self.addAsyncCleanup(daemon.close)
-    with mock.patch("tinyrl.control.node_daemon.LEASE_MS", 120):
+    with mock.patch("tinyrl.workers.node_daemon.LEASE_MS", 120):
       with self.assertRaisesRegex(RuntimeError, "lease expired"):
         await asyncio.wait_for(daemon.serve_socket(ws, 0.03, None), 2.0)
 
