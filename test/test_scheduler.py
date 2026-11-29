@@ -15,7 +15,7 @@ from test.helpers import BusTest, FakeEngine, new_id, tiny
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
-from tinyrl.control import policy
+from tinyrl.control import pager, policy
 from tinyrl.control.controller import Controller
 from tinyrl.control.policy import (
   QUANTUM_MS,
@@ -146,7 +146,8 @@ class FleetSim:
     for _ in range(12):
       for n in self.ctrl.nodes.values():
         for w in n.workers.values():
-          w.hold_until = w.idle_until = 0.0
+          wt = pager.timing(w)
+          wt.hold_until = wt.idle_until = 0.0
       self.ctrl.lag_due = 0.0
       self.ctrl.schedule()
       progressed = False
@@ -1230,10 +1231,11 @@ class TestMultiNodeExecution(BusTest):
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))
     pa = self.bus.snapshot_scheduling()["state"]["home"][a]
     cw_a = self.bus.nodes["node-a"].workers[pa]
-    self.assertGreaterEqual(cw_a.hold_until, before)
-    cw_a.hold_until = expired = time.monotonic() - 1.0
+    wt_a = pager.timing(cw_a)
+    self.assertGreaterEqual(wt_a.hold_until, before)
+    wt_a.hold_until = expired = time.monotonic() - 1.0
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))
-    self.assertEqual(cw_a.hold_until, expired)
+    self.assertEqual(wt_a.hold_until, expired)
     await self.create(b, account="bob")
     t0 = time.monotonic()
     fa = [await self.submit(a, Op.FORWARD_BACKWARD, proto_body(a, 6)) for _ in range(2)]

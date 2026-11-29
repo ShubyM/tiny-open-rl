@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import ast
+import gc
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
-import msgspec
-
-from tinyrl import custom_loss
-from tinyrl.api.catalog import ExternalTransfers
-from tinyrl.control.controller import Controller
-from tinyrl.control.db import DB, SessionRecord
-from tinyrl.types import Op, Reply, Role, Run
+from tinyrl.api.gateway import purge_transfers
+from tinyrl.control import pager
+from tinyrl.control.controller import Controller, LiveWorker
+from tinyrl.types import (
+  Checkpoint,
+  Op,
+  Reply,
+  Role,
+  Run,
+  WorkerSpec,
+  safe_getattr,
+  validate_custom_loss,
+)
 
 ROOT = Path(__file__).resolve().parents[1] / "tinyrl"
 
@@ -27,7 +34,7 @@ ALLOWED_EDGES: dict[str, set[str]] = {
   "control": {"core", "control"},
   "workers": {"core", "wire", "storage", "workers"},
   "node": {"core", "storage", "workers"},
-  "api": {"core", "wire", "control", "api"},  # storage only allowed lazily in api/catalog.py
+  "api": {"core", "wire", "control", "api"},  # storage only allowed lazily in api/gateway.py
 }
 
 
@@ -36,7 +43,7 @@ def layer_of(module: str) -> str:
   if len(parts) == 1:
     return "core"
   sub = parts[1]
-  if sub in ("helpers", "trace", "types", "custom_loss"):
+  if sub in ("helpers", "types"):
     return "core"
   if sub in ("proto", "wire", "storage", "control", "workers", "node", "api"):
     return sub
@@ -72,7 +79,7 @@ class TestArchitecture(unittest.TestCase):
             targets = [f"tinyrl.{a.name}" for a in node.names if a.name not in ("Cmd", "Reply", "Run")]
         for target in targets:
           dst_layer = layer_of(target)
-          if mod == "tinyrl.api.catalog" and dst_layer == "storage" and node.col_offset > 0:
+          if mod == "tinyrl.api.gateway" and dst_layer == "storage" and node.col_offset > 0:
             continue  # lazy Store import solely for external-weight transfers
           if dst_layer not in allowed:
             violations.append(f"{mod} ({src_layer}) -> {target} ({dst_layer})")
@@ -126,19 +133,39 @@ class TestArchitecture(unittest.TestCase):
           offenders.append(f"{mod}:{node.lineno}: mutates .runs[...]")
     self.assertEqual(offenders, [])
 
-  def test_legacy_two_tuple_session_row_decodes_via_struct(self):
-    with tempfile.TemporaryDirectory() as tmp:
-      db = DB(f"{tmp}/tinyrl.db")
-      try:
-        legacy_blob = msgspec.msgpack.encode((123.0, {"k": "v"}))
-        with db:
-          db.execute("INSERT INTO sessions VALUES (?,?,?,?)", ("s-legacy", 1, 125.0, legacy_blob))
-        loaded = db.load_session("s-legacy")
-        self.assertEqual(loaded, (123.0, 125.0, {"k": "v"}, {}, True))
-        rec = msgspec.msgpack.decode(legacy_blob, type=SessionRecord)
-        self.assertEqual((rec.created, rec.meta, rec.extra), (123.0, {"k": "v"}, {}))
-      finally:
-        db.close()
+  def test_pager_timing_lives_outside_live_worker_and_gcs(self):
+    w = LiveWorker("w-ephemeral", WorkerSpec())
+    for attr in ("resumed_at", "hold_until", "idle_until", "park_s"):
+      self.assertFalse(hasattr(w, attr))
+    pager.timing(w).hold_until = 42.0
+    self.assertEqual(pager.timing(w).hold_until, 42.0)
+    key = id(w)
+    self.assertIn(key, pager._TIMING)
+    del w
+    gc.collect()
+    self.assertNotIn(key, pager._TIMING)
+
+  def test_sql_checkpoint_and_session_search_cursor_pagination(self):
+    ctrl = Controller(":memory:")
+    try:
+      ctrl.heartbeat_session("s1", project_id="p1", display_name="alpha", user_metadata={"team": "rl"})
+      ctrl.heartbeat_session("s2", project_id="p2", display_name="beta", user_metadata={"team": "eval"})
+      ctrl.create_run(Run("r1", "base-a", 8, session="s1"))
+      ctrl.put_checkpoint(Checkpoint("tinker://r1/external_weights/c1", "v1", 10, 100.123456, meta={"base": "base-a"}))
+      ctrl.put_checkpoint(Checkpoint("tinker://r1/external_weights/c2", "v2", 20, 200.654321, meta={"base": "base-a"}))
+      p1, cur = ctrl.search_checkpoints(limit=1, project_ids=["p1"], checkpoint_type="external")
+      self.assertEqual([c.uri for c in p1], ["tinker://r1/external_weights/c2"])
+      self.assertIsNotNone(cur)
+      p2, cur2 = ctrl.search_checkpoints(limit=1, project_ids=["p1"], checkpoint_type="external", cursor=cur)
+      self.assertEqual([c.uri for c in p2], ["tinker://r1/external_weights/c1"])
+      self.assertIsNone(cur2)
+      sess, _ = ctrl.search_sessions(project_ids=["p1"], user_metadata={"team": "rl"})
+      self.assertEqual(len(sess), 1)
+      self.assertEqual(
+        (sess[0]["session_id"], sess[0]["checkpoints_count"], sess[0]["checkpoint_storage_bytes"]), ("s1", 2, 30)
+      )
+    finally:
+      ctrl.db.close()
 
   def test_custom_loss_blocks_dunder_and_dynamic_getattr(self):
     base_inputs = [{"name": "logprobs", "rank": 1}]
@@ -155,41 +182,33 @@ class TestArchitecture(unittest.TestCase):
         },
       }
       with self.assertRaises(ValueError):
-        custom_loss.validate_spec(spec)
+        validate_custom_loss(spec)
     with self.assertRaises(ValueError):
-      custom_loss.safe_getattr(object(), "__class__")
-    self.assertEqual(custom_loss.safe_getattr("abc", "upper")(), "ABC")
+      safe_getattr(object(), "__class__")
+    self.assertEqual(safe_getattr("abc", "upper")(), "ABC")
 
-  def test_external_transfers_purge_expired_removes_tempdir(self):
-    transfers = ExternalTransfers()
+  def test_purge_transfers_removes_expired_tokens_and_tempdir(self):
     stage = tempfile.mkdtemp(prefix="tinyrl-ext-test-")
-    transfers.downloads["tok"] = (stage, 10.0)
-    transfers.uploads["up"] = {"dir": stage, "expires": 10.0}
-    transfers.purge_expired(now=11.0)
-    self.assertEqual(transfers.downloads, {})
-    self.assertEqual(transfers.uploads, {})
+    downloads = {"tok": (stage, 10.0)}
+    uploads = {"up": {"dir": stage, "expires": 10.0}}
+    purge_transfers(downloads, uploads, now=11.0)
+    self.assertEqual((downloads, uploads), ({}, {}))
     self.assertFalse(os.path.exists(stage))
 
-  def test_sample_completions_pruned_on_delete_run(self):
+  def test_sample_completions_pruned_on_delete_run_and_maintain(self):
     ctrl = Controller(":memory:")
     try:
       ctrl.create_run(Run("samp-gc", "tiny", 1, role=Role.SAMPLER))
       req_id = ctrl.submit_command("samp-gc", Op.SAMPLE, b"{}", schedule=False)
       ctrl.finish_sample(req_id, None, Reply(True, "application/octet-stream", b"ok"), None, 0)
-      self.assertIn(("samp-gc", 0), ctrl.samples.completions)
+      self.assertIn(("samp-gc", 0), ctrl.sample_completions)
       ctrl.delete_run("samp-gc")
-      self.assertNotIn(("samp-gc", 0), ctrl.samples.completions)
-      self.assertNotIn(("samp-gc", 0), ctrl.samples.completion_events)
-    finally:
-      ctrl.db.close()
-
-  def test_sample_completions_pruned_on_maintain_gc(self):
-    ctrl = Controller(":memory:")
-    try:
-      ctrl.samples.completions["samp-orphan", 0] = [(1, "samp-orphan/1-1", True, 2)]
+      self.assertNotIn(("samp-gc", 0), ctrl.sample_completions)
+      self.assertNotIn(("samp-gc", 0), ctrl.completion_events)
+      ctrl.sample_completions["samp-orphan", 0] = [(1, "samp-orphan/1-1", True, 2)]
       ctrl.gc_due = 0.0
       ctrl.maintain()
-      self.assertNotIn(("samp-orphan", 0), ctrl.samples.completions)
+      self.assertNotIn(("samp-orphan", 0), ctrl.sample_completions)
     finally:
       ctrl.db.close()
 

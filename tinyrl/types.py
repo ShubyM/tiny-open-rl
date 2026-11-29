@@ -230,3 +230,49 @@ def parse_uri(uri: str) -> tuple[str, str]:
   if not sep or "" in parts or ".." in parts:
     raise ValueError(f"bad checkpoint URI {uri}")
   return run, checkpoint_id
+
+
+CUSTOM_LOSS_ROOTS = frozenset({"torch", "math", "operator", "_operator"})
+CUSTOM_LOSS_BLOCKED_METHODS = frozenset({"item", "numpy", "tolist", "backward"})
+
+
+def safe_getattr(obj, attr, *default):
+  if not isinstance(attr, str) or not attr or attr.startswith("_"):
+    raise ValueError(f"disallowed custom loss attribute {attr!r}")
+  return getattr(obj, attr, *default)
+
+
+def validate_custom_loss_fn(target: str, args=None) -> None:
+  if target == "builtins.getattr":
+    if args is not None and len(args) >= 2 and (not isinstance(args[1], str) or not args[1] or args[1].startswith("_")):
+      raise ValueError(f"disallowed custom loss attribute {args[1]!r}")
+    return
+  head, *parts = target.split(".")
+  if head not in CUSTOM_LOSS_ROOTS or not parts or any(p.startswith("_") for p in parts):
+    raise ValueError(f"disallowed custom loss function {target!r}")
+
+
+def validate_custom_loss_method(target: str) -> None:
+  if target in CUSTOM_LOSS_BLOCKED_METHODS or target.startswith("_"):
+    raise ValueError(f"disallowed custom loss method {target!r}")
+
+
+def validate_custom_loss(spec: dict) -> None:
+  inputs = spec.get("inputs") or []
+  if not inputs or inputs[0].get("name") != "logprobs" or inputs[0].get("rank") not in (1, 2):
+    raise ValueError("custom loss must declare 'logprobs' first with rank 1 or 2")
+  for inp in inputs:
+    if inp.get("rank") not in (0, 1, 2) or not inp.get("name"):
+      raise ValueError(f"invalid custom loss input {inp!r}")
+  graph = spec.get("graph") or {}
+  nodes = graph.get("nodes") or []
+  if graph.get("format") != 1 or not nodes or nodes[-1].get("op") != "output":
+    raise ValueError("invalid custom loss graph")
+  for node in nodes:
+    op, target = node.get("op"), str(node.get("target") or "")
+    if op == "call_function":
+      validate_custom_loss_fn(target, node.get("args"))
+    elif op == "call_method":
+      validate_custom_loss_method(target)
+    elif op not in ("placeholder", "output"):
+      raise ValueError(f"disallowed custom loss op {op!r}")

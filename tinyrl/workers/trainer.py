@@ -15,8 +15,8 @@ import torch
 import torch.distributed as dist
 
 from tinyrl import wire
+from tinyrl.helpers import span
 from tinyrl.storage.store import Store, nbytes
-from tinyrl.trace import span
 from tinyrl.types import Checkpoint, Cmd, Effect, Op, Reply, Run
 from tinyrl.workers.model import GradientRecoveryError, Model
 

@@ -14,9 +14,8 @@ import uuid
 
 import msgspec
 
-from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv
+from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, span
 from tinyrl.storage.store import Store
-from tinyrl.trace import span
 from tinyrl.types import (
   Charge,
   ControlMsg,
@@ -123,7 +122,7 @@ class NodeDaemon:
     self.staged: dict[str, str] = {}
     self.staging: dict[str, asyncio.Task] = {}
     self.stage_failures: dict[str, int] = {}
-    self.stage_dirty = self.draining = self.connected = False
+    self.draining = self.connected = False
     self.changed = asyncio.Event()
     self.sweep_task: asyncio.Task | None = None
     self.last_ok, self.lag, self.swept = time.monotonic(), 0.0, 0.0
@@ -177,7 +176,7 @@ class NodeDaemon:
     if (cached := self.staged.get(version)) and os.path.isdir(cached):
       return cached
     folder, _ = await asyncio.to_thread(self.store.local_folder, version)
-    self.staged[version], self.stage_dirty = folder, True
+    self.staged[version] = folder
     return folder
 
   async def execute_task(self, task: Task) -> Done:
@@ -222,7 +221,6 @@ class NodeDaemon:
               checkpoint = (await self.stage_version(task.version), task.version.partition("@")[0])
             except Exception:
               self.staged.pop(task.version, None)
-              self.stage_dirty = True
               return Done(task.id, ok=False, reply=None, dead=False, pid=worker.pid())
           reply = await worker.model.execute(cmd, checkpoint, wave=worker.wave, charge=charge)
           if not reply.ok and worker.exited():
@@ -269,7 +267,6 @@ class NodeDaemon:
     except Exception:
       fails = self.stage_failures[version] = self.stage_failures.get(version, 0) + 1
       await asyncio.sleep(min(10.0, 0.05 * (2 ** min(fails - 1, 8))))
-      self.stage_dirty = True
 
   async def _sweep(self, keep: set[str]) -> None:
     try:
@@ -289,7 +286,7 @@ class NodeDaemon:
     for version, folder in list(self.staged.items()):
       if not os.path.isdir(folder):
         del self.staged[version]
-        lost_stage = self.stage_dirty = True
+        lost_stage = True
 
     want_sweep = not self.draining and self.sweep_task is None and time.time() - self.swept > SWEEP_S
     if want_sweep:
@@ -310,7 +307,6 @@ class NodeDaemon:
     done = tuple(done_items)
     self.sent_done.update(d.id for d in done)
 
-    staged, self.stage_dirty = (tuple(self.staged) if (hello or self.stage_dirty) else None), False
     return NodeMsg(
       "hello" if hello else "events",
       self.id,
@@ -321,7 +317,7 @@ class NodeDaemon:
       self.lag,
       want_sweep,
       tuple(w.info() for w in self.workers.values()) if hello else (),
-      staged,
+      tuple(self.staged),
       exited,
       tuple(self.active) if (hello or self.draining or lost_stage) else (),
       done,

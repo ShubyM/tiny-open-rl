@@ -8,7 +8,7 @@ import operator
 import torch
 
 from tinyrl import wire
-from tinyrl.custom_loss import safe_getattr, validate_call_function, validate_call_method
+from tinyrl.types import safe_getattr, validate_custom_loss_fn, validate_custom_loss_method
 
 # Each loss is elementwise over the target tokens, and the trainer sums it. The arguments are
 #   logprobs          the policy's logprob of each target token
@@ -130,7 +130,7 @@ _TORCH_ENUM_TYPES = (torch.dtype, torch.layout, torch.memory_format)
 
 
 def _resolve_custom_fn(target: str):
-  validate_call_function(target)
+  validate_custom_loss_fn(target)
   if target == "builtins.getattr":
     return safe_getattr
   head, *parts = target.split(".")
@@ -182,7 +182,7 @@ def eval_custom_loss(spec: dict, logprobs: torch.Tensor, datum_inputs: dict[str,
     elif op == "call_function":
       env[name] = _resolve_custom_fn(target)(*args, **kwargs)
     elif op == "call_method":
-      validate_call_method(target)
+      validate_custom_loss_method(target)
       if not hasattr(torch.Tensor, target):
         raise ValueError(f"disallowed custom loss method {target!r}")
       env[name] = getattr(args[0], target)(*args[1:], **kwargs)

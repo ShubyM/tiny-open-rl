@@ -2,44 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import time
 
 import msgspec
 
 from tinyrl.types import Checkpoint, Cmd, Op, Reply, Run, RunStatus, StabSlice, Task, parse_uri
 
-SCHEMA_VERSION, MAX_FENCED = 1, 1024
+SCHEMA_VERSION, MAX_FENCED = 2, 1024
+CHECKPOINT_KINDS = {"weights": "training", "sampler_weights": "sampler", "external_weights": "external"}
 encode, decode = msgspec.msgpack.encode, msgspec.msgpack.decode
 
-
-class SessionRecord(msgspec.Struct, array_like=True):
-  created: float
-  meta: dict = msgspec.field(default_factory=dict)
-  extra: dict = msgspec.field(default_factory=dict)
-
-
-class RunRecord(msgspec.Struct, array_like=True):
-  run: bytes
-  created: float
-  status: str
-  owner: tuple[str, str, str] | None
-  snapshot: str | None
-  clients: int
-  counters: dict[str, int]
-
-
-class ClaimRecord(msgspec.Struct, array_like=True):
-  node_id: str
-  boot_id: str
-  at: float
-  task: bytes
-
-
 SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, active INT, seen REAL, data BLOB);
-CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, deleted_at REAL, data BLOB);
-CREATE TABLE IF NOT EXISTS checkpoints (uri TEXT PRIMARY KEY, expires_at REAL, owned INT, data BLOB);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, active INT NOT NULL, seen REAL NOT NULL, created REAL NOT NULL, project_id TEXT NOT NULL DEFAULT 'default', display_name TEXT, finish_reason TEXT, meta TEXT NOT NULL DEFAULT '{}', user_meta TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL, deleted_at REAL NOT NULL DEFAULT 0, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS checkpoints (uri TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, size INT NOT NULL, time REAL NOT NULL, expires_at REAL, owned INT NOT NULL, public INT NOT NULL DEFAULT 0, base_model TEXT, project_id TEXT, meta TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, run_id TEXT, seq INT, op TEXT, cost INT, uri TEXT, body BLOB, stab BLOB, claim BLOB);
 CREATE TABLE IF NOT EXISTS replies (id TEXT PRIMARY KEY, expires REAL, data BLOB);
 CREATE TABLE IF NOT EXISTS dedup (run_id TEXT, seq_id INT, req_id TEXT, expires REAL, PRIMARY KEY (run_id, seq_id));
@@ -48,11 +27,25 @@ CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, service REAL, lag REAL
 CREATE TABLE IF NOT EXISTS fenced (seq INTEGER PRIMARY KEY AUTOINCREMENT, boot_id TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS custom_losses (id TEXT PRIMARY KEY, session_id TEXT, data BLOB);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INT);
+CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_time ON checkpoints(time DESC, uri DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_run_seq ON commands(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_replies_expires ON replies(expires);
 CREATE INDEX IF NOT EXISTS idx_dedup_expires ON dedup(expires);
 CREATE INDEX IF NOT EXISTS idx_stability_expires ON stability(expires);
 """
+
+
+def _ckpt_row(row: tuple) -> Checkpoint:
+  uri, version, size, ts, expires_at, owned, public, meta_json = row
+  meta = json.loads(meta_json)
+  if public:
+    meta["public"] = True
+  elif "public" in meta:
+    meta["public"] = False
+  return Checkpoint(uri, version, size, ts, expires_at, bool(owned), meta)
 
 
 class DB:
@@ -98,16 +91,26 @@ class DB:
     meta: dict | None = None,
     *,
     finish: bool = False,
-    extra: dict | None = None,
+    display_name: str | None = None,
+    project_id: str | None = None,
+    user_metadata: dict | None = None,
+    finish_reason: str | None = None,
   ) -> None:
-    row = self.one("SELECT active, data FROM sessions WHERE id=?", (sid,))
+    sql = "SELECT active, created, project_id, display_name, finish_reason, meta, user_meta FROM sessions WHERE id=?"
+    row = self.one(sql, (sid,))
     if finish and (row is None or not row[0]):
       return
-    prev = decode(row[1], type=SessionRecord) if row else SessionRecord(now)
-    merged_meta = meta if (not finish and meta) else prev.meta
-    merged_extra = {**prev.extra, **(extra or {})}
-    data = encode(SessionRecord(prev.created, merged_meta, merged_extra))
-    self.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?)", (sid, 1, 0.0 if finish else now, data))
+    created = row[1] if row else round(now, 6)
+    proj = project_id or (row[2] if row else "default")
+    dname = display_name if display_name is not None else (row[3] if row else None)
+    reason = finish_reason if finish_reason is not None else (row[4] if row else None)
+    merged_meta = json.dumps(meta) if (not finish and meta) else (row[5] if row else "{}")
+    merged_umeta = json.dumps(user_metadata) if user_metadata is not None else (row[6] if row else "{}")
+    vals = (sid, 1, 0.0 if finish else now, created, proj, dname, reason, merged_meta, merged_umeta)
+    self.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?,?,?)", vals)
+
+  def assign_session_project(self, sid: str, project_id: str, now: float) -> bool:
+    return self.execute("UPDATE sessions SET project_id=?, seen=? WHERE id=?", (project_id, now, sid)).rowcount > 0
 
   def touch_session(self, sid: str, now: float) -> None:
     self.execute("UPDATE sessions SET seen=? WHERE id=?", (now, sid))
@@ -121,18 +124,105 @@ class DB:
   def session_ids(self) -> set[str]:
     return {sid for (sid,) in self.execute("SELECT id FROM sessions")}
 
-  def load_session(self, sid: str) -> tuple[float, float, dict, dict, bool] | None:
-    if (row := self.one("SELECT active, seen, data FROM sessions WHERE id=?", (sid,))) is None:
+  def load_session(self, sid: str) -> dict | None:
+    sql = (
+      "SELECT active, seen, created, project_id, display_name, finish_reason, meta, user_meta FROM sessions WHERE id=?"
+    )
+    if (row := self.one(sql, (sid,))) is None:
       return None
-    rec = decode(row[2], type=SessionRecord)
-    return rec.created, row[1], rec.meta, rec.extra, bool(row[0])
+    active, seen, created, project_id, display_name, finish_reason, meta_j, umeta_j = row
+    meta, umeta = json.loads(meta_j), json.loads(umeta_j)
+    return {
+      "session_id": sid,
+      "active": bool(active),
+      "seen": seen,
+      "created": created,
+      "project_id": project_id or "default",
+      "display_name": display_name,
+      "finish_reason": finish_reason,
+      "metadata": meta,
+      "user_metadata": {str(k): str(v) for k, v in (umeta or meta).items()} or None,
+    }
 
-  def list_sessions(self) -> list[tuple[str, float, float, dict, dict, bool]]:
-    out = []
-    for sid, active, seen, blob in self.execute("SELECT id, active, seen, data FROM sessions"):
-      rec = decode(blob, type=SessionRecord)
-      out.append((sid, rec.created, seen, rec.meta, rec.extra, bool(active)))
-    return sorted(out, key=lambda r: (-r[1], r[0]))
+  def list_sessions(self, limit: int = 20, offset: int = 0) -> list[str]:
+    if limit <= 0:
+      return []
+    rows = self.execute("SELECT id FROM sessions ORDER BY created DESC, id ASC LIMIT ? OFFSET ?", (limit, offset))
+    return [sid for (sid,) in rows]
+
+  def all_sessions(self) -> dict[str, dict]:
+    sql = "SELECT id, project_id, meta, user_meta FROM sessions"
+    out: dict[str, dict] = {}
+    for sid, proj, meta_j, umeta_j in self.execute(sql):
+      meta, umeta = json.loads(meta_j), json.loads(umeta_j)
+      out[sid] = {
+        "project_id": proj or "default",
+        "user_metadata": {str(k): str(v) for k, v in (umeta or meta).items()} or None,
+      }
+    return out
+
+  def search_sessions(
+    self,
+    now: float,
+    *,
+    limit: int = 50,
+    session_id: str | None = None,
+    project_ids: list[str] | None = None,
+    display_name: str | None = None,
+    user_metadata: dict | None = None,
+    status_types: set[str] | None = None,
+    cursor: tuple[float, str] | None = None,
+  ) -> tuple[list[dict], tuple[float, str] | None]:
+    where: list[str] = []
+    params: list = [now]
+    if session_id:
+      where.append("s.id = ?")
+      params.append(session_id)
+    if project_ids:
+      where.append(f"s.project_id IN ({','.join('?' * len(project_ids))})")
+      params.extend(project_ids)
+    if display_name is not None:
+      where.append("s.display_name = ?")
+      params.append(display_name)
+    if status_types is not None:
+      actives = [1 for t in ("active",) if t in status_types] + [0 for t in ("client_finished",) if t in status_types]
+      if not actives:
+        return [], None
+      where.append(f"s.active IN ({','.join('?' * len(actives))})")
+      params.extend(actives)
+    if cursor is not None:
+      where.append("(s.created < ? OR (s.created = ? AND s.id < ?))")
+      params.extend((cursor[0], cursor[0], cursor[1]))
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    agg = "SELECT r.session_id AS sid, COUNT(*) AS cnt, COALESCE(SUM(c.size), 0) AS bytes FROM checkpoints c JOIN runs r ON c.run_id = r.id WHERE c.expires_at IS NULL OR c.expires_at > ? GROUP BY r.session_id"
+    sql = f"SELECT s.id, s.created, s.project_id, s.active, s.finish_reason, s.display_name, s.meta, s.user_meta, COALESCE(agg.cnt, 0), COALESCE(agg.bytes, 0) FROM sessions s LEFT JOIN ({agg}) agg ON agg.sid = s.id {clause} ORDER BY s.created DESC, s.id DESC"
+    if not user_metadata:
+      sql += " LIMIT ?"
+      params.append(limit + 1)
+    matched: list[dict] = []
+    for sid, created, proj, active, reason, dname, meta_j, umeta_j, cnt, nbytes in self.execute(sql, tuple(params)):
+      meta, umeta = json.loads(meta_j), json.loads(umeta_j)
+      eff_umeta = {str(k): str(v) for k, v in (umeta or meta).items()} or None
+      if user_metadata and any((eff_umeta or {}).get(k) != v for k, v in user_metadata.items()):
+        continue
+      matched.append(
+        {
+          "session_id": sid,
+          "created": created,
+          "project_id": proj or "default",
+          "active": bool(active),
+          "finish_reason": reason,
+          "display_name": dname,
+          "user_metadata": eff_umeta,
+          "checkpoints_count": cnt,
+          "checkpoint_storage_bytes": nbytes,
+        }
+      )
+      if len(matched) > limit:
+        break
+    has_more = len(matched) > limit
+    page = matched[:limit]
+    return page, ((page[-1]["created"], page[-1]["session_id"]) if has_more else None)
 
   def save_custom_loss(self, loss_id: str, session_id: str, spec: dict) -> None:
     self.execute("INSERT OR REPLACE INTO custom_losses VALUES (?,?,?)", (loss_id, session_id, encode(spec)))
@@ -144,25 +234,14 @@ class DB:
   def load_runs(self) -> list[tuple]:
     out = []
     for rid, deleted_at, blob in self.execute("SELECT id, deleted_at, data FROM runs"):
-      rec = decode(blob, type=RunRecord)
-      out.append(
-        (
-          rid,
-          decode(rec.run, type=Run),
-          rec.created,
-          RunStatus(rec.status),
-          rec.owner,
-          rec.snapshot,
-          rec.clients,
-          deleted_at,
-          rec.counters,
-        )
-      )
+      rb, cr, st, ow, sn, cl, ct = decode(blob)
+      out.append((rid, decode(rb, type=Run), cr, RunStatus(st), tuple(ow) if ow else None, sn, cl, deleted_at, ct))
     return out
 
   def save_run(self, s) -> None:
-    rec = RunRecord(encode(s.run), s.created, str(s.status), s.owner, s.snapshot, s.clients, s.counters)
-    self.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?)", (s.run.id, s.deleted_at, encode(rec)))
+    blob = encode((encode(s.run), s.created, str(s.status), s.owner, s.snapshot, s.clients, s.counters))
+    vals = (s.run.id, s.run.session, str(s.run.role), s.deleted_at, blob)
+    self.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?)", vals)
 
   def load_accounts(self) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
     service, lag, seen, weights = {}, {}, {}, {}
@@ -187,8 +266,8 @@ class DB:
       s_vers = tuple(sorted({ref for ref, _, _ in decode(stab).values()})) if stab else ()
       cmd = Cmd(rid, cid.partition("/")[2], Op(op), b"", cost)
       if claim:
-        crec = decode(claim, type=ClaimRecord)
-        claim = (crec.node_id, crec.boot_id, crec.at, decode(crec.task, type=Task))
+        nid, bid, at, tb = decode(claim)
+        claim = (nid, bid, at, decode(tb, type=Task))
       out.append((cid, seq, cmd, uri, s_vers, claim))
     return out
 
@@ -206,14 +285,13 @@ class DB:
     return tuple(sorted({ref for ref, _, _ in stab.values()})) if stab else ()
 
   def claim_command(self, req_id: str, nid: str, bid: str, at: float, slim: Task, state) -> None:
-    self.execute("UPDATE commands SET claim=? WHERE id=?", (encode(ClaimRecord(nid, bid, at, encode(slim))), req_id))
+    self.execute("UPDATE commands SET claim=? WHERE id=?", (encode((nid, bid, at, encode(slim))), req_id))
     self.save_run(state)
 
   def remove_command(self, req_id: str | None, run_id: str, *, deleting: bool) -> None:
     if deleting:
       self.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
-      prefix = f"tinker://{run_id}/"
-      self.execute("DELETE FROM checkpoints WHERE owned=1 AND substr(uri, 1, ?) = ?", (len(prefix), prefix))
+      self.execute("DELETE FROM checkpoints WHERE owned=1 AND run_id=?", (run_id,))
     elif req_id is not None:
       self.execute("DELETE FROM commands WHERE id=?", (req_id,))
 
@@ -228,20 +306,106 @@ class DB:
     return decode(row[1], type=Reply)
 
   def save_checkpoint(self, c: Checkpoint) -> None:
-    self.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?)", (c.uri, c.expires_at, int(c.owned), encode(c)))
+    run_id, cid = parse_uri(c.uri)
+    prefix = cid.split("/", 1)[0]
+    kind = CHECKPOINT_KINDS.get(prefix, prefix)
+    ts = round(c.time or time.time(), 6)
+    pub = int(bool(c.meta.get("public", False)))
+    vals = (
+      c.uri,
+      run_id,
+      kind,
+      c.version,
+      c.size,
+      ts,
+      c.expires_at,
+      int(c.owned),
+      pub,
+      c.meta.get("base"),
+      c.meta.get("project_id"),
+      json.dumps(c.meta),
+    )
+    self.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", vals)
 
-  def delete_checkpoint(self, uri: str) -> None:
-    self.execute("DELETE FROM checkpoints WHERE uri=?", (uri,))
+  def set_checkpoint_ttl(self, uri: str, expires_at: float | None, now: float) -> bool:
+    parse_uri(uri)
+    sql = "UPDATE checkpoints SET expires_at=? WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
+    return self.execute(sql, (expires_at, uri, now)).rowcount > 0
+
+  def set_checkpoint_public(self, uri: str, public: bool, now: float) -> bool:
+    parse_uri(uri)
+    sql = "UPDATE checkpoints SET public=? WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
+    return self.execute(sql, (int(public), uri, now)).rowcount > 0
+
+  def delete_checkpoint(self, uri: str, now: float) -> bool:
+    parse_uri(uri)
+    sql = "DELETE FROM checkpoints WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
+    return self.execute(sql, (uri, now)).rowcount > 0
 
   def get_checkpoint(self, uri: str, now: float) -> Checkpoint | None:
     parse_uri(uri)
-    row = self.one("SELECT data FROM checkpoints WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (uri, now))
-    return decode(row[0], type=Checkpoint) if row else None
+    sql = "SELECT uri, version, size, time, expires_at, owned, public, meta FROM checkpoints WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
+    row = self.one(sql, (uri, now))
+    return _ckpt_row(row) if row else None
 
   def list_checkpoints(self, now: float, run: str | None = None) -> list[Checkpoint]:
-    rows = self.execute("SELECT uri, data FROM checkpoints WHERE expires_at IS NULL OR expires_at>?", (now,))
-    found = [decode(blob, type=Checkpoint) for uri, blob in rows if run is None or parse_uri(uri)[0] == run]
-    return sorted(found, key=lambda c: c.time, reverse=(run is None))
+    cols = "uri, version, size, time, expires_at, owned, public, meta"
+    if run is None:
+      rows = self.execute(
+        f"SELECT {cols} FROM checkpoints WHERE expires_at IS NULL OR expires_at>? ORDER BY time DESC", (now,)
+      )
+    else:
+      rows = self.execute(
+        f"SELECT {cols} FROM checkpoints WHERE run_id=? AND (expires_at IS NULL OR expires_at>?) ORDER BY time ASC",
+        (run, now),
+      )
+    return [_ckpt_row(row) for row in rows]
+
+  def search_checkpoints(
+    self,
+    now: float,
+    *,
+    limit: int = 50,
+    project_ids: list[str] | None = None,
+    checkpoint_type: str | None = None,
+    base_models: list[str] | None = None,
+    user_metadata: dict | None = None,
+    cursor: tuple[float, str] | None = None,
+  ) -> tuple[list[Checkpoint], tuple[float, str] | None]:
+    where, params = ["(c.expires_at IS NULL OR c.expires_at > ?)"], [now]
+    if checkpoint_type:
+      where.append("c.kind = ?")
+      params.append(checkpoint_type)
+    if base_models:
+      where.append(f"c.base_model IN ({','.join('?' * len(base_models))})")
+      params.extend(base_models)
+    if project_ids:
+      where.append(
+        f"COALESCE(NULLIF(c.project_id, ''), NULLIF(s.project_id, ''), 'default') IN ({','.join('?' * len(project_ids))})"
+      )
+      params.extend(project_ids)
+    if cursor is not None:
+      where.append("(c.time < ? OR (c.time = ? AND c.uri < ?))")
+      params.extend((cursor[0], cursor[0], cursor[1]))
+    sql = f"SELECT c.uri, c.version, c.size, c.time, c.expires_at, c.owned, c.public, c.meta, s.meta, s.user_meta FROM checkpoints c LEFT JOIN runs r ON c.run_id = r.id LEFT JOIN sessions s ON r.session_id = s.id WHERE {' AND '.join(where)} ORDER BY c.time DESC, c.uri DESC"
+    if not user_metadata:
+      sql += " LIMIT ?"
+      params.append(limit + 1)
+    matched: list[Checkpoint] = []
+    for row in self.execute(sql, tuple(params)):
+      ckpt = _ckpt_row(row[:8])
+      if user_metadata:
+        s_meta, s_umeta = json.loads(row[8] or "{}"), json.loads(row[9] or "{}")
+        sess_umeta = {str(k): str(v) for k, v in (s_umeta or s_meta).items()}
+        umeta = ckpt.meta.get("user_metadata") or sess_umeta
+        if any(umeta.get(k) != v for k, v in user_metadata.items()):
+          continue
+      matched.append(ckpt)
+      if len(matched) > limit:
+        break
+    has_more = len(matched) > limit
+    page = matched[:limit]
+    return page, ((page[-1].time, page[-1].uri) if has_more else None)
 
   def add_fenced(self, boot_id: str) -> None:
     self.execute("INSERT OR IGNORE INTO fenced (boot_id) VALUES (?)", (boot_id,))

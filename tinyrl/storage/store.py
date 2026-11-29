@@ -30,8 +30,7 @@ import fsspec
 if TYPE_CHECKING:
   import torch
 
-from tinyrl.helpers import atomic_dir, getenv
-from tinyrl.trace import span
+from tinyrl.helpers import atomic_dir, getenv, span
 
 CKPT = getenv("CKPT", "/tmp/tinyrl")
 CKPT_CACHE = getenv("CKPT_CACHE", "/tmp/tinyrl-cache")

@@ -43,32 +43,27 @@ flowchart TD
 
 Each GPU node holds one full-duplex msgpack WebSocket (`/internal/ws`) to the controller. Treating GPU VRAM across the fleet as a directly paged cache of training runs and sampler engines, the controller pushes explicit tasks (`train`, `sample`, `park`, `save`, `drop`, `stop`) plus off-GPU prefetch/sweep directives directly against live reported workers—with no persisted cluster plan or virtual process layer. Outstanding GPU grants reserve one quantum in EEVDF projected lag before the next grant is chosen, and two-phase `save` commits a detached snapshot before releasing a source worker.
 
-- **Durable training, RAM sampling:** Training runs follow an explicit `fresh -> live <-> saved -> lost -> deleted` lifecycle in [controller.py](tinyrl/control/controller.py) backed by [db.py](tinyrl/control/db.py) (the sole module speaking SQL, using typed `msgspec.Struct` row schemas). Sampling queues, bounded LRU replies, dedup, and cursor-based completion polling live in RAM inside [sample_queue.py](tinyrl/control/sample_queue.py) with `429` backpressure, `410` on evicted promises, submission-time version pinning, and attempt-fenced failover.
-- **Layered EEVDF fleet paging:** [policy.py](tinyrl/control/policy.py) holds pure waterfilling, EEVDF + projected lag, sample admission, and GPU/node math; [pager.py](tinyrl/control/pager.py) evicts, places, stages, grants, and parks against the narrow `SchedulerHost` `Protocol`; and [controller.py](tinyrl/control/controller.py) owns durable runs/queues, live nodes/workers, and drives the swappable `scheduler` over `NodeMsg`.
+- **Durable training, RAM sampling:** Training runs follow an explicit `fresh -> live <-> saved -> lost -> deleted` lifecycle in [controller.py](tinyrl/control/controller.py) backed by [db.py](tinyrl/control/db.py) (the sole module speaking SQL, with normalized columns and SQL search/cursor pagination). Sampling queues, bounded LRU replies, dedup, and cursor-based completion polling live in RAM with `429` backpressure, `410` on evicted promises, submission-time version pinning, and attempt-fenced failover.
+- **Layered EEVDF fleet paging:** [policy.py](tinyrl/control/policy.py) holds pure waterfilling, EEVDF + projected lag, sample admission, and GPU/node math; [pager.py](tinyrl/control/pager.py) keeps private per-worker quantum/grace timers (auto-GC'd with each `LiveWorker`) and evicts, places, stages, grants, and parks; and [controller.py](tinyrl/control/controller.py) owns durable runs/queues, live nodes/workers, and drives the swappable `scheduler` over `NodeMsg`.
 - **Trainers, samplers, and store:** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward, fp32 master weights + AdamW state, `cispo`/`dro`/`gspo`/`stable_reinforce` and FX custom losses ([losses.py](tinyrl/workers/losses.py)), and pinned host-memory parking. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) stores immutable `safetensors` checkpoints and `stable_reinforce` top-k blobs across local cache, peer HTTP, and async bucket uploads, with SQLite recording only byte-range metadata.
 
 ## Code layout
 
-`tinyrl/` is organized around two independent runtime planes (CPU control/gateway vs. GPU node/workers) over a shared leaf/protocol layer—enforced as a strict acyclic DAG by [test/test_architecture.py](test/test_architecture.py) (`python sz.py` counts token-bearing lines). Start with [controller.py](tinyrl/control/controller.py), [pager.py](tinyrl/control/pager.py), and [policy.py](tinyrl/control/policy.py).
+`tinyrl/` is organized into two independent runtime planes (CPU control/gateway vs. GPU node/workers) over a shared leaf/protocol layer—enforced as a strict acyclic DAG by [test/test_architecture.py](test/test_architecture.py) (`python sz.py` counts token-bearing lines). Start with [controller.py](tinyrl/control/controller.py), [pager.py](tinyrl/control/pager.py), and [policy.py](tinyrl/control/policy.py).
 
 | Layer | File | Responsibility |
 |---|---|---|
-| **Core / Protocol** | [tinyrl/types.py](tinyrl/types.py) | Stdlib-only domain types, `Charge`, and binary msgpack node protocol frames |
-| | [tinyrl/helpers.py](tinyrl/helpers.py) | Cached env var lookup (`getenv`) and atomic directory creation |
-| | [tinyrl/trace.py](tinyrl/trace.py) | NVTX ranges for Nsight Systems |
-| | [tinyrl/custom_loss.py](tinyrl/custom_loss.py) | Stdlib-only allowlist and validator for Tinker FX custom-loss graphs |
+| **Core / Protocol** | [tinyrl/types.py](tinyrl/types.py) | Stdlib-only domain types, `Charge`, node protocol frames, and custom-loss validator |
+| | [tinyrl/helpers.py](tinyrl/helpers.py) | Cached env var lookup (`getenv`), `atomic_dir`, and NVTX `span` |
 | | [tinyrl/wire.py](tinyrl/wire.py) | Tinker protobufs (`tinyrl/proto/`), numpy encoding, and stability packing |
 | **Storage** | [tinyrl/storage/store.py](tinyrl/storage/store.py) | Safetensors + blob I/O, local cache, peer reads, async uploads, and sweep |
 | | [tinyrl/storage/models.py](tinyrl/storage/models.py) | Base-model fetching and local caching |
-| **Control (CPU)** | [tinyrl/control/db.py](tinyrl/control/db.py) | Sole SQLite WAL module (`msgspec.Struct` rows, sessions, runs, checkpoints, commands, replies, stability, GC) |
+| **Control (CPU)** | [tinyrl/control/db.py](tinyrl/control/db.py) | Sole SQLite WAL module (`SCHEMA_VERSION = 2`, normalized columns, SQL search/pagination, GC) |
 | | [tinyrl/control/policy.py](tinyrl/control/policy.py) | Pure waterfilling, EEVDF + projected lag, sample admission, GPU block selection, and placement |
-| | [tinyrl/control/pager.py](tinyrl/control/pager.py) | `SchedulerHost` protocol, worker eviction, placement, checkpoint staging, projected-lag dispatch, and parking |
-| | [tinyrl/control/sample_queue.py](tinyrl/control/sample_queue.py) | In-RAM sampling broker: byte-bounded queues, LRU replies, dedup, completion cursors, and GC |
-| | [tinyrl/control/controller.py](tinyrl/control/controller.py) | Durable runs/queues/checkpoints, live nodes/workers, and execution kernel driving a swappable `scheduler` |
+| | [tinyrl/control/pager.py](tinyrl/control/pager.py) | Worker eviction, placement, staging, projected-lag dispatch, parking, and private EEVDF timers |
+| | [tinyrl/control/controller.py](tinyrl/control/controller.py) | Durable runs/queues/checkpoints, RAM sampling broker, live nodes/workers, and execution kernel |
 | | [tinyrl/control/estimator.py](tinyrl/control/estimator.py) | Framework-free model memory and GPU-width estimation |
-| **Gateway (CPU)** | [tinyrl/api/gateway.py](tinyrl/api/gateway.py) | FastAPI app wiring, core Tinker train/sample routes, and `/metrics` |
-| | [tinyrl/api/ws.py](tinyrl/api/ws.py) | Full-duplex `/internal/ws` msgpack node channel and push loop |
-| | [tinyrl/api/catalog.py](tinyrl/api/catalog.py) | Sessions/runs/checkpoints search, trace export, and streaming TTL-evicted external-weight transfers |
+| **Gateway (CPU)** | [tinyrl/api/gateway.py](tinyrl/api/gateway.py) | Tinker HTTP routes, `/internal/ws` channel, streaming TTL-evicted external weights, and `/metrics` |
 | **Node (GPU)** | [tinyrl/node.py](tinyrl/node.py) | Stateless task executor, `/internal/ws` WebSocket client, staging, sweep, and drain |
 | | [tinyrl/workers/accounting.py](tinyrl/workers/accounting.py) | Monotonic GPU-time `Wave` accounting across overlapping calls |
 | | [tinyrl/workers/process.py](tinyrl/workers/process.py) | Private Unix IPC and owned process-group supervision |

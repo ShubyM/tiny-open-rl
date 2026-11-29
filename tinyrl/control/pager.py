@@ -3,53 +3,36 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable, Iterable
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol
 
 from tinyrl import types
 from tinyrl.control import policy
-from tinyrl.types import Cmd, Done, Op, Role, Task, TaskKind, WorkerSpec
-
-if TYPE_CHECKING:
-  from tinyrl.control.controller import LiveWorker, NodeState, QueueItem, RunState
+from tinyrl.types import Done, Op, Role, Task, TaskKind, WorkerSpec
 
 
-class SchedulerHost(Protocol):
-  """Minimal kernel surface required by any swappable fleet scheduler."""
+@dataclass
+class Timing:
+  resumed_at: float = 0.0
+  hold_until: float = 0.0
+  idle_until: float = 0.0
+  park_s: float = 0.0
 
-  runs: dict[str, RunState]
-  lag: dict[str, float]
-  seen: dict[str, float]
-  service: dict[str, float]
-  weights: dict[str, float]
-  lag_due: float
 
-  @property
-  def tick_s(self) -> float: ...
-  def healthy_nodes(self) -> dict[str, NodeState]: ...
-  def has_live_spec(self, s: RunState) -> bool: ...
-  def ready_lag(self, run_id: str) -> float: ...
-  def advance_lag(self, capacity: dict[str, int] | None = None) -> None: ...
-  def demand_runs(self) -> list[tuple[str, WorkerSpec, int]]: ...
-  def account(self, run_id: str) -> str: ...
-  def train_head(self, run_id: str) -> QueueItem | None: ...
-  def sample_heads(self, spec: WorkerSpec, staged: set[str], allow_base: bool = True) -> dict[str, QueueItem]: ...
-  def spawn_worker(self, node_id: str, spec: WorkerSpec) -> str: ...
-  def discard_worker(self, node: NodeState, wid: str) -> None: ...
-  def set_stage(self, node: NodeState, versions: Iterable[str]) -> None: ...
-  def detach_run(self, node: NodeState, w: LiveWorker, run_id: str, now: float) -> None: ...
-  def evict_worker(self, node: NodeState, w: LiveWorker, now: float) -> None: ...
-  def dispatch_train(self, node: NodeState, w: LiveWorker, block: tuple[int, ...], run_id: str, now: float) -> bool: ...
-  def dispatch_samples(
-    self, node: NodeState, w: LiveWorker, block: tuple[int, ...], batch: list[Cmd], now: float
-  ) -> bool: ...
-  def park_worker(self, node: NodeState, w: LiveWorker, now: float) -> None: ...
+_TIMING: dict[int, Timing] = {}
+
+
+def timing(w) -> Timing:
+  if (t := _TIMING.get(key := id(w))) is None:
+    _TIMING[key] = t = Timing()
+    weakref.finalize(w, _TIMING.pop, key, None)
+  return t
 
 
 @dataclass
 class FleetView:
-  nodes: dict[str, NodeState]
+  nodes: dict
   cap: dict[str, int]
   s_runs: dict[WorkerSpec, list[str]]
   s_specs: list[WorkerSpec]
@@ -58,7 +41,7 @@ class FleetView:
   placed: dict[tuple[str, str], policy.Placed]
 
 
-def eligible_stage(w: LiveWorker, active: list[Task], staged: set[str]) -> tuple[set[str], bool]:
+def eligible_stage(w, active: list[Task], staged: set[str]) -> tuple[set[str], bool]:
   if w.spec.lora:
     vers = {t.version for t in active if t.version is not None}
     return (staged if len(vers) < types.MAX_LORAS else (staged & vers)), True
@@ -68,7 +51,7 @@ def eligible_stage(w: LiveWorker, active: list[Task], staged: set[str]) -> tuple
   return ({v} & staged if v is not None else set()), v is None
 
 
-def build_view(ctrl: SchedulerHost, nodes: dict[str, NodeState]) -> FleetView:
+def build_view(ctrl, nodes: dict) -> FleetView:
   cap = {nid: n.gpus for nid, n in nodes.items()}
   live = [(nid, w) for nid, n in nodes.items() for w in n.workers.values() if not w.stopping]
   s_runs: dict[WorkerSpec, list[str]] = {}
@@ -93,7 +76,7 @@ def build_view(ctrl: SchedulerHost, nodes: dict[str, NodeState]) -> FleetView:
   return FleetView(nodes, cap, s_runs, s_specs, s_want, t_runs, placed)
 
 
-def evict_workers(ctrl: SchedulerHost, v: FleetView, now: float) -> None:
+def evict_workers(ctrl, v: FleetView, now: float) -> None:
   """Page out excess samplers and invalid, blocked, idle, or imbalanced trainers."""
 
   def rank(loc: tuple[str, str]) -> tuple:
@@ -150,7 +133,7 @@ def evict_workers(ctrl: SchedulerHost, v: FleetView, now: float) -> None:
         ctrl.evict_worker(node, w, now)
 
 
-def place_workers(ctrl: SchedulerHost, v: FleetView) -> None:
+def place_workers(ctrl, v: FleetView) -> None:
   """Page in workers for unowned ready runs, scale sampler pools, and set declarative checkpoint staging."""
   sampled = {s.run.train_run for s in ctrl.runs.values() if s.live and s.run.train_run}
   spares = {
@@ -217,7 +200,7 @@ def place_workers(ctrl: SchedulerHost, v: FleetView) -> None:
     ctrl.set_stage(v.nodes[nid], vers)
 
 
-def plan_node(ctrl: SchedulerHost, nid: str, node: NodeState, t_runs: dict, lag_of: Callable, now: float):
+def plan_node(ctrl, nid: str, node, t_runs: dict, lag_of: Callable, now: float):
   fixed, occupied, inputs, ready_map, dl = {}, set(), {}, {}, []
   for wid, w in node.workers.items():
     active = node.worker_tasks(wid)
@@ -232,11 +215,12 @@ def plan_node(ctrl: SchedulerHost, nid: str, node: NodeState, t_runs: dict, lag_
         ready_map[wid] = set(ctrl.sample_heads(w.spec, elig, allow_base))
       continue
 
+    wt = timing(w)
     if w.spec.role == Role.TRAINER:
       heads = {r: h for r in t_runs.get((nid, wid), ()) if (h := ctrl.train_head(r)) is not None}
-      in_grace = bool(w.gpus and w.idle_until > now)
+      in_grace = bool(w.gpus and wt.idle_until > now)
       if in_grace:
-        dl.append(w.idle_until)
+        dl.append(wt.idle_until)
       fin = any(
         og and ((r in heads and heads[r].cmd.op == Op.OPTIM_STEP) or (not heads and in_grace))
         for r, og in w.loaded.items()
@@ -252,7 +236,7 @@ def plan_node(ctrl: SchedulerHost, nid: str, node: NodeState, t_runs: dict, lag_
     ready_map[wid] = ready_runs
     lag = max(map(lag_of, ready_runs), default=-w.gpu_ms)
     inputs[wid] = policy.Worker(
-      w.spec.gpus, w.spec.exclusive, demand, w.gpus, w.bound, gang, w.hold_until, lag, w.gpu_ms
+      w.spec.gpus, w.spec.exclusive, demand, w.gpus, w.bound, gang, wt.hold_until, lag, w.gpu_ms
     )
 
   chosen, wake_at = policy.plan_gpus(inputs, node.gpus, now, occupied, {g for b in fixed.values() for g in b})
@@ -273,19 +257,11 @@ def plan_node(ctrl: SchedulerHost, nid: str, node: NodeState, t_runs: dict, lag_
   return keep, dl, cands
 
 
-def grant_worker(
-  ctrl: SchedulerHost,
-  v: FleetView,
-  node: NodeState,
-  w: LiveWorker,
-  block: tuple[int, ...],
-  fair: dict,
-  lag_of: Callable,
-  now: float,
-) -> bool:
+def grant_worker(ctrl, v: FleetView, node, w, block: tuple[int, ...], fair: dict, lag_of: Callable, now: float) -> bool:
   def arm() -> None:
     if block and w.gpus != block:
-      w.resumed_at, w.hold_until = now, now + policy.QUANTUM_MS / 1000
+      wt = timing(w)
+      wt.resumed_at, wt.hold_until = now, now + policy.QUANTUM_MS / 1000
 
   if w.spec.role == Role.TRAINER:
     heads = [h.cmd for r in v.t_runs.get((node.id, w.id), ()) if (h := ctrl.train_head(r)) is not None]
@@ -328,7 +304,7 @@ def grant_worker(
   return ctrl.dispatch_samples(node, w, block, batch, now)
 
 
-def worker_holds(ctrl: SchedulerHost, node: NodeState, wid: str) -> list[tuple[str, float]]:
+def worker_holds(ctrl, node, wid: str) -> list[tuple[str, float]]:
   tasks = [t for t in node.worker_tasks(wid) if t.kind in (TaskKind.TRAIN, TaskKind.SAMPLE) and t.cmd]
   if not tasks:
     return []
@@ -339,7 +315,7 @@ def worker_holds(ctrl: SchedulerHost, node: NodeState, wid: str) -> list[tuple[s
   return [(a, width * c / len(tasks)) for a, c in counts.items()]
 
 
-def dispatch_and_park(ctrl: SchedulerHost, v: FleetView, now: float, deadlines: list[float]) -> None:
+def dispatch_and_park(ctrl, v: FleetView, now: float, deadlines: list[float]) -> None:
   fair = {r: s.fair_ms or 0.0 for r, s in ctrl.runs.items() if s.live and s.queue}
   demand = ctrl.demand_runs()
   holds = {(nid, wid): sh for nid, n in v.nodes.items() for wid in n.workers if (sh := worker_holds(ctrl, n, wid))}
@@ -373,14 +349,18 @@ def dispatch_and_park(ctrl: SchedulerHost, v: FleetView, now: float, deadlines: 
         ctrl.park_worker(node, w, now)
 
 
-def on_done(w: LiveWorker, task: Task, done: Done, now: float) -> None:
-  if done.duration_s > 0 and w.park_s > 0:
-    w.hold_until = max(w.hold_until, w.resumed_at + policy.quantum_s(w.park_s + done.duration_s))
+def on_done(w, task: Task, done: Done, now: float) -> None:
+  wt = timing(w)
+  if task.kind == TaskKind.PARK:
+    wt.park_s, wt.hold_until, wt.idle_until = done.duration_s, 0.0, 0.0
+    return
+  if done.duration_s > 0 and wt.park_s > 0:
+    wt.hold_until = max(wt.hold_until, wt.resumed_at + policy.quantum_s(wt.park_s + done.duration_s))
   if task.kind == TaskKind.TRAIN:
-    w.idle_until = now + policy.CYCLE_GRACE_S
+    wt.idle_until = now + policy.CYCLE_GRACE_S
 
 
-def schedule(ctrl: SchedulerHost, now: float) -> list[float]:
+def schedule(ctrl, now: float) -> list[float]:
   """Single policy pass over healthy nodes: advance EEVDF lag, evict, place + stage, grant GPU turns, and park idle."""
   if now >= ctrl.lag_due:
     ctrl.lag_due = now + ctrl.tick_s

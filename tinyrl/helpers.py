@@ -2,7 +2,13 @@ import functools
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 from typing import Any
+
+try:
+  import nvtx
+except ImportError:  # macOS, which has no nvtx wheels
+  nvtx = None
 
 
 @functools.cache
@@ -26,6 +32,19 @@ def atomic_dir(folder: str, fill) -> str:
     finally:
       shutil.rmtree(tmp, ignore_errors=True)
   return folder
+
+
+@contextmanager
+def span(name: str):
+  """NVTX range for Nsight Systems (~1 us overhead when unattached)."""
+  if nvtx is None:
+    yield
+    return
+  token = nvtx.start_range(name, domain="tinyrl")
+  try:
+    yield
+  finally:
+    nvtx.end_range(token)
 
 
 DEBUG = getenv("DEBUG")

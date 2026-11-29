@@ -16,10 +16,9 @@ import traceback
 import aiohttp
 import msgspec
 
-from tinyrl.helpers import getenv
+from tinyrl.helpers import getenv, span
 from tinyrl.storage import models
 from tinyrl.storage.store import header
-from tinyrl.trace import span
 from tinyrl.types import MAX_LORAS, MAX_SEQS
 from tinyrl.workers import snapshot
 from tinyrl.workers.process import launch, reap, target_pid

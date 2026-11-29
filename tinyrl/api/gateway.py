@@ -1,29 +1,45 @@
-"""Tinker HTTP API entrypoint: core train/sample routes, `/metrics`, and router wiring (zero Store or ML imports)."""
+"""Tinker HTTP API and full-duplex `/internal/ws` node channel (zero ML imports; lazy Store only for external weights)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import json
+import os
+import shutil
 import sys
+import tempfile
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
+import msgspec
 import uvicorn
-from fastapi import Body, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import Body, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from tinyrl import wire
-from tinyrl.api import catalog, ws
-from tinyrl.api.catalog import check_ttl, ckpt_uri
 from tinyrl.control import estimator
 from tinyrl.control.controller import COUNTERS, TICK_MS, Controller
+from tinyrl.control.db import CHECKPOINT_KINDS
 from tinyrl.helpers import getenv
-from tinyrl.types import FencedError, Op, QueueFullError, RequestGoneError, Role, Run, parse_uri
+from tinyrl.types import (
+  Checkpoint,
+  FencedError,
+  NodeMsg,
+  Op,
+  QueueFullError,
+  RequestGoneError,
+  Role,
+  Run,
+  RunStatus,
+  parse_uri,
+)
 
-WAIT, CKPT_TTL = getenv("WAIT", 30.0), getenv("CKPT_TTL", 0)
+WAIT, CKPT_TTL, MAX_TTL_SECONDS = getenv("WAIT", 30.0), getenv("CKPT_TTL", 0), 10 * 365 * 24 * 3600
 ERROR_CODES = {
   ValueError: 400,
   KeyError: 400,
@@ -58,6 +74,39 @@ class SamplingReq(BaseModel):
   session_id: str | None = None
 
 
+def check_ttl(seconds: int | None) -> int | None:
+  if seconds is not None and not 3600 <= seconds <= MAX_TTL_SECONDS:
+    raise HTTPException(400, "ttl_seconds must be between 3600 and 10 years")
+  return seconds
+
+
+def iso(timestamp: float | None) -> str | None:
+  return datetime.datetime.fromtimestamp(timestamp, datetime.UTC).isoformat() if timestamp else None
+
+
+def ckpt_uri(run: str, kind: str, name: str) -> str:
+  owner, cid = parse_uri(name if name.startswith("tinker://") else f"tinker://{run}/{kind}/{name}")
+  if not cid.partition("/")[2]:
+    raise ValueError(f"bad checkpoint name {name}")
+  return f"tinker://{owner}/{cid}"
+
+
+def public(ckpt: Checkpoint) -> dict:
+  _, cid = parse_uri(ckpt.uri)
+  prefix = cid.split("/", 1)[0]
+  return {
+    "checkpoint_id": cid,
+    "checkpoint_type": CHECKPOINT_KINDS.get(prefix, prefix),
+    "tinker_path": ckpt.uri,
+    "size_bytes": ckpt.size,
+    "time": iso(ckpt.time or time.time()),
+    "expires_at": iso(ckpt.expires_at),
+    "public": bool(ckpt.meta.get("public", False)),
+    "base_model": ckpt.meta.get("base"),
+    "user_metadata": ckpt.meta.get("user_metadata"),
+  }
+
+
 def validate_target_prompt_logprobs(raw: Any, prompt_len: int) -> dict | None:
   if raw is None:
     return None
@@ -84,9 +133,57 @@ def validate_target_prompt_logprobs(raw: Any, prompt_len: int) -> dict | None:
   return raw
 
 
+def purge_transfers(
+  downloads: dict[str, tuple[str, float]], uploads: dict[str, dict[str, Any]], now: float | None = None
+) -> None:
+  cutoff = time.time() if now is None else now
+  for token in [t for t, (_, exp) in downloads.items() if exp <= cutoff]:
+    downloads.pop(token, None)
+  for uid in [u for u, entry in uploads.items() if entry["expires"] <= cutoff]:
+    shutil.rmtree(uploads.pop(uid)["dir"], ignore_errors=True)
+
+
+def session_status(active: bool, reason: str | None) -> dict:
+  if active:
+    return {"type": "active"}
+  return {
+    "type": "client_finished",
+    "reason": {"type": reason if reason in ("success", "errored", "interrupted") else "success"},
+    "detail": None,
+  }
+
+
+def training_run_view(run_id: str, state, ckpts: list[Checkpoint], sess: dict | None) -> dict:
+  tr = [c for c in ckpts if parse_uri(c.uri)[1].startswith("weights/")]
+  sp = [c for c in ckpts if parse_uri(c.uri)[1].startswith("sampler_weights/")]
+  return {
+    "training_run_id": run_id,
+    "base_model": state.run.base,
+    "model_owner": state.run.account or "local",
+    "is_lora": state.run.rank > 0,
+    "corrupted": state.status == RunStatus.LOST,
+    "lora_rank": state.run.rank if state.run.rank > 0 else None,
+    "last_request_time": iso(state.created or time.time()),
+    "last_checkpoint": public(max(tr, key=lambda c: c.time)) if tr else None,
+    "last_sampler_checkpoint": public(max(sp, key=lambda c: c.time)) if sp else None,
+    "user_metadata": sess.get("user_metadata") if sess else None,
+  }
+
+
 def app(ctrl: Controller | None = None, *, control: bool = False, store=None) -> FastAPI:
   ctrl = Controller() if ctrl is None else ctrl
-  catalog_router, transfers = catalog.router(ctrl, store=store)
+  live_ws: dict[str, tuple[WebSocket, asyncio.Task | None]] = {}
+  closing: set[asyncio.Task] = set()
+  ext_downloads: dict[str, tuple[str, float]] = {}
+  ext_uploads: dict[str, dict[str, Any]] = {}
+  lazy_store = [store]
+
+  def get_store():
+    if lazy_store[0] is None:
+      from tinyrl.storage.store import Store
+
+      lazy_store[0] = Store()
+    return lazy_store[0]
 
   @contextlib.asynccontextmanager
   async def lifespan(_: FastAPI):
@@ -95,7 +192,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       while True:
         try:
           ctrl.maintain()
-          transfers.purge_expired()
+          purge_transfers(ext_downloads, ext_uploads)
         except Exception as exc:
           print(f"controller maintain failed: {exc!r}", file=sys.stderr, flush=True)
         due = ctrl.next_wake - time.monotonic() if ctrl.next_wake is not None else tick_s
@@ -108,7 +205,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       maint_task.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await maint_task
-      transfers.close()
+      purge_transfers(ext_downloads, ext_uploads, float("inf"))
       await ctrl.aclose()
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
@@ -117,8 +214,67 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       exc_type, lambda _, err, code=status_code: JSONResponse({"error": f"{type(err).__name__}: {err}"}, code)
     )
 
-  api.include_router(ws.router(ctrl))
-  api.include_router(catalog_router)
+  def close_later(old: WebSocket) -> None:
+    async def _close() -> None:
+      with contextlib.suppress(BaseException):
+        await old.close()
+
+    t = asyncio.create_task(_close())
+    closing.add(t)
+    t.add_done_callback(closing.discard)
+
+  @api.websocket("/internal/ws")
+  async def node_ws(ws: WebSocket) -> None:
+    await ws.accept()
+    bound_node: tuple[str, str] | None = None
+    pusher: asyncio.Task | None = None
+    send_lock = asyncio.Lock()
+
+    async def push_loop(node_id: str, boot_id: str) -> None:
+      while (node := ctrl.nodes.get(node_id)) is not None and node.boot_id == boot_id:
+        await node.push_ev.wait()
+        async with send_lock:
+          node = ctrl.nodes.get(node_id)
+          if live_ws.get(node_id, (None, None))[0] is not ws or node is None or node.boot_id != boot_id:
+            return
+          out = node.drain_push()
+          if out.tasks or out.cancel or out.stage or out.sweep is not None or out.ack:
+            await ws.send_bytes(msgspec.msgpack.encode(out))
+
+    try:
+      while True:
+        msg = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodeMsg)
+        async with send_lock:
+          if bound_node is not None and live_ws.get(bound_node[0], (None, None))[0] is not ws:
+            await ws.close()
+            return
+          reply = ctrl.handle(msg)
+          if not reply.reset:
+            old_ws, old_pusher = live_ws.get(msg.node, (None, None))
+            if old_ws is not None and old_ws is not ws:
+              if old_pusher is not None:
+                old_pusher.cancel()
+              close_later(old_ws)
+            live_ws[msg.node] = (ws, pusher if bound_node == (msg.node, msg.boot_id) else None)
+          await ws.send_bytes(msgspec.msgpack.encode(reply))
+          if reply.reset or live_ws.get(msg.node, (None, None))[0] is not ws:
+            await ws.close()
+            return
+          if bound_node != (msg.node, msg.boot_id):
+            if pusher is not None:
+              pusher.cancel()
+            bound_node = (msg.node, msg.boot_id)
+            pusher = asyncio.create_task(push_loop(*bound_node))
+            live_ws[msg.node] = (ws, pusher)
+    except (WebSocketDisconnect, RuntimeError):
+      pass
+    finally:
+      if pusher is not None:
+        pusher.cancel()
+        with contextlib.suppress(BaseException):
+          await pusher
+      if bound_node is not None and live_ws.get(bound_node[0], (None, None))[0] is ws:
+        live_ws.pop(bound_node[0], None)
 
   def require_run(run_id: str | None) -> dict:
     if not run_id or (record := ctrl.get_run(run_id)) is None:
@@ -186,12 +342,9 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
 
   @api.post("/api/v1/sessions/{session_id}/finish")
   async def finish_session(session_id: str, req: dict[str, Any] | None = Body(None)):
-    body = req or {}
-    reason = body.get("reason")
+    reason = (req or {}).get("reason")
     rtype = reason.get("type") if isinstance(reason, dict) else reason
-    ctrl.heartbeat_session(
-      session_id, finish=True, extra={"finish_reason": rtype or "success", "finish_detail": body.get("detail")}
-    )
+    ctrl.heartbeat_session(session_id, finish=True, finish_reason=rtype or "success")
     return {"status": "ok"}
 
   @api.post("/api/v1/create_session")
@@ -199,12 +352,13 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
     session_id, body = f"sess-{uuid.uuid4().hex[:12]}", req or {}
     tag_meta = dict(tag.partition("=")[::2] for tag in (body.get("tags") or ()))
     user_meta = body.get("user_metadata") or {}
-    extra = {
-      "display_name": body.get("display_name"),
-      "project_id": body.get("project_id") or "default",
-      "user_metadata": {str(k): str(v) for k, v in user_meta.items()},
-    }
-    ctrl.heartbeat_session(session_id, tag_meta | user_meta, extra=extra)
+    ctrl.heartbeat_session(
+      session_id,
+      tag_meta | user_meta,
+      display_name=body.get("display_name"),
+      project_id=body.get("project_id") or "default",
+      user_metadata={str(k): str(v) for k, v in user_meta.items()},
+    )
     return {"type": "create_session", "session_id": session_id}
 
   @api.post("/api/v1/create_custom_loss")
@@ -343,8 +497,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
   @api.post("/api/v1/retrieve_futures")
   async def retrieve_futures(req: dict[str, Any] = Body()):
     target = req.get("target") or {}
-    sid = target.get("sampling_session_id")
-    if not sid:
+    if not (sid := target.get("sampling_session_id")):
       raise ValueError("target.sampling_session_id is required")
     timeout = WAIT if req.get("timeout") is None else float(req["timeout"])
     items, cursor = await ctrl.retrieve_futures(
@@ -416,6 +569,298 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       "request_id"
     ]
     return {"request_id": req_id, "sample_sequence_ids": [f"{req_id}:{i}" for i in range(num_samples)]}
+
+  # --- catalog, search & streaming external-weight transfers ---
+
+  @api.get("/api/v1/training_runs")
+  async def list_training_runs(
+    limit: int = 20, offset: int = 0, access_scope: str = "owned", project_id: str | None = None
+  ):
+    ckpts_by_run: dict[str, list[Checkpoint]] = {}
+    for c in ctrl.list_checkpoints():
+      ckpts_by_run.setdefault(parse_uri(c.uri)[0], []).append(c)
+    sessions = ctrl.all_sessions()
+    rows = []
+    for rid, st in sorted(ctrl.runs.items(), key=lambda kv: (-kv[1].created, kv[0])):
+      if st.run.role != Role.TRAINER:
+        continue
+      ckpts = ckpts_by_run.get(rid, [])
+      sess = sessions.get(st.run.session) if st.run.session else None
+      eff_proj = (
+        sess["project_id"]
+        if sess is not None
+        else next((str(c.meta["project_id"]) for c in ckpts if c.meta.get("project_id")), "default")
+      )
+      if project_id and eff_proj != project_id:
+        continue
+      rows.append(training_run_view(rid, st, ckpts, sess))
+    window = rows[offset : offset + limit] if limit > 0 else []
+    return {"training_runs": window, "cursor": {"offset": offset, "limit": limit, "total_count": len(rows)}}
+
+  @api.get("/api/v1/training_runs/{run}/checkpoints/{cid:path}/external_weights_urls")
+  async def get_external_weights_urls(run: str, cid: str, request: Request):
+    purge_transfers(ext_downloads, ext_uploads)
+    if not cid.startswith("external_weights/"):
+      raise ValueError("get_external_weights_urls only accepts external_weights checkpoints")
+    if (ckpt := ctrl.get_checkpoint(f"tinker://{run}/{cid}")) is None:
+      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+    folder, _ = await asyncio.to_thread(get_store().local_folder, ckpt.version)
+    token, expires = uuid.uuid4().hex, time.time() + 3600
+    ext_downloads[token] = (folder, expires)
+    base = str(request.base_url).rstrip("/")
+    files = sorted(f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f)))
+    return {"urls": {f: f"{base}/api/v1/external_weights/download/{token}/{f}" for f in files}, "expires": iso(expires)}
+
+  @api.get("/api/v1/external_weights/download/{token}/{filename:path}")
+  async def download_external_weight_file(token: str, filename: str):
+    purge_transfers(ext_downloads, ext_uploads)
+    if (entry := ext_downloads.get(token)) is None:
+      raise HTTPException(404, "download link expired or invalid")
+    root, target = Path(entry[0]).resolve(), (Path(entry[0]).resolve() / filename).resolve()
+    if root not in target.parents or not target.is_file():
+      raise HTTPException(404, f"no file {filename}")
+    return FileResponse(target, media_type="application/octet-stream")
+
+  @api.post("/api/v1/external_weights_upload_start")
+  async def external_weights_upload_start(request: Request, req: dict[str, Any] = Body()):
+    purge_transfers(ext_downloads, ext_uploads)
+    if not (base_model := req.get("base_model")):
+      raise ValueError("base_model is required")
+    upload_id, expires = uuid.uuid4().hex, time.time() + 3600
+    files = ["adapter_config.json", "adapter_model.safetensors"]
+    ext_uploads[upload_id] = {
+      "base_model": base_model,
+      "lora_config": req.get("lora_config") or {},
+      "project_id": req.get("destination_project_id"),
+      "dir": tempfile.mkdtemp(prefix="tinyrl-ext-up-"),
+      "files": files,
+      "expires": expires,
+      "tinker_path": None,
+    }
+    base = str(request.base_url).rstrip("/")
+    return {
+      "upload_id": upload_id,
+      "urls": {f: f"{base}/api/v1/external_weights/upload/{upload_id}/{f}" for f in files},
+      "expires": iso(expires),
+    }
+
+  @api.put("/api/v1/external_weights/upload/{upload_id}/{filename:path}")
+  async def external_weights_upload_file(upload_id: str, filename: str, request: Request):
+    purge_transfers(ext_downloads, ext_uploads)
+    if (entry := ext_uploads.get(upload_id)) is None:
+      raise HTTPException(404, "upload expired or unknown")
+    if filename not in entry["files"]:
+      raise HTTPException(400, f"unexpected file {filename}")
+    dest = Path(entry["dir"]) / filename
+    tmp = dest.with_suffix(dest.suffix + f".{uuid.uuid4().hex[:8]}.part")
+    fh = await asyncio.to_thread(open, tmp, "wb")
+    try:
+      async for chunk in request.stream():
+        if chunk:
+          await asyncio.to_thread(fh.write, chunk)
+      await asyncio.to_thread(fh.close)
+      await asyncio.to_thread(os.replace, tmp, dest)
+    except BaseException:
+      await asyncio.to_thread(fh.close)
+      tmp.unlink(missing_ok=True)
+      raise
+    return Response(status_code=200)
+
+  @api.post("/api/v1/external_weights_upload_finish")
+  async def external_weights_upload_finish(upload_id: str = Body(embed=True)):
+    purge_transfers(ext_downloads, ext_uploads)
+    if (entry := ext_uploads.get(upload_id)) is None:
+      raise HTTPException(404, f"unknown upload_id {upload_id}")
+    if entry["tinker_path"]:
+      return {"tinker_path": entry["tinker_path"]}
+    src_dir = Path(entry["dir"])
+    if missing := [f for f in entry["files"] if not (src_dir / f).is_file()]:
+      raise ValueError(f"missing uploaded files: {', '.join(missing)}")
+
+    def _publish() -> tuple[str, int]:
+      st = get_store()
+      size = sum((src_dir / f).stat().st_size for f in entry["files"])
+      ver = st.publish(None, lambda folder: [shutil.copy2(src_dir / f, folder / f) for f in entry["files"]])
+      if st.remote:
+        st.upload_version(ver.partition("@")[0])
+      return ver, size
+
+    version, size = await asyncio.to_thread(_publish)
+    run_id, lora = str(uuid.uuid4()), entry["lora_config"] or {}
+    rank = int(lora.get("rank", 16))
+    uri = f"tinker://{run_id}/external_weights/uploaded"
+    meta = {
+      "base": entry["base_model"],
+      "lora": rank > 0,
+      "rank": rank,
+      "flags": {k: bool(lora.get(k, True)) for k in ("train_unembed", "train_mlp", "train_attn")},
+      "optimizer": False,
+      **({"project_id": entry["project_id"]} if entry.get("project_id") else {}),
+    }
+    ctrl.register_external_weights(run_id, entry["base_model"], rank, lora, uri, version, size, meta)
+    entry["tinker_path"] = uri
+    shutil.rmtree(src_dir, ignore_errors=True)
+    return {"tinker_path": uri}
+
+  @api.post("/api/v1/copy_weights")
+  async def copy_weights(req: dict[str, Any] = Body()):
+    return {
+      "tinker_path": ctrl.copy_weights(
+        req["source_path"],
+        session_id=req.get("session_id"),
+        model_seq_id=req.get("model_seq_id"),
+        destination_project_id=req.get("destination_project_id"),
+        ttl_seconds=check_ttl(req.get("ttl_seconds")),
+      )
+    }
+
+  @api.post("/api/v1/training_runs/{run}/checkpoints/{cid:path}/publish")
+  async def publish_checkpoint(run: str, cid: str):
+    if not ctrl.set_checkpoint_public(f"tinker://{run}/{cid}", True):
+      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+
+  @api.delete("/api/v1/training_runs/{run}/checkpoints/{cid:path}/publish")
+  async def unpublish_checkpoint(run: str, cid: str):
+    if not ctrl.set_checkpoint_public(f"tinker://{run}/{cid}", False):
+      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+
+  @api.put("/api/v1/training_runs/{run}/checkpoints/{cid:path}/ttl")
+  async def set_checkpoint_ttl(run: str, cid: str, ttl_seconds: int | None = Body(None, embed=True)):
+    if not ctrl.set_checkpoint_ttl(f"tinker://{run}/{cid}", check_ttl(ttl_seconds)):
+      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+
+  @api.delete("/api/v1/training_runs/{run}/checkpoints/{cid:path}")
+  async def delete_checkpoint(run: str, cid: str):
+    if not ctrl.delete_checkpoint(f"tinker://{run}/{cid}"):
+      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+
+  @api.get("/api/v1/training_runs/{run}/checkpoints")
+  async def list_checkpoints(run: str):
+    return {"checkpoints": [public(c) for c in ctrl.list_checkpoints(run)]}
+
+  @api.get("/api/v1/training_runs/{run_id}")
+  async def get_training_run(run_id: str, access_scope: str = "owned"):
+    st = ctrl.runs.get(run_id)
+    if st is None or st.run.role != Role.TRAINER:
+      raise HTTPException(404, f"no training run {run_id}")
+    sess = ctrl.get_session(st.run.session) if st.run.session else None
+    return training_run_view(run_id, st, ctrl.list_checkpoints(run_id), sess)
+
+  @api.post("/api/v1/checkpoints/search")
+  async def search_checkpoints(req: dict[str, Any] = Body({})):
+    cur = req.get("cursor")
+    cursor = (
+      (round(datetime.datetime.fromisoformat(cur["last_created_at"]).timestamp(), 6), cur["last_checkpoint_uuid"])
+      if cur
+      else None
+    )
+    page, nxt = ctrl.search_checkpoints(
+      limit=max(1, int(req.get("limit") or 50)),
+      project_ids=req.get("project_ids") or None,
+      checkpoint_type=req.get("checkpoint_type"),
+      base_models=req.get("base_models") or None,
+      user_metadata=req.get("user_metadata") or None,
+      cursor=cursor,
+    )
+    return {
+      "checkpoints": [public(c) for c in page],
+      "next_cursor": {"last_created_at": iso(nxt[0]), "last_checkpoint_uuid": nxt[1]} if nxt else None,
+    }
+
+  @api.get("/api/v1/checkpoints")
+  async def list_user_checkpoints(limit: int = 100, offset: int = 0):
+    visible = ctrl.list_checkpoints()
+    window = visible[offset : offset + limit] if limit > 0 else []
+    return {
+      "checkpoints": [public(c) for c in window],
+      "cursor": {"offset": offset, "limit": limit, "total_count": len(visible)},
+    }
+
+  @api.get("/api/v1/runs/{run_id}")
+  async def run_info(run_id: str):
+    rec, workers = require_run(run_id), ctrl.workers_of(run_id)
+    return {**rec, "procs": workers, **ctrl.queued_and_in_flight(run_id), **({"worker": workers[0]} if workers else {})}
+
+  @api.get("/api/v1/sessions")
+  async def list_sessions(limit: int = 20, offset: int = 0, access_scope: str = "owned"):
+    return {"sessions": ctrl.list_sessions(limit, offset)}
+
+  @api.post("/api/v1/sessions/search")
+  async def search_sessions(req: dict[str, Any] = Body({})):
+    cur = req.get("cursor")
+    cursor = (
+      (round(datetime.datetime.fromisoformat(cur["last_created_at"]).timestamp(), 6), cur["last_session_id"])
+      if cur
+      else None
+    )
+    statuses = {s.get("type") for s in (req.get("statuses") or []) if isinstance(s, dict)} or None
+    page, nxt = ctrl.search_sessions(
+      limit=max(1, int(req.get("limit") or 50)),
+      session_id=req.get("session_id"),
+      project_ids=req.get("project_ids") or None,
+      display_name=req.get("display_name"),
+      user_metadata=req.get("user_metadata") or None,
+      status_types=statuses,
+      cursor=cursor,
+    )
+    rows = [
+      {
+        "session_id": s["session_id"],
+        "created_at": iso(s["created"]),
+        "owner": "local",
+        "project_id": s["project_id"],
+        "status": session_status(s["active"], s["finish_reason"]),
+        "checkpoints_count": s["checkpoints_count"],
+        "display_name": s["display_name"],
+        "user_metadata": s["user_metadata"],
+        "checkpoint_storage_bytes": s["checkpoint_storage_bytes"],
+      }
+      for s in page
+    ]
+    return {
+      "sessions": rows,
+      "next_cursor": {"last_created_at": iso(nxt[0]), "last_session_id": nxt[1]} if nxt else None,
+    }
+
+  @api.put("/api/v1/sessions/{session_id}/project")
+  async def assign_session_project(session_id: str, project_id: str = Body(embed=True)):
+    if not ctrl.assign_session_project(session_id, project_id):
+      raise HTTPException(404, f"no session {session_id}")
+
+  @api.get("/api/v1/sessions/{session_id}/trace_export/download")
+  async def download_session_trace(session_id: str):
+    if (sess := ctrl.get_session(session_id)) is None:
+      raise HTTPException(404, f"no session {session_id}")
+    run_set = set(sess["runs"])
+    events = [
+      {
+        "name": ev.kind,
+        "cat": "tinyrl",
+        "ph": "i",
+        "ts": int(ev.t * 1_000_000),
+        "pid": session_id,
+        "tid": ev.body.get("run", "session"),
+        "args": ev.body,
+      }
+      for ev in ctrl.events
+      if ev.body.get("run") in run_set or ev.body.get("session") == session_id
+    ]
+    return JSONResponse({"traceEvents": events})
+
+  @api.get("/api/v1/sessions/{session_id}/trace_export")
+  async def export_session_trace(session_id: str, request: Request):
+    if ctrl.get_session(session_id) is None:
+      raise HTTPException(404, f"no session {session_id}")
+    return {
+      "status": "ready",
+      "url": f"{str(request.base_url).rstrip('/')}/api/v1/sessions/{session_id}/trace_export/download",
+    }
+
+  @api.get("/api/v1/sessions/{session_id}")
+  async def session_info(session_id: str, access_scope: str = "owned"):
+    if (session := ctrl.get_session(session_id)) is None:
+      raise HTTPException(404, f"no session {session_id}")
+    return session
 
   @api.get("/metrics")
   async def metrics():
