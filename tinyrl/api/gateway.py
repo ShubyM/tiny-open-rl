@@ -29,7 +29,7 @@ from tinyrl.helpers import getenv
 from tinyrl.types import (
   Checkpoint,
   FencedError,
-  NodeMsg,
+  NodeSnapshot,
   Op,
   QueueFullError,
   RequestGoneError,
@@ -234,38 +234,36 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       while (node := ctrl.nodes.get(node_id)) is not None and node.boot_id == boot_id:
         await node.push_ev.wait()
         async with send_lock:
-          node = ctrl.nodes.get(node_id)
-          if live_ws.get(node_id, (None, None))[0] is not ws or node is None or node.boot_id != boot_id:
+          if live_ws.get(node_id, (None, None))[0] is not ws:
             return
-          out = node.drain_push()
-          if out.tasks or out.cancel or out.stage or out.sweep is not None or out.ack:
-            await ws.send_bytes(msgspec.msgpack.encode(out))
+          if (payload := ctrl.poll_push(node_id, boot_id)) is not None:
+            await ws.send_bytes(payload)
 
     try:
       while True:
-        msg = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodeMsg)
+        snap = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodeSnapshot)
         async with send_lock:
           if bound_node is not None and live_ws.get(bound_node[0], (None, None))[0] is not ws:
             await ws.close()
             return
-          reply = ctrl.handle(msg)
-          if not reply.reset:
-            old_ws, old_pusher = live_ws.get(msg.node, (None, None))
+          plan = ctrl.sync(snap)
+          if not plan.reset:
+            old_ws, old_pusher = live_ws.get(snap.node, (None, None))
             if old_ws is not None and old_ws is not ws:
               if old_pusher is not None:
                 old_pusher.cancel()
               close_later(old_ws)
-            live_ws[msg.node] = (ws, pusher if bound_node == (msg.node, msg.boot_id) else None)
-          await ws.send_bytes(msgspec.msgpack.encode(reply))
-          if reply.reset or live_ws.get(msg.node, (None, None))[0] is not ws:
+            live_ws[snap.node] = (ws, pusher if bound_node == (snap.node, snap.boot_id) else None)
+          await ws.send_bytes(msgspec.msgpack.encode(plan))
+          if plan.reset or live_ws.get(snap.node, (None, None))[0] is not ws:
             await ws.close()
             return
-          if bound_node != (msg.node, msg.boot_id):
+          if bound_node != (snap.node, snap.boot_id):
             if pusher is not None:
               pusher.cancel()
-            bound_node = (msg.node, msg.boot_id)
+            bound_node = (snap.node, snap.boot_id)
             pusher = asyncio.create_task(push_loop(*bound_node))
-            live_ws[msg.node] = (ws, pusher)
+            live_ws[snap.node] = (ws, pusher)
     except (WebSocketDisconnect, RuntimeError):
       pass
     finally:
@@ -326,7 +324,10 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       ctrl.create_run(run)
     return run
 
-  api.get("/api/v1/scheduling")(ctrl.snapshot_scheduling)
+  @api.get("/api/v1/scheduling")
+  async def get_scheduling():
+    return ctrl.snapshot_scheduling()
+
   api.get("/api/v1/healthz")(lambda: {"status": "ok"})
   api.post("/api/v1/telemetry")(lambda: {"status": "accepted"})
   api.post("/api/v1/client/config")(
@@ -451,7 +452,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       sampler = await make_sampler(train_run["base"], args["uri"], train_run.get("session") or "", create=False)
       if existing := ctrl.seen_request(req.model_id, req.seq_id):
         return {"request_id": existing, "model_id": req.model_id}
-      if (state := ctrl.runs.get(req.model_id)) is None or not state.live:
+      if (rec := ctrl.get_run(req.model_id)) is None or rec["status"] == str(RunStatus.DELETED):
         raise HTTPException(404, f"no model {req.model_id}")
       ctrl.create_run(sampler)
       args |= {"sampling_session_id": sampler.id, "owned": True}
@@ -581,11 +582,10 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       ckpts_by_run.setdefault(parse_uri(c.uri)[0], []).append(c)
     sessions = ctrl.all_sessions()
     rows = []
-    for rid, st in sorted(ctrl.runs.items(), key=lambda kv: (-kv[1].created, kv[0])):
-      if st.run.role != Role.TRAINER:
-        continue
+    for tr in ctrl.list_training_runs():
+      rid = tr.run.id
       ckpts = ckpts_by_run.get(rid, [])
-      sess = sessions.get(st.run.session) if st.run.session else None
+      sess = sessions.get(tr.run.session) if tr.run.session else None
       eff_proj = (
         sess["project_id"]
         if sess is not None
@@ -593,7 +593,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
       )
       if project_id and eff_proj != project_id:
         continue
-      rows.append(training_run_view(rid, st, ckpts, sess))
+      rows.append(training_run_view(rid, tr, ckpts, sess))
     window = rows[offset : offset + limit] if limit > 0 else []
     return {"training_runs": window, "cursor": {"offset": offset, "limit": limit, "total_count": len(rows)}}
 
@@ -740,11 +740,11 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
 
   @api.get("/api/v1/training_runs/{run_id}")
   async def get_training_run(run_id: str, access_scope: str = "owned"):
-    st = ctrl.runs.get(run_id)
-    if st is None or st.run.role != Role.TRAINER:
+    tr = next((t for t in ctrl.list_training_runs() if t.run.id == run_id), None)
+    if tr is None:
       raise HTTPException(404, f"no training run {run_id}")
-    sess = ctrl.get_session(st.run.session) if st.run.session else None
-    return training_run_view(run_id, st, ctrl.list_checkpoints(run_id), sess)
+    sess = ctrl.get_session(tr.run.session) if tr.run.session else None
+    return training_run_view(run_id, tr, ctrl.list_checkpoints(run_id), sess)
 
   @api.post("/api/v1/checkpoints/search")
   async def search_checkpoints(req: dict[str, Any] = Body({})):
@@ -868,24 +868,21 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
     sampler_worker: dict[Any, str] = {}
     for n in ctrl.nodes.values():
       if n.gpus:
-        for w in n.workers.values():
-          if not w.stopping and (w.spec not in sampler_worker or w.id < sampler_worker[w.spec]):
-            sampler_worker[w.spec] = w.id
+        for wid, g in n.plan.workers.items():
+          if g.spec not in sampler_worker or wid < sampler_worker[g.spec]:
+            sampler_worker[g.spec] = wid
     lines: list[str] = []
-    for run_id, state in sorted(ctrl.runs.items()):
-      if not state.live:
-        continue
-      wid = (
-        (state.owner[0] if state.owner else None)
-        if state.run.role == Role.TRAINER
-        else sampler_worker.get(state.run.spec)
-      )
+    entries = [
+      (tr.run.id, tr.owner[0] if tr.owner else None, tr.counters) for tr in ctrl.list_training_runs() if tr.live
+    ] + [(rid, sampler_worker.get(ep.run.spec), ep.counters) for rid, ep in ctrl.samples.endpoints.items() if ep.live]
+    for run_id, wid, counters in sorted(entries):
       if wid:
         for key in COUNTERS:
           label = f"{key[:-3]}_seconds" if key.endswith("_ms") else key
-          val = state.counters[key] / 1000 if key.endswith("_ms") else state.counters[key]
+          val = counters[key] / 1000 if key.endswith("_ms") else counters[key]
           lines.append(f'tinyrl_{label}_total{{worker="{wid}",run="{run_id}"}} {val}')
-    lines += [f'tinyrl_account_service_total{{account="{a}"}} {float(t)}' for a, t in sorted(ctrl.service.items())]
+    service = ctrl.snapshot_scheduling()["state"]["service"]
+    lines += [f'tinyrl_account_service_total{{account="{a}"}} {float(t)}' for a, t in sorted(service.items())]
     lines += [
       f'tinyrl_node_loop_lag_seconds{{node="{nid}"}} {n.lag}' for nid, n in sorted(ctrl.nodes.items()) if n.gpus
     ]

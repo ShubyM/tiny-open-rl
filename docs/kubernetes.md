@@ -43,9 +43,9 @@ flowchart LR
 
 | Failure | Behavior | Recovery |
 |---|---|---|
-| Trainer process dies mid-step | Node daemon reaps process group and reports dead `Done`; controller fails in-flight command and marks run `lost` | Client calls `load_state` from last checkpoint |
-| Gateway restarts | PVC retains SQLite WAL; reconnecting nodes send `hello` with active tasks and loaded runs | Continues seamlessly; unacknowledged trainer claims replay |
-| Node drained (`SIGTERM` / taint) | Node sets `draining=True`; controller issues `SAVE` for dirty runs then `STOP`; node flushes uploads | Runs resume transparently on healthy nodes from saved snapshots |
+| Trainer process dies mid-step | Node daemon reaps process group and reports dead `TrainDone`; controller fails in-flight command and marks run `lost` | Client calls `load_state` from last checkpoint |
+| Gateway restarts | PVC retains SQLite WAL; reconnecting nodes send `NodeSnapshot` with active calls, loaded runs, and buffered completions/saves | Continues seamlessly; unacknowledged trainer claims replay |
+| Node drained (`SIGTERM` / taint) | Node sets `draining=True`; controller drops `WorkerGoal`s; node saves dirty runs (`SavedSnap`), waits for `ack`, stops workers, and flushes uploads | Runs resume transparently on healthy nodes from saved snapshots |
 | Node dies suddenly | Lease expires after `LEASE_MS` (10 s); `boot_id` is fenced; samples fail over automatically, dirty trainers marked `lost` | Samplers retry automatically; trainers recover via `load_state` |
 
 ## Verification

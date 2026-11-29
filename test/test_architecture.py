@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import ast
-import gc
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
+from tinyrl import types
 from tinyrl.api.gateway import purge_transfers
 from tinyrl.control import pager
-from tinyrl.control.controller import Controller, LiveWorker
+from tinyrl.control.controller import Controller
 from tinyrl.types import (
   Checkpoint,
+  NodePlan,
+  NodeSnapshot,
   Op,
   Reply,
   Role,
   Run,
   WorkerSpec,
+  WorkerView,
   safe_getattr,
   validate_custom_loss,
 )
@@ -133,17 +136,25 @@ class TestArchitecture(unittest.TestCase):
           offenders.append(f"{mod}:{node.lineno}: mutates .runs[...]")
     self.assertEqual(offenders, [])
 
-  def test_pager_timing_lives_outside_live_worker_and_gcs(self):
-    w = LiveWorker("w-ephemeral", WorkerSpec())
-    for attr in ("resumed_at", "hold_until", "idle_until", "park_s"):
+  def test_pager_timing_lives_outside_worker_view_and_prunes_on_schedule(self):
+    w = WorkerView("w-ephemeral", WorkerSpec())
+    for attr in ("resumed_at", "hold_until", "idle_until", "park_s", "gpu_ms"):
       self.assertFalse(hasattr(w, attr))
-    pager.timing(w).hold_until = 42.0
-    self.assertEqual(pager.timing(w).hold_until, 42.0)
-    key = id(w)
+    key = ("n-ephemeral", "w-ephemeral")
+    pager.timing(*key).hold_until = 42.0
+    self.assertEqual(pager.timing(*key).hold_until, 42.0)
     self.assertIn(key, pager._TIMING)
-    del w
-    gc.collect()
-    self.assertNotIn(key, pager._TIMING)
+    ctrl = Controller(":memory:")
+    try:
+      ctrl.sync(NodeSnapshot("n-other", "b-other", gpus=1))
+      self.assertNotIn(key, pager._TIMING)
+      for removed in ("runs", "service", "lag", "seen", "weights", "accounts_dirty"):
+        self.assertFalse(hasattr(ctrl, removed), f"Controller must not shadow SQLite via .{removed}")
+      for removed in ("NodeMsg", "ControlMsg", "TaskKind", "Task", "Done", "WorkerInfo"):
+        self.assertFalse(hasattr(types, removed), f"Legacy delta wire type {removed} should be removed")
+      self.assertTrue(hasattr(types, NodeSnapshot.__name__) and hasattr(types, NodePlan.__name__))
+    finally:
+      ctrl.db.close()
 
   def test_sql_checkpoint_and_session_search_cursor_pagination(self):
     ctrl = Controller(":memory:")
@@ -201,14 +212,14 @@ class TestArchitecture(unittest.TestCase):
       ctrl.create_run(Run("samp-gc", "tiny", 1, role=Role.SAMPLER))
       req_id = ctrl.submit_command("samp-gc", Op.SAMPLE, b"{}", schedule=False)
       ctrl.finish_sample(req_id, None, Reply(True, "application/octet-stream", b"ok"), None, 0)
-      self.assertIn(("samp-gc", 0), ctrl.sample_completions)
+      self.assertIn(("samp-gc", 0), ctrl.samples.completions)
       ctrl.delete_run("samp-gc")
-      self.assertNotIn(("samp-gc", 0), ctrl.sample_completions)
-      self.assertNotIn(("samp-gc", 0), ctrl.completion_events)
-      ctrl.sample_completions["samp-orphan", 0] = [(1, "samp-orphan/1-1", True, 2)]
+      self.assertNotIn(("samp-gc", 0), ctrl.samples.completions)
+      self.assertNotIn(("samp-gc", 0), ctrl.samples.completion_events)
+      ctrl.samples.completions["samp-orphan", 0] = [(1, "samp-orphan/1-1", True, 2)]
       ctrl.gc_due = 0.0
       ctrl.maintain()
-      self.assertNotIn(("samp-orphan", 0), ctrl.sample_completions)
+      self.assertNotIn(("samp-orphan", 0), ctrl.samples.completions)
     finally:
       ctrl.db.close()
 

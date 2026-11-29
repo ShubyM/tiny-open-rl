@@ -239,7 +239,12 @@ class Stress(BusTest):
       if action in ("cancel", "crash"):
         node = self.nodes[self.rng.choice(nodes)]
         if action == "cancel":
-          live = [(t.worker, t.cmd.request_id, tk) for t, tk in node.active.values() if t.cmd and not tk.done()]
+          live = [
+            (wid, rid, tk)
+            for reg in (node.active_train, node.active_sample)
+            for rid, (wid, tk) in reg.items()
+            if not tk.done()
+          ]
           if not live:
             continue
           wid, rid, tk = self.rng.choice(live)
@@ -298,7 +303,7 @@ class Stress(BusTest):
       f"home {plan.get('home', {}).get(run)} procs { {n: p['node'] for n, p in plan.get('procs', {}).items()} }"
     )
     out.append(
-      f"lag { {a: round(v) for a, v in plan.get('lag', {}).items()} } service { {a: round(v) for a, v in self.bus.service.items()} }"
+      f"lag { {a: round(v) for a, v in plan.get('lag', {}).items()} } service { {a: round(v) for a, v in plan.get('service', {}).items()} }"
     )
     for node in self.nodes.values():
       on = {k: h.resident for k, h in node.workers.items() if h.resident}
@@ -457,17 +462,17 @@ class Stress(BusTest):
       chaos.cancel()
       await asyncio.gather(chaos, return_exceptions=True)
     elapsed, capacity = time.monotonic() - started, sum(n.gpus for n in self.nodes.values())
-    service = dict(self.bus.service)
+    service = dict(self.bus.db.load_accounts()[0])
 
     # Delete everything, then nothing may be left behind.
     for run in trainers:
-      if (r := self.bus.runs.get(run)) and r.live:
+      if (r := self.bus.db.get_run(run)) and r.live:
         await self.call(run, Op.DELETE_MODEL, b"{}")
     for session in samplers:
       self.bus.delete_run(session)
     try:
       async with asyncio.timeout(30):
-        while any(n.workers or n.tasks for n in self.bus.nodes.values()) or any(
+        while any(n.workers or n.plan.workers for n in self.bus.nodes.values()) or any(
           n.workers or n.busy() for n in self.nodes.values()
         ):
           await asyncio.sleep(0.05)
@@ -476,11 +481,12 @@ class Stress(BusTest):
       ctrl_w = {nid: sorted(n.workers) for nid, n in self.bus.nodes.items() if n.workers}
       self.problems.append(f"did not settle after deleting every run: ctrl {ctrl_w} workers {workers}")
     left = {
-      "queues": sorted([cid for rs in self.bus.runs.values() for cid in rs.queue]),
-      "writing": sorted(
-        ver for n in self.bus.nodes.values() for t in n.tasks.values() for ver in (t.version, t.snapshot) if ver
+      "queues": sorted(
+        [r for r, c in self.bus.db.queue_counts().items() if c]
+        + [cid for ep in self.bus.samples.endpoints.values() for cid in ep.queue]
       ),
-      "owners": [r for r in trainers if (row := self.bus.runs.get(r)) and row.owner],
+      "writing": sorted(ver for tc in self.bus.db.claimed_commands() for ver in (tc.version, tc.snapshot) if ver),
+      "owners": [r for r in trainers if (row := self.bus.db.get_run(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},
     }
     self.problems += [f"left behind {what}: {found}" for what, found in left.items() if found]

@@ -19,7 +19,7 @@ from tinyrl.api import gateway
 from tinyrl.control import controller as bus
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
-from tinyrl.types import NodeMsg
+from tinyrl.types import NodeSnapshot
 
 PROTO = {"content-type": wire.PROTO}
 
@@ -220,7 +220,9 @@ class TestAPI(BusTest):
     full = await self.create_model(session_id=session.json()["session_id"])
     self.assertEqual((self.bus.get_run(full))["rank"], 0)
     wid = self.worker(full)
-    self.assertEqual([r for r, rs in self.bus.runs.items() if rs.live and rs.owner and rs.owner[0] == wid], [full])
+    self.assertEqual(
+      [tr.run.id for tr in self.bus.list_training_runs() if tr.live and tr.owner and tr.owner[0] == wid], [full]
+    )
 
   async def test_delete(self):
     run_id = await self.create_model()
@@ -416,7 +418,7 @@ class TestAPI(BusTest):
     )
     samp_id = saved.json()["sampling_session_id"]
 
-    self.bus.handle(NodeMsg("hello", "node-1", "b1", gpus=8))
+    self.bus.sync(NodeSnapshot("node-1", "b1", gpus=8))
     self.start_maintenance()
     worker = self.worker(run_id)
     data = await self.scheduling_until(lambda d: d["state"]["procs"].get(worker, {}).get("node"))
@@ -462,7 +464,7 @@ class TestAPI(BusTest):
     self.assertEqual(await self.sampler_runs(), [sid])
     sampler = self.worker(sid)
 
-    self.bus.handle(NodeMsg("hello", "n8", "b8", gpus=8))
+    self.bus.sync(NodeSnapshot("n8", "b8", gpus=8))
     self.start_maintenance()
     await self.scheduling_until(lambda d: d["state"]["procs"].get(sampler, {}).get("node"))
     await self.post("delete_model", json={"model_id": excl})
@@ -487,7 +489,7 @@ class TestAPI(BusTest):
 
     session = await self.post("create_sampling_session", json={"base_model": "tiny"})
     sid = session.json()["sampling_session_id"]
-    with patch("tinyrl.control.controller.SAMPLE_QUEUE_BYTES", 8):
+    with patch("tinyrl.control.samples.SAMPLE_QUEUE_BYTES", 8):
       res = await self.post(
         "asample",
         json={
@@ -610,20 +612,18 @@ class TestAPI(BusTest):
     id0, id1 = fb0.json()["request_id"], fb1.json()["request_id"]
 
     # Leave the first command claimed and the second queued when the controller restarts.
-    hello = NodeMsg(
-      "hello",
+    hello = NodeSnapshot(
       self.node.id,
       self.node.boot_id,
       gpus=self.node.gpus,
-      workers=tuple(w.info() for w in self.node.workers.values()),
+      workers=tuple(w.view() for w in self.node.workers.values()),
     )
-    [first] = [t for t in self.bus.handle(hello).tasks if t.cmd and t.cmd.run == run_id]
+    [first] = [t for t in self.bus.sync(hello).train if t.cmd.run == run_id]
     self.assertEqual(first.cmd.request_id, id0)
 
     await self.bus.aclose()
     self.bus = bus.Controller(self.db_path)
     self.node.control = self.bus
-    self.node.connected = False
     with self.bus.db:
       self.bus.db.execute("DELETE FROM stability WHERE expires<=?", (float("inf"),))
     self.assertFalse(self.bus.db.read_stability(set(seq_ids), time.time()))
@@ -631,7 +631,7 @@ class TestAPI(BusTest):
     self.store.sweep(self.store.versions() - set(self.bus.live_versions()), 0)
 
     # The queued commands retain their own inputs across a restart, sample expiry, and store GC sweep.
-    [redelivered] = [t for t in self.bus.handle(hello).tasks if t.cmd and t.cmd.run == run_id]
+    [redelivered] = [t for t in self.bus.sync(hello).train if t.cmd.run == run_id]
     self.assertEqual(redelivered, first)
     await self.node.drain(run_id)
     for req_id in (id0, id1):
@@ -670,7 +670,7 @@ class TestAPI(BusTest):
     from unittest.mock import patch
 
     # With a 1-GPU node registered, a 4-GPU run reports paused_capacity while a 1-GPU run reports active.
-    self.bus.handle(NodeMsg("hello", "n1", "b1", gpus=1))
+    self.bus.sync(NodeSnapshot("n1", "b1", gpus=1))
     wide = await self.post(
       "create_model", json={"base_model": "tiny", "lora_config": {"rank": 4}, "user_metadata": {"openrl.gpus": 4}}
     )

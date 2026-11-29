@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from test.execution import TestNode
 from test.helpers import BusTest
+from tinyrl.control import pager
 from tinyrl.node import WorkerHandle
 from tinyrl.storage.store import Store
 from tinyrl.types import Effect, Op, Reply, Role, Run
@@ -24,14 +25,19 @@ class TestAccounting(BusTest):
     node = TestNode(self.bus, store=store, gpus=2, node="node")
     self.addAsyncCleanup(node.aclose)
     await node.bind("worker", *runs)
-    spec = self.bus.runs[runs[0]].run.spec
+    spec = (
+      self.bus.samples.endpoints[runs[0]].run.spec if role == Role.SAMPLER else self.bus.db.get_run(runs[0]).run.spec
+    )
     return node, spec
 
+  def service(self) -> dict[str, float]:
+    return self.bus.db.load_accounts()[0]
+
   def gpu_ms(self, run):
-    return sum(c.args[3].gpu_ms for c in self.receipts.call_args_list if c.args[1].run == run and c.args[3])
+    return sum(c.args[2].gpu_ms for c in self.receipts.call_args_list if c.args[0].run == run and c.args[2])
 
   def worker_gpu_ms(self):
-    return sum(w.gpu_ms for w in self.bus.nodes["node"].workers.values())
+    return sum(pager.timing("node", wid).gpu_ms for wid in self.bus.nodes["node"].workers)
 
   async def step_turn(self, node: TestNode):
     await node.tick()
@@ -62,7 +68,7 @@ class TestAccounting(BusTest):
       await self.step_turn(node)
     self.assertEqual({r: self.gpu_ms(r) for r in ("short", "long")}, {"short": 10, "long": 50})
     self.assertEqual(self.worker_gpu_ms(), 60)
-    self.assertEqual(self.bus.service, {"alice": 60})
+    self.assertEqual(self.service(), {"alice": 60})
     short, long = self.bus.get_run("short"), self.bus.get_run("long")
     self.assertEqual((short["busy_ms"], short["failed"], short["tokens"]), (10, 1, 0))
     self.assertEqual((long["busy_ms"], long["failed"], long["tokens"]), (30, 0, 999))
@@ -72,7 +78,7 @@ class TestAccounting(BusTest):
     now, uri = 0, "tinker://trainer/sampler_weights/shared"
     self.seed_checkpoint(uri, 100, version="version")
     for run in ("a1", "a2"):
-      self.bus.runs[run].run = replace(self.bus.runs[run].run, model_path=uri)
+      self.bus.samples.endpoints[run].run = replace(self.bus.samples.endpoints[run].run, model_path=uri)
     cache_dir = tempfile.TemporaryDirectory()
     self.addCleanup(cache_dir.cleanup)
     node.store.local_folder = Mock(return_value=(cache_dir.name, "version"))
@@ -123,7 +129,7 @@ class TestAccounting(BusTest):
     self.assertEqual(DummyEngine.sample_count, 5)
     self.assertAlmostEqual(self.gpu_ms("a1"), 80 / 3)
     self.assertAlmostEqual(self.gpu_ms("a2"), 40 / 3)
-    self.assertAlmostEqual(self.bus.service["alice"], 40)
+    self.assertAlmostEqual(self.service()["alice"], 40)
     self.assertEqual((self.bus.get_run("a1"))["failed"], 2)
 
   async def test_three_sampler_sessions_get_the_same_gpu_time_as_one(self):
@@ -157,8 +163,8 @@ class TestAccounting(BusTest):
           await asyncio.gather(*ts)
         await node.tick()
 
-    self.assertAlmostEqual(self.bus.service["alice"], 72)
-    self.assertAlmostEqual(self.bus.service["bob"], 72)
+    self.assertAlmostEqual(self.service()["alice"], 72)
+    self.assertAlmostEqual(self.service()["bob"], 72)
     for r, want in (("a1", 24), ("a2", 24), ("a3", 24), ("b", 72)):
       self.assertAlmostEqual(self.gpu_ms(r), want)
 
@@ -201,12 +207,12 @@ class TestAccounting(BusTest):
     await self.step_turn(node)
     model.call.assert_not_awaited()
     self.assertEqual(self.worker_gpu_ms(), 0)
-    self.assertEqual(self.bus.service, {})
+    self.assertEqual(self.service(), {})
     self.bus.submit_command("run", Op.OPTIM_STEP, b"{}")
     with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 250_000]):
       await self.step_turn(node)
     self.assertEqual(self.gpu_ms("run"), 0.5)
     self.assertEqual(self.worker_gpu_ms(), 0.5)
-    self.assertEqual(self.bus.service, {"run-account": 0.5})
+    self.assertEqual(self.service(), {"run-account": 0.5})
     run = self.bus.get_run("run")
     self.assertEqual((run["cmds"], run["failed"], run["steps"], run["tokens"]), (1, 2, 0, 0))

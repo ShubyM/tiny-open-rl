@@ -1,4 +1,4 @@
-"""Domain and node-wire types shared by gateway, controller, node daemon, and workers (stdlib only)."""
+"""Domain and level-triggered node-wire types shared across gateway, controller, node daemon, and workers (stdlib only)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from time import time_ns
 
-
-@dataclass
-class Charge:
-  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
-  busy_ms: int = 0
-  gpu_ms: float = 0.0
-
-
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
+COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
 Role = StrEnum("Role", "TRAINER SAMPLER")
 Ev = StrEnum("Ev", "RUN_CREATED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
 RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")
@@ -23,7 +16,6 @@ Op = StrEnum(
   "Op",
   "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE",
 )
-TaskKind = StrEnum("TaskKind", "TRAIN SAMPLE PARK SAVE DROP STOP")
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
 StabSlice = tuple[str, int, int]  # (store_reference, byte_offset, byte_length)
 
@@ -38,6 +30,13 @@ class RequestGoneError(LookupError):
 
 class QueueFullError(RuntimeError):
   pass
+
+
+@dataclass
+class Charge:
+  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
+  busy_ms: int = 0
+  gpu_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -84,6 +83,21 @@ class Run:
 
 
 @dataclass(frozen=True)
+class TrainingRun:
+  run: Run
+  created: float
+  status: RunStatus = RunStatus.FRESH
+  owner: Owner | None = None
+  snapshot: str | None = None
+  deleted_at: float = 0.0
+  counters: dict[str, int] = field(default_factory=lambda: dict.fromkeys(COUNTERS, 0))
+
+  @property
+  def live(self) -> bool:
+    return self.status != RunStatus.DELETED
+
+
+@dataclass(frozen=True)
 class Cmd:
   run: str
   entry_id: str
@@ -96,6 +110,19 @@ class Cmd:
   @property
   def request_id(self) -> str:
     return f"{self.run}/{self.entry_id}"
+
+
+@dataclass(frozen=True)
+class TrainCmd:
+  seq: int
+  cmd: Cmd
+  uri: str | None = None
+  stab_vers: tuple[str, ...] = ()
+  owner: Owner | None = None
+  claimed_at: float = 0.0
+  gpus: tuple[int, ...] = ()
+  snapshot: str | None = None
+  version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -152,47 +179,85 @@ class Event:
   body: dict
 
 
+# --- Level-triggered Node <-> Controller wire frames ---
+
+
 @dataclass(frozen=True)
-class Task:
+class WorkerView:
   id: str
-  kind: TaskKind
-  worker: str = ""
-  spec: WorkerSpec = WorkerSpec()
+  spec: WorkerSpec
   gpus: tuple[int, ...] = ()
-  cmd: Cmd | None = None
-  run: Run | None = None
-  run_id: str = ""
+  bound: tuple[int, ...] = ()
+  loaded: dict[str, bool] = field(default_factory=dict)  # run_id -> open_grad
+  dirty: tuple[str, ...] = ()
+  pid: int | None = None
+
+
+@dataclass(frozen=True)
+class WorkerGoal:
+  spec: WorkerSpec
+  gpus: tuple[int, ...] = ()  # () = park on host; non-empty = hold GPU block
+  keep_runs: tuple[str, ...] = ()  # absent loaded run = save if dirty, then drop
+
+
+@dataclass(frozen=True)
+class TrainCall:
+  req_id: str
+  worker: str
+  spec: WorkerSpec
+  gpus: tuple[int, ...]
+  cmd: Cmd
+  run: Run
   snapshot: str | None = None
+  version: str | None = None
+
+
+@dataclass(frozen=True)
+class SampleCall:
+  req_id: str
+  worker: str
+  spec: WorkerSpec
+  gpus: tuple[int, ...]
+  cmd: Cmd
   version: str | None = None
   attempt: int = 0
 
 
 @dataclass(frozen=True)
-class Done:
-  id: str
+class TrainDone:
+  req_id: str
+  worker: str
   ok: bool = True
   reply: Reply | None = None
   charge: Charge | None = None
   effect: Effect | None = None
-  saved: str | None = None
   duration_s: float = 0.0
   dead: bool = False
   pid: int | None = None
 
 
 @dataclass(frozen=True)
-class WorkerInfo:
+class SampleDone:
+  req_id: str
   worker: str
-  spec: WorkerSpec
-  gpus: tuple[int, ...] = ()
-  bound: tuple[int, ...] = ()
-  loaded: dict[str, bool] = field(default_factory=dict)
+  attempt: int = 0
+  ok: bool = True
+  reply: Reply | None = None
+  charge: Charge | None = None
+  duration_s: float = 0.0
+  dead: bool = False
   pid: int | None = None
 
 
 @dataclass(frozen=True)
-class NodeMsg:
-  kind: str  # "hello" | "events"
+class SavedSnap:
+  worker: str
+  run_id: str
+  version: str | None
+
+
+@dataclass(frozen=True)
+class NodeSnapshot:
   node: str
   boot_id: str
   gpus: int = 0
@@ -200,20 +265,24 @@ class NodeMsg:
   draining: bool = False
   lag: float = 0.0
   want_sweep: bool = False
-  workers: tuple[WorkerInfo, ...] = ()
-  staged: tuple[str, ...] | None = None
-  exited: tuple[str, ...] = ()
+  workers: tuple[WorkerView, ...] = ()
+  staged: tuple[str, ...] = ()
   active: tuple[str, ...] = ()
-  done: tuple[Done, ...] = ()
+  train_done: tuple[TrainDone, ...] = ()
+  sample_done: tuple[SampleDone, ...] = ()
+  saved: tuple[SavedSnap, ...] = ()
+  parked: tuple[tuple[str, float], ...] = ()  # (worker_id, park_duration_s)
 
 
 @dataclass(frozen=True)
-class ControlMsg:
-  ack: tuple[str, ...] = ()
-  tasks: tuple[Task, ...] = ()
-  cancel: tuple[str, ...] = ()
+class NodePlan:
+  workers: dict[str, WorkerGoal] = field(default_factory=dict)
+  train: tuple[TrainCall, ...] = ()
+  sample: tuple[SampleCall, ...] = ()
+  want_samples: tuple[str, ...] = ()
   stage: tuple[str, ...] = ()
   sweep: tuple[str, ...] | None = None
+  ack: tuple[str, ...] = ()
   reset: bool = False
 
 

@@ -1,5 +1,5 @@
 from test.helpers import BusTest
-from tinyrl.types import Ev, NodeMsg, Op, Run
+from tinyrl.types import Ev, NodeSnapshot, Op, Run
 
 
 class TestEvents(BusTest):
@@ -13,13 +13,15 @@ class TestEvents(BusTest):
     self.assertEqual([e.id for e in self.bus.read_events(first)], [second])
 
   async def test_compatible_lora_runs_share_a_worker_while_full_finetune_gets_its_own(self):
-    self.bus.handle(NodeMsg("hello", "n", "b", gpus=1))
+    self.bus.sync(NodeSnapshot("n", "b", gpus=1))
     for run in ("a", "b"):
       self.bus.create_run(Run(run, "tiny", 4))
       self.bus.submit_command(run, Op.CREATE_MODEL, b"{}")
     self.bus.create_run(Run("f", "tiny", 0))
     self.bus.submit_command("f", Op.CREATE_MODEL, b"{}")
-    ws = self.bus.nodes["n"].workers
+    ws = self.bus.nodes["n"].plan.workers
     self.assertEqual(len(ws), 2)
-    self.assertEqual(self.bus.runs["a"].owner[0], [w.id for w in ws.values() if w.spec.lora][0])
-    self.assertNotEqual([w.id for w in ws.values() if w.spec.lora], [w.id for w in ws.values() if not w.spec.lora])
+    self.assertEqual(self.bus.get_run("a")["owner"][0], [wid for wid, g in ws.items() if g.spec.lora][0])
+    self.assertNotEqual(
+      [wid for wid, g in ws.items() if g.spec.lora], [wid for wid, g in ws.items() if not g.spec.lora]
+    )
