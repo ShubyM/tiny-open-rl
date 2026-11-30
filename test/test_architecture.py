@@ -211,7 +211,7 @@ class TestArchitecture(unittest.TestCase):
     try:
       ctrl.create_run(Run("samp-gc", "tiny", 1, role=Role.SAMPLER))
       req_id = ctrl.submit_command("samp-gc", Op.SAMPLE, b"{}", schedule=False)
-      ctrl.finish_sample(req_id, None, Reply(True, "application/octet-stream", b"ok"), None, 0)
+      ctrl.finish(req_id, None, Reply(True, "application/octet-stream", b"ok"), None, 0)
       self.assertIn(("samp-gc", 0), ctrl.samples.completions)
       ctrl.delete_run("samp-gc")
       self.assertNotIn(("samp-gc", 0), ctrl.samples.completions)

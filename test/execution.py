@@ -73,7 +73,7 @@ class TestNode(NodeDaemon):
       await self.tick()
     ns = self.control.nodes[self.id]
     for r in runs:
-      if (ep := self.control.samples.endpoints.get(r)) is not None:
+      if (ep := self.control.db.get_run(r, sample=True)) is not None:
         spec = ep.run.spec
         for wid in [k for k, g in list(ns.plan.workers.items()) if k != proc and g.spec == spec]:
           ns.plan.workers.pop(wid, None)

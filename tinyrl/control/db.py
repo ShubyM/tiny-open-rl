@@ -1,4 +1,4 @@
-"""Durable SQLite WAL store: the sole owner of durable state and the only module in tinyrl that speaks SQL."""
+"""Shared run/request ledger: SQLite for durable training and RAM for ephemeral sampling."""
 
 from __future__ import annotations
 
@@ -6,9 +6,12 @@ import json
 import os
 import sqlite3
 import time
+from collections.abc import Callable, Iterable
+from dataclasses import replace
 
 import msgspec
 
+from tinyrl.control.samples import SamplePool
 from tinyrl.types import (
   COUNTERS,
   Checkpoint,
@@ -16,13 +19,13 @@ from tinyrl.types import (
   Op,
   Owner,
   Reply,
+  RequestState,
   Role,
   Run,
+  RunState,
   RunStatus,
   SavedSnap,
   StabSlice,
-  TrainCmd,
-  TrainingRun,
   parse_uri,
 )
 
@@ -73,20 +76,20 @@ def _session_from_row(row: tuple) -> dict:
   return result
 
 
-def _run_from_row(row: tuple) -> TrainingRun:
+def _run_from_row(row: tuple) -> RunState:
   rid, sid, acct, base, rank, excl, gpus, lora_j, status, ow, on, ob, snap, created, del_at, *cnts = row
   run = Run(rid, base, rank, sid, None, json.loads(lora_j), bool(excl), Role.TRAINER, None, gpus, acct)
   owner = (ow, on, ob) if ow is not None else None
-  return TrainingRun(run, created, RunStatus(status), owner, snap, del_at, dict(zip(COUNTERS, cnts)))
+  return RunState(run, created, RunStatus(status), owner, snap, del_at, dict(zip(COUNTERS, cnts)))
 
 
-def _cmd_from_row(row: tuple) -> TrainCmd:
+def _cmd_from_row(row: tuple) -> RequestState:
   cid, rid, op, cost, uri, ow, on, ob, at, gpus_s, snap, ver, *payload = row
   body, stab = payload if payload else (b"", None)
   cmd = Cmd(rid, cid.partition("/")[2], Op(op), body, cost, decode(stab) if stab else None)
   owner = (ow, on, ob) if ow is not None else None
   gpus = tuple(int(x) for x in gpus_s.split(",") if x)
-  return TrainCmd(cmd, uri, owner, at, gpus, snap, ver)
+  return RequestState(cmd, uri, owner, at, gpus, snap, ver)
 
 
 def _ckpt_from_row(row: tuple) -> Checkpoint:
@@ -126,6 +129,7 @@ class DB:
       self.conn.close()
       raise
     self.execute = self.conn.execute
+    self.samples = SamplePool()
 
   def close(self) -> None:
     self.conn.close()
@@ -265,7 +269,10 @@ class DB:
 
   # --- training runs (single source of truth) ---
 
-  def save_run(self, tr: TrainingRun) -> None:
+  def save_run(self, tr: RunState) -> None:
+    if tr.run.role == Role.SAMPLER:
+      self.samples.runs[tr.run.id] = tr
+      return
     r, ow = tr.run, tr.owner or (None, None, None)
     vals = (
       r.id,
@@ -287,14 +294,28 @@ class DB:
     )
     updates = ", ".join(f"{col}=excluded.{col}" for col in _RUN_COLS.split(", ")[1:])
     self.execute(
-      f"INSERT INTO training_runs VALUES ({','.join('?' * len(vals))}) ON CONFLICT(id) DO UPDATE SET {updates}", vals
+      f"INSERT INTO training_runs ({_RUN_COLS}) VALUES ({','.join('?' * len(vals))}) ON CONFLICT(id) DO UPDATE SET {updates}",
+      vals,
     )
 
-  def get_run(self, run_id: str) -> TrainingRun | None:
+  def get_run(self, run_id: str, *, sample: bool = False) -> RunState | None:
+    if sample:
+      return self.samples.runs.get(run_id)
     row = self.one(f"SELECT {_RUN_COLS} FROM training_runs WHERE id=?", (run_id,))
     return _run_from_row(row) if row else None
 
-  def list_runs(self, *, live_only: bool = False, session_id: str | None = None) -> list[TrainingRun]:
+  def state(self, run_id: str) -> RunState | None:
+    return self.get_run(run_id, sample=True) or self.get_run(run_id)
+
+  def list_runs(
+    self, *, live_only: bool = False, session_id: str | None = None, sample: bool = False
+  ) -> list[RunState]:
+    if sample:
+      return [
+        r
+        for _, r in sorted(self.samples.runs.items())
+        if (not live_only or r.live) and (session_id is None or r.run.session == session_id)
+      ]
     where, params = [], []
     if live_only:
       where.append("status != 'deleted'")
@@ -307,7 +328,16 @@ class DB:
       for r in self.execute(f"SELECT {_RUN_COLS} FROM training_runs {clause} ORDER BY id", tuple(params))
     ]
 
-  def owned_runs(self, node_id: str, boot_id: str, wid: str | None = None) -> list[TrainingRun]:
+  def runs(self) -> dict[str, RunState]:
+    return {r.run.id: r for r in self.list_runs(live_only=True) + self.list_runs(live_only=True, sample=True)}
+
+  def join_sampler(self, run_id: str) -> int:
+    if (state := self.samples.runs.get(run_id)) is None:
+      return 1
+    self.samples.runs[run_id] = replace(state, clients=state.clients + 1)
+    return state.clients + 1
+
+  def owned_runs(self, node_id: str, boot_id: str, wid: str | None = None) -> list[RunState]:
     where, params = _owner_filter(node_id, boot_id, wid)
     return [_run_from_row(r) for r in self.execute(f"SELECT {_RUN_COLS} FROM training_runs WHERE {where}", params)]
 
@@ -343,7 +373,10 @@ class DB:
 
   # --- commands ---
 
-  def seen_request(self, run_id: str, seq_id: int, now: float) -> str | None:
+  def seen_request(self, run_id: str, seq_id: int, now: float, *, sample: bool = False) -> str | None:
+    if sample:
+      hit = self.samples.dedup.get((run_id, seq_id))
+      return hit[0] if hit and hit[1] > now else None
     row = self.one("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run_id, seq_id, now))
     return row[0] if row else None
 
@@ -358,11 +391,26 @@ class DB:
     exp: float,
     refs: set[str] | None,
     now: float,
+    *,
+    sample: bool = False,
+    version: str | None = None,
   ) -> str:
+    if sample:
+      pool = self.samples
+      pool.seq += 1
+      cmd = Cmd(run_id, f"{time.time_ns() // 1_000_000}-{pool.seq}", op, body, cost)
+      clone = seq_id // 1_000_000_000 if seq_id is not None and seq_id >= 0 else 0
+      pool.requests.setdefault(run_id, {})[cmd.request_id] = RequestState(
+        cmd, uri, version=version, attempt=0, cloned_sampler_id=clone
+      )
+      pool.queue_bytes += len(body)
+      if seq_id is not None:
+        pool.dedup[run_id, seq_id] = (cmd.request_id, exp)
+      return cmd.request_id
     stab = self.read_stability(refs, now) if refs else None
     cur = self.execute(
-      "INSERT INTO commands (id, run_id, op, cost, uri, body, stab) VALUES ('',?,?,?,?,?,?)",
-      (run_id, str(op), cost, uri, body, encode(stab) if stab else None),
+      "INSERT INTO commands (id, run_id, op, cost, uri, body, stab, version) VALUES ('',?,?,?,?,?,?,?)",
+      (run_id, str(op), cost, uri, body, encode(stab) if stab else None, version),
     )
     seq = cur.lastrowid
     req_id = f"{run_id}/{time.time_ns() // 1_000_000}-{seq}"
@@ -371,29 +419,66 @@ class DB:
       self.execute("INSERT OR REPLACE INTO dedup VALUES (?,?,?,?)", (run_id, seq_id, req_id, exp))
     return req_id
 
-  def queue_counts(self) -> dict[str, int]:
+  def queue_counts(self, *, sample: bool = False) -> dict[str, int]:
+    if sample:
+      return {rid: len(q) for rid, q in self.samples.requests.items()}
     return dict(self.execute("SELECT run_id, COUNT(*) FROM commands GROUP BY run_id"))
 
-  def run_commands(self, run_id: str) -> list[TrainCmd]:
-    return [
-      _cmd_from_row(r) for r in self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE run_id=? ORDER BY seq", (run_id,))
-    ]
+  def _requests(
+    self,
+    where: str,
+    params: tuple = (),
+    *,
+    hydrate: bool = False,
+    limit: int = -1,
+  ) -> list[RequestState]:
+    cols = _CMD_COLS + (", body, stab" if hydrate else "")
+    sql = f"SELECT {cols} FROM commands WHERE {where} ORDER BY seq"
+    if limit >= 0:
+      sql += f" LIMIT {int(limit)}"
+    return [_cmd_from_row(row) for row in self.execute(sql, params)]
 
-  def head_command(self, run_id: str) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS} FROM commands WHERE run_id=? ORDER BY seq LIMIT 1", (run_id,))
-    return _cmd_from_row(row) if row else None
+  def run_commands(self, run_id: str | None = None, *, sample: bool = False) -> list[RequestState]:
+    if sample:
+      queues = self.samples.requests.values() if run_id is None else (self.samples.requests.get(run_id, {}),)
+      return [item for q in queues for item in q.values()]
+    return self._requests("run_id=?", (run_id,)) if run_id is not None else self._requests("1")
 
-  def get_command(self, req_id: str, *, hydrate: bool = False) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS}{', body, stab' if hydrate else ''} FROM commands WHERE id=?", (req_id,))
-    return _cmd_from_row(row) if row else None
+  def scheduling_requests(self) -> tuple[dict[str, dict[str, RequestState]], list[RequestState]]:
+    claimed = self.claimed_commands() + self.claimed_commands(sample=True)
+    heads = self._requests("seq IN (SELECT MIN(seq) FROM commands GROUP BY run_id) AND owner_wid IS NULL")
+    pending = {it.cmd.run: {it.cmd.request_id: it} for it in heads} | {
+      rid: queue.copy() for rid, queue in self.samples.requests.items()
+    }
+    for item in claimed:
+      pending.get(item.cmd.run, {}).pop(item.cmd.request_id, None)
+    return pending, claimed
+
+  def head_command(self, run_id: str) -> RequestState | None:
+    rows = self._requests("run_id=?", (run_id,), limit=1)
+    return rows[0] if rows else None
+
+  def get_command(self, req_id: str, *, hydrate: bool = False, sample: bool = False) -> RequestState | None:
+    if sample:
+      return self.samples.requests.get(req_id.partition("/")[0], {}).get(req_id)
+    rows = self._requests("id=?", (req_id,), hydrate=hydrate, limit=1)
+    return rows[0] if rows else None
 
   def claimed_commands(
-    self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None
-  ) -> list[TrainCmd]:
+    self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None, *, sample: bool = False
+  ) -> list[RequestState]:
+    if sample:
+      items = (
+        item
+        for q in self.samples.requests.values()
+        for item in q.values()
+        if item.owner
+        and (node_id is None or item.owner[1:] == (node_id, boot_id))
+        and (wid is None or item.owner[0] == wid)
+      )
+      return sorted(items, key=lambda it: it.claim_seq)
     where, params = _owner_filter(node_id, boot_id, wid)
-    return [
-      _cmd_from_row(r) for r in self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE {where} ORDER BY seq", params)
-    ]
+    return self._requests(where, params)
 
   def claim_command(
     self,
@@ -404,23 +489,87 @@ class DB:
     gpus: tuple[int, ...],
     snapshot: str | None,
     version: str | None,
+    *,
+    sample: bool = False,
   ) -> bool:
-    gpus_s = ",".join(map(str, gpus))
+    if sample:
+      item = self.get_command(req_id, sample=True)
+      if item is None or item.owner is not None:
+        return False
+      self.samples.claim_seq += 1
+      self.samples.requests[run_id][req_id] = item._replace(
+        owner=owner, claimed_at=at, gpus=gpus, claim_seq=self.samples.claim_seq
+      )
+      return True
     cur = self.execute(
       "UPDATE commands SET owner_wid=?, owner_node=?, owner_boot=?, claimed_at=?, gpus=?, snapshot=?, version=? WHERE id=? AND owner_wid IS NULL",
-      (*owner, at, gpus_s, snapshot, version, req_id),
+      (*owner, at, ",".join(map(str, gpus)), snapshot, version, req_id),
     )
-    if cur.rowcount == 0:
+    if cur.rowcount:
+      self.execute("UPDATE training_runs SET owner_wid=?, owner_node=?, owner_boot=? WHERE id=?", (*owner, run_id))
+    return bool(cur.rowcount)
+
+  def reclaim_sample(self, request: RequestState) -> bool:
+    item = self.get_command(request.cmd.request_id, sample=True)
+    if item is None or item.owner is None or (item.owner, item.attempt) != (request.owner, request.attempt):
       return False
-    self.execute("UPDATE training_runs SET owner_wid=?, owner_node=?, owner_boot=? WHERE id=?", (*owner, run_id))
+    self.samples.requests[item.cmd.run][item.cmd.request_id] = item._replace(
+      owner=None, gpus=(), claimed_at=0.0, attempt=item.attempt + 1
+    )
     return True
 
-  def remove_command(self, req_id: str | None, run_id: str, *, deleting: bool) -> None:
-    if deleting:
+  def remove_command(self, req_id: str | None, run_id: str, *, deleting: bool, sample: bool = False) -> None:
+    if sample:
+      q = self.samples.requests.get(run_id, {})
+      if deleting:
+        self.samples.queue_bytes -= sum(len(it.cmd.body) for it in q.values())
+        self.samples.requests.pop(run_id, None)
+        self.samples.dedup = {k: v for k, v in self.samples.dedup.items() if k[0] != run_id}
+      elif item := q.pop(req_id, None):
+        self.samples.queue_bytes -= len(item.cmd.body)
+    elif deleting:
       self.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
       self.execute("DELETE FROM checkpoints WHERE owned=1 AND run_id=?", (run_id,))
     elif req_id is not None:
       self.execute("DELETE FROM commands WHERE id=?", (req_id,))
+
+  @property
+  def sample_queue_bytes(self) -> int:
+    return self.samples.queue_bytes
+
+  def trim_sample_replies(self, newest: str, budget: int) -> None:
+    replies = self.samples.replies
+    while self.samples.reply_bytes > budget and len(replies) > 1:
+      victim = next((k for k, (r, _, read) in replies.items() if read and r.body), None) or next(
+        (k for k, (r, _, _) in replies.items() if k != newest and r.body), None
+      )
+      if victim is None:
+        break
+      self.discard_sample_replies((victim,))
+
+  def discard_sample_replies(self, ids: Iterable[str]) -> None:
+    for req_id in ids:
+      if hit := self.samples.replies.pop(req_id, None):
+        self.samples.reply_bytes -= len(hit[0].body)
+
+  def reclaim_samples(self, predicate: Callable[[RequestState], bool]) -> set[str]:
+    return {it.owner[1] for it in self.claimed_commands(sample=True) if predicate(it) and self.reclaim_sample(it)}
+
+  def has_requests(self, run_id: str, *, sample: bool = False) -> bool:
+    if sample:
+      return bool(self.samples.requests.get(run_id))
+    return self.one("SELECT 1 FROM commands WHERE run_id=? LIMIT 1", (run_id,)) is not None
+
+  def gc_samples(self, now: float, cutoff: float) -> None:
+    self.discard_sample_replies([rid for rid, (_, exp, _) in self.samples.replies.items() if exp <= now])
+    self.samples.dedup = {k: v for k, v in self.samples.dedup.items() if v[1] > now}
+    sessions = self.session_ids()
+    self.samples.runs = {
+      rid: state
+      for rid, state in self.samples.runs.items()
+      if state.live or state.deleted_at > cutoff or self.has_requests(rid, sample=True) or state.run.session in sessions
+    }
+    self.samples.requests = {rid: q for rid, q in self.samples.requests.items() if rid in self.samples.runs}
 
   def live_command_versions(self) -> set[str]:
     vers: set[str] = set()
@@ -435,6 +584,7 @@ class DB:
       "SELECT snapshot FROM training_runs WHERE status != 'deleted' AND snapshot IS NOT NULL"
     ):
       vers.add(snap)
+    vers.update(it.version for q in self.samples.requests.values() for it in q.values() if it.version)
     return vers
 
   # --- accounts ---
@@ -467,10 +617,21 @@ class DB:
 
   # --- replies, checkpoints, fencing, stability, gc ---
 
-  def save_reply(self, req_id: str, reply: Reply, expires: float) -> None:
-    self.execute("INSERT OR REPLACE INTO replies VALUES (?,?,?)", (req_id, expires, encode(reply)))
+  def save_reply(self, req_id: str, reply: Reply, expires: float, *, sample: bool = False) -> None:
+    if sample:
+      self.discard_sample_replies((req_id,))
+      self.samples.replies[req_id] = (reply, expires, False)
+      self.samples.reply_bytes += len(reply.body)
+    else:
+      self.execute("INSERT OR REPLACE INTO replies VALUES (?,?,?)", (req_id, expires, encode(reply)))
 
-  def read_reply(self, req_id: str, now: float, read_ttl: float) -> Reply | None:
+  def read_reply(self, req_id: str, now: float, read_ttl: float, *, sample: bool = False) -> Reply | None:
+    if sample:
+      if (hit := self.samples.replies.get(req_id)) and hit[1] > now:
+        self.samples.replies.move_to_end(req_id)
+        self.samples.replies[req_id] = (hit[0], min(hit[1], now + read_ttl), True)
+        return hit[0]
+      return None
     row = self.one("SELECT expires, data FROM replies WHERE id=?", (req_id,))
     if row is None or row[0] <= now:
       return None

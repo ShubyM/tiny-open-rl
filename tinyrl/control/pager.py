@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 
 from tinyrl import types
 from tinyrl.control import policy
-from tinyrl.types import Op, Role, RunStatus, TrainCmd, TrainingRun, WorkerGoal, WorkerSpec
+from tinyrl.types import Op, RequestState, Role, RunState, RunStatus, WorkerGoal, WorkerSpec
 
 
 @dataclass
@@ -34,22 +34,26 @@ def timing(node_id: str, wid: str) -> Timing:
 class FleetView:
   nodes: dict
   cap: dict[str, int]
-  tr_map: dict[str, TrainingRun]
+  runs: dict[str, RunState]
   q_counts: dict[str, int]
-  tr_heads: dict[str, TrainCmd]
+  pending: dict[str, dict[str, RequestState]]
   active: dict[tuple[str, str], list]
   s_runs: dict[WorkerSpec, list[str]]
   placed: dict[tuple[str, str], policy.Worker]  # non-evicting workers and their assigned runs
 
 
-def eligible_stage(spec: WorkerSpec, active: list, staged: set[str]) -> tuple[set[str], bool]:
-  if spec.lora:
-    vers = {it.version for it in active if it.version is not None}
-    return (staged if len(vers) < types.MAX_LORAS else (staged & vers)), True
-  if not active:
-    return staged, True
-  v = active[0].version
-  return ({v} & staged if v is not None else set()), v is None
+def sample_heads(v: FleetView, spec: WorkerSpec, staged: set[str], active: list = ()) -> dict[str, RequestState]:
+  versions = {it.version for it in active if it.version is not None}
+  allowed = staged | {None}
+  if not spec.lora and active:
+    allowed &= {active[0].version}
+  elif len(versions) >= types.MAX_LORAS:
+    allowed &= versions | {None}
+  return {
+    rid: item
+    for rid in v.s_runs.get(spec, ())
+    if (item := next((it for it in v.pending.get(rid, {}).values() if it.version in allowed), None)) is not None
+  }
 
 
 def _worker(node, wid: str, spec: WorkerSpec, active: list) -> policy.Worker:
@@ -68,30 +72,22 @@ def _detaching(node, v: FleetView) -> set[tuple[str, str]]:
     for (nid, wid), goal in v.placed.items()
     if nid == node.id and (w := node.workers.get(wid)) is not None
     for rid in w.loaded.keys() - set(goal.keep_runs)
-    if (tr := v.tr_map.get(rid)) is not None
-    and tr.status == RunStatus.LIVE
-    and tr.owner == (wid, node.id, node.boot_id)
+    if (tr := v.runs.get(rid)) is not None and tr.status == RunStatus.LIVE and tr.owner == (wid, node.id, node.boot_id)
   }
 
 
 def build_view(ctrl, nodes: dict, accounts: tuple) -> FleetView:
   service, lag, seen, _ = accounts
   cap = {nid: n.gpus for nid, n in nodes.items()}
-  tr_map = {tr.run.id: tr for tr in ctrl.db.list_runs(live_only=True)}
-  q_counts = ctrl.db.queue_counts() | {r: len(ep.queue) for r, ep in ctrl.samples.endpoints.items() if ep.live}
-  tr_heads: dict[str, TrainCmd] = {}
-  for rid, cnt in q_counts.items():
-    if cnt > 0 and rid in tr_map and (h := ctrl.db.head_command(rid)) is not None and h.owner is None:
-      tr_heads[rid] = h
+  runs = ctrl.db.runs()
+  q_counts = Counter(ctrl.db.queue_counts() | ctrl.db.queue_counts(sample=True))
+  pending, claimed = ctrl.db.scheduling_requests()
+  pending = {rid: queue for rid, queue in pending.items() if rid in runs}
 
   active: dict[tuple[str, str], list] = {}
-  for tc in ctrl.db.claimed_commands():
+  for tc in claimed:
     if tc.owner and (n := nodes.get(tc.owner[1])) is not None and n.boot_id == tc.owner[2]:
       active.setdefault((tc.owner[1], tc.owner[0]), []).append(tc)
-
-  for nid, n in nodes.items():
-    for _, it in ctrl.samples.active_for_node(nid, n.boot_id):
-      active.setdefault((nid, it.owner[0]), []).append(it)
 
   placed: dict[tuple[str, str], policy.Worker] = {}
   for nid, n in nodes.items():
@@ -100,15 +96,15 @@ def build_view(ctrl, nodes: dict, accounts: tuple) -> FleetView:
       if wid not in evicting:
         placed.setdefault((nid, wid), _worker(n, wid, w.spec, active.get((nid, wid), ())))
     for (tnid, wid), tcs in active.items():
-      if tnid == nid and wid not in evicting and (tr := tr_map.get(tcs[0].cmd.run)):
+      if tnid == nid and wid not in evicting and (tr := runs.get(tcs[0].cmd.run)):
         placed.setdefault((nid, wid), _worker(n, wid, tr.run.spec, tcs))
 
   s_runs: dict[WorkerSpec, list[str]] = {}
-  for rid, ep in sorted(ctrl.samples.endpoints.items()):
-    if ep.live and (not ep.run.spec.train_run or ep.run.spec.train_run in tr_map):
+  for rid, ep in sorted(runs.items()):
+    if ep.run.role == Role.SAMPLER and (not ep.run.spec.train_run or ep.run.spec.train_run in runs):
       s_runs.setdefault(ep.run.spec, []).append(rid)
 
-  for rid, tr in sorted(tr_map.items()):
+  for rid, tr in sorted(runs.items()):
     if tr.owner:
       wid, nid, bid = tr.owner
       if (p := placed.get((nid, wid))) is not None and p.spec.role == Role.TRAINER and nodes[nid].boot_id == bid:
@@ -121,7 +117,7 @@ def build_view(ctrl, nodes: dict, accounts: tuple) -> FleetView:
   }
 
   def rlag(rid: str) -> float:
-    return policy.ready_lag(lag, seen, service, ctrl.account(rid, tr_map))
+    return policy.ready_lag(lag, seen, service, ctrl.account(rid, runs))
 
   for loc, p in placed.items():
     owned = s_runs.get(p.spec, ()) if p.spec.role == Role.SAMPLER else p.keep_runs
@@ -130,7 +126,7 @@ def build_view(ctrl, nodes: dict, accounts: tuple) -> FleetView:
       p, demand=policy.Demand.READY if ready else policy.Demand.IDLE, lag=max(map(rlag, ready), default=0.0)
     )
 
-  return FleetView(nodes, cap, tr_map, q_counts, tr_heads, active, s_runs, placed)
+  return FleetView(nodes, cap, runs, q_counts, pending, active, s_runs, placed)
 
 
 def evict_workers(v: FleetView) -> None:
@@ -198,7 +194,7 @@ def evict_workers(v: FleetView) -> None:
 def place_workers(ctrl, v: FleetView, accounts: tuple) -> dict[str, tuple[str, ...]]:
   """Assign unowned ready runs, scale sampler pools, and return per-node desired checkpoint staging."""
   service, lag, seen, _ = accounts
-  sampled = {ep.run.train_run for ep in ctrl.samples.endpoints.values() if ep.live and ep.run.train_run}
+  sampled = {ep.run.train_run for ep in v.runs.values() if ep.run.role == Role.SAMPLER and ep.run.train_run}
   spares = {
     loc
     for loc, p in v.placed.items()
@@ -209,7 +205,7 @@ def place_workers(ctrl, v: FleetView, accounts: tuple) -> dict[str, tuple[str, .
   }
 
   def rlag(rid: str) -> float:
-    return policy.ready_lag(lag, seen, service, ctrl.account(rid, v.tr_map))
+    return policy.ready_lag(lag, seen, service, ctrl.account(rid, v.runs))
 
   def pick(spec: WorkerSpec, **kw) -> str | None:
     owed: dict[str, int] = {}
@@ -227,8 +223,8 @@ def place_workers(ctrl, v: FleetView, accounts: tuple) -> dict[str, tuple[str, .
     )
     return wid
 
-  for rid, tr in sorted(v.tr_map.items()):
-    if tr.owner is not None or rid not in v.tr_heads:
+  for rid, tr in sorted(v.runs.items()):
+    if tr.run.role != Role.TRAINER or tr.owner is not None or not v.pending.get(rid):
       continue
     spec = tr.run.spec
     compat = [loc for loc in sorted(v.placed) if spec.shareable and loc not in spares and v.placed[loc].spec == spec]
@@ -257,7 +253,7 @@ def place_workers(ctrl, v: FleetView, accounts: tuple) -> dict[str, tuple[str, .
 
   stage: dict[str, set[str]] = {}
   for spec, runs in v.s_runs.items():
-    parents = (v.tr_map.get(ctrl.samples.endpoints[r].run.train_run or "") for r in runs)
+    parents = (v.runs.get(v.runs[r].run.train_run or "") for r in runs)
     near = {p.owner[1] for p in parents if p and p.owner and p.owner[1] in v.cap}
     pool = sorted(loc for loc, p in v.placed.items() if p.spec == spec)
     if not pool and (target := pick(spec, near=near)):
@@ -265,13 +261,13 @@ def place_workers(ctrl, v: FleetView, accounts: tuple) -> dict[str, tuple[str, .
     want = policy.sampler_replicas(spec, [v.q_counts[r] for r in runs])
     while len(pool) < want and (target := pick(spec, near=near, only_spare=True)):
       pool.append((target, add(target, spec, True)))
-    vers = {it.version for r in runs for it in ctrl.samples.endpoints[r].queue.values() if not it.owner and it.version}
+    vers = {it.version for r in runs for it in v.pending.get(r, {}).values() if it.version}
     for nid, _ in pool:
       stage.setdefault(nid, set()).update(vers - v.nodes[nid].staged)
   return {nid: tuple(sorted(vers)) for nid, vers in stage.items()}
 
 
-def plan_node(ctrl, v: FleetView, nid: str, node, lag_of: Callable, now: float):
+def plan_node(v: FleetView, nid: str, node, lag_of: Callable, now: float):
   inputs = {wid: w for (m, wid), w in v.placed.items() if m == nid}
   occupied = {g for wid, w in node.workers.items() if wid not in inputs for g in w.gpus}
   detaching, dl = {wid for wid, _ in _detaching(node, v)}, []
@@ -280,9 +276,9 @@ def plan_node(ctrl, v: FleetView, nid: str, node, lag_of: Callable, now: float):
     if active or wid in detaching:
       demand, ready = policy.Demand.RUNNING, set()
       if sp.role == Role.SAMPLER and active and len(active) < types.MAX_SEQS:
-        ready = set(ctrl.samples.heads(sp, *eligible_stage(sp, active, node.staged)))
+        ready = set(sample_heads(v, sp, node.staged, active))
     elif sp.role == Role.TRAINER:
-      heads = {r: v.tr_heads[r] for r in w.keep_runs if r in v.tr_heads}
+      heads = {r: next(iter(v.pending[r].values())) for r in w.keep_runs if v.pending.get(r)}
       in_grace = bool(w.current and wt.idle_until > now)
       if in_grace:
         dl.append(wt.idle_until)
@@ -294,7 +290,7 @@ def plan_node(ctrl, v: FleetView, nid: str, node, lag_of: Callable, now: float):
       demand = policy.Demand.FINISH_STEP if fin else (policy.Demand.READY if heads or in_grace else policy.Demand.IDLE)
       ready = set(heads)
     else:
-      ready = set(ctrl.samples.heads(sp, node.staged))
+      ready = set(sample_heads(v, sp, node.staged))
       demand = policy.Demand.READY if ready else policy.Demand.IDLE
     inputs[wid] = v.placed[nid, wid] = replace(
       w,
@@ -328,64 +324,54 @@ def plan_node(ctrl, v: FleetView, nid: str, node, lag_of: Callable, now: float):
 def grant_worker(ctrl, v: FleetView, loc: tuple[str, str], block: tuple[int, ...], fair, lag_of, now) -> bool:
   nid, wid = loc
   node, w = v.nodes[nid], v.placed[loc]
-  sp, cur_gpus = w.spec, w.current
-
-  def arm() -> None:
-    if block and cur_gpus != block:
-      wt = timing(node.id, wid)
-      wt.resumed_at, wt.hold_until = now, now + policy.QUANTUM_MS / 1000
-    w = v.placed[loc]
-    v.placed[loc] = replace(w, current=block, bound=w.bound or (block if not sp.movable else ()))
+  sp = w.spec
 
   if sp.role == Role.TRAINER:
-    heads = [v.tr_heads[r].cmd for r in v.placed[loc].keep_runs if r in v.tr_heads]
+    heads = [next(iter(v.pending[r].values())).cmd for r in w.keep_runs if v.pending.get(r)]
     if not heads:
       return False
     chosen = policy.rank_runs(heads, lag_of, fair)[0]
-    tc = v.tr_heads[chosen]
-    if not ctrl.claim_train(node, wid, block, v.tr_map[chosen], tc):
+    tc = next(iter(v.pending[chosen].values()))
+    if not ctrl.claim_train(node, wid, block, v.runs[chosen], tc):
       return False
-    arm()
-    v.tr_heads.pop(chosen, None)
-    v.tr_map[chosen] = replace(v.tr_map[chosen], owner=(wid, node.id, node.boot_id))
-    v.active.setdefault(loc, []).append(replace(tc, owner=(wid, node.id, node.boot_id), gpus=block))
-    return True
+    v.runs[chosen] = replace(v.runs[chosen], owner=(wid, node.id, node.boot_id))
+    claimed = [tc._replace(owner=(wid, node.id, node.boot_id), gpus=block)]
+  else:
+    asp = v.active.get(loc, [])
+    first = sample_heads(v, sp, node.staged, asp)
+    ver_of = {r: it.version for r, it in first.items()}
 
-  asp = v.active.get(loc, [])
-  elig, allow_base = eligible_stage(sp, asp, node.staged)
-  first = ctrl.samples.heads(sp, elig, allow_base)
-  ver_of = {r: it.version for r, it in first.items()}
+    def queued(rid: str, limit: int):
+      return itertools.islice((it.cmd for it in v.pending[rid].values() if it.version == ver_of[rid]), limit)
 
-  def queued(rid: str, limit: int):
-    tv = ver_of[rid]
-    return itertools.islice(
-      (it.cmd for it in ctrl.samples.endpoints[rid].queue.values() if not it.owner and it.version == tv), limit
-    )
-
-  fly: dict[str, int] = {}
-  for ep in ctrl.samples.endpoints.values():
-    if ep.live and ep.run.spec == sp:
-      for it in ep.queue.values():
-        if it.owner and it.owner[1] in v.nodes and v.nodes[it.owner[1]].boot_id == it.owner[2]:
-          a = ctrl.account(ep.run.id, v.tr_map)
+    fly: dict[str, int] = {}
+    for items in v.active.values():
+      if v.runs[items[0].cmd.run].run.spec == sp:
+        for it in items:
+          a = ctrl.account(it.cmd.run, v.runs)
           fly[a] = fly.get(a, 0) + 1
-  batch = policy.admit_samples(
-    [it.cmd for it in first.values()],
-    queued,
-    lambda r: ctrl.account(r, v.tr_map),
-    lag_of,
-    fair,
-    ver_of.get,
-    types.MAX_SEQS - len(asp),
-    types.MAX_LORAS if sp.lora else 1,
-    fly,
-    {it.version for it in asp if it.version is not None},
-  )
-  if not batch:
+    batch = policy.admit_samples(
+      [it.cmd for it in first.values()],
+      queued,
+      lambda r: ctrl.account(r, v.runs),
+      lag_of,
+      fair,
+      ver_of.get,
+      types.MAX_SEQS - len(asp),
+      types.MAX_LORAS if sp.lora else 1,
+      fly,
+      {it.version for it in asp if it.version is not None},
+    )
+    claimed = ctrl.claim_samples(node, wid, block, [v.pending[c.run][c.request_id] for c in batch])
+  if not claimed:
     return False
-  arm()
-  ctrl.claim_samples(node, wid, block, batch, now)
-  v.active[loc] = [it for _, it in ctrl.samples.worker_items((wid, node.id, node.boot_id))]
+  if block and w.current != block:
+    wt = timing(node.id, wid)
+    wt.resumed_at, wt.hold_until = now, now + policy.QUANTUM_MS / 1000
+  v.placed[loc] = replace(w, current=block, bound=w.bound or (block if not sp.movable else ()))
+  v.active.setdefault(loc, []).extend(claimed)
+  for item in claimed:
+    del v.pending[item.cmd.run][item.cmd.request_id]
   return True
 
 
@@ -393,7 +379,7 @@ def worker_holds(ctrl, v: FleetView, loc: tuple[str, str]) -> list[tuple[str, fl
   if (placed := v.placed.get(loc)) is None or not (active := v.active.get(loc)):
     return []
   width = len(active[0].gpus) or placed.spec.gpus
-  counts = Counter(ctrl.account(it.cmd.run, v.tr_map) for it in active)
+  counts = Counter(ctrl.account(it.cmd.run, v.runs) for it in active)
   return [(a, width * c / len(active)) for a, c in counts.items()]
 
 
@@ -423,10 +409,8 @@ def schedule(ctrl, now: float) -> tuple[dict[str, dict[str, WorkerGoal]], dict[s
   evict_workers(v)
   stage_map = place_workers(ctrl, v, accounts)
 
-  fair = {r: ctrl.fair_ms.get(r, 0.0) for r in v.tr_map if v.q_counts.get(r, 0) > 0} | {
-    r: ep.fair_ms or 0.0 for r, ep in ctrl.samples.endpoints.items() if ep.live and ep.queue
-  }
-  demand = ctrl.demand_runs(v.tr_map, v.q_counts)
+  fair = {r: ctrl.fair_ms.get(r, 0.0) for r, count in v.q_counts.items() if count}
+  demand = ctrl.demand_runs(v.runs, v.q_counts)
   holds = {loc: sh for loc in v.placed if (sh := worker_holds(ctrl, v, loc))}
 
   keeps, final_dl = {}, []
@@ -435,11 +419,11 @@ def schedule(ctrl, now: float) -> tuple[dict[str, dict[str, WorkerGoal]], dict[s
     lag_acct = policy.projected_lag(lag, seen, service, weights, demand, v.cap, flat)
 
     def lag_of(rid: str, fn=lag_acct) -> float:
-      return fn(ctrl.account(rid, v.tr_map))
+      return fn(ctrl.account(rid, v.runs))
 
     cands, keeps, final_dl = [], {}, []
     for nid, node in nodes.items():
-      keeps[nid], dl, nc = plan_node(ctrl, v, nid, node, lag_of, now)
+      keeps[nid], dl, nc = plan_node(v, nid, node, lag_of, now)
       final_dl.extend(dl)
       cands.extend(nc)
 

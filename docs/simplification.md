@@ -1,5 +1,9 @@
 # Runtime simplification
 
+This document records the completed PR #142 pass. The next pass is documented in
+[Shared run and request state](shared-ledger.md), including its storage experiment,
+throughput comparison, and updated validation.
+
 This pass starts at PR #139 (`5d9637d`) and includes the earlier worker-intent and unified-grant changes. The goal is fewer independent representations of the same fact while retaining the Tinker API, training and sampling behavior, scheduling policy, and failure recovery.
 
 ## Measured size

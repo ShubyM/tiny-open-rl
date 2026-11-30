@@ -478,7 +478,7 @@ class Stress(BusTest):
     left = {
       "queues": sorted(
         [r for r, c in self.bus.db.queue_counts().items() if c]
-        + [cid for ep in self.bus.samples.endpoints.values() for cid in ep.queue]
+        + [it.cmd.request_id for it in self.bus.db.run_commands(sample=True)]
       ),
       "writing": sorted(ver for tc in self.bus.db.claimed_commands() for ver in (tc.version, tc.snapshot) if ver),
       "owners": [r for r in trainers if (row := self.bus.db.get_run(r)) and row.owner],

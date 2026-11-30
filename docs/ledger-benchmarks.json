@@ -1,0 +1,672 @@
+{
+  "benchmark_sha256": "bfe272b78e98aa018abeaf9e0ff160377c39c8fadac74f15f94ab02b62a0cc28",
+  "python": "3.12.14",
+  "method": "Three fresh-process runs per case. PR142 and shared RAM runs alternate on the same host; SQL draft measured separately with idle-queue fix. CPU-only controller path, no model/network, unique request and reply byte objects.",
+  "revisions": {
+    "pr142": "04f528415059adc236355a0873e7b7954710ce61",
+    "sql_initial_idle_fix": "9040423bf6bb8c23a876c49297696dd5fbef0da1 plus missing idle q_counts zero fix",
+    "shared_ram": "Revision containing this artifact"
+  },
+  "results": [
+    {
+      "revision": "sql_initial_idle_fix",
+      "scenario": "batched_4k",
+      "median_requests_per_second": 2733.4048542505334,
+      "runs": [
+        {
+          "requests_per_second": 2733.4048542505334,
+          "elapsed_seconds": 7.492486876999919,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43016,
+          "phase_seconds": {
+            "submit": 1.0426797230002194,
+            "admit": 3.4588328490002596,
+            "complete": 2.236891445999845,
+            "retrieve": 0.6733478260002812
+          }
+        },
+        {
+          "requests_per_second": 2664.6732242806224,
+          "elapsed_seconds": 7.685745408999992,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 42796,
+          "phase_seconds": {
+            "submit": 0.9937246280004501,
+            "admit": 3.53790545299978,
+            "complete": 2.3865570960005016,
+            "retrieve": 0.6896341180006402
+          }
+        },
+        {
+          "requests_per_second": 2788.704958524942,
+          "elapsed_seconds": 7.3439106340000535,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 42800,
+          "phase_seconds": {
+            "submit": 0.9184021490002579,
+            "admit": 3.510179803000028,
+            "complete": 2.185421917999861,
+            "retrieve": 0.6539561280000044
+          }
+        }
+      ]
+    },
+    {
+      "revision": "sql_initial_idle_fix",
+      "scenario": "scheduled_4k",
+      "median_requests_per_second": 338.3389095651946,
+      "runs": [
+        {
+          "requests_per_second": 360.51000134295043,
+          "elapsed_seconds": 3.5505256310000277,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 34676,
+          "phase_seconds": {
+            "submit": 3.192071498000132,
+            "admit": 0.16442886900006215,
+            "complete": 0.14982866700029263,
+            "retrieve": 0.0401531019997492
+          }
+        },
+        {
+          "requests_per_second": 329.53885594529197,
+          "elapsed_seconds": 3.8842157060000773,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 34640,
+          "phase_seconds": {
+            "submit": 3.5014905670002463,
+            "admit": 0.1775971639999625,
+            "complete": 0.15950808100001268,
+            "retrieve": 0.04178923200004192
+          }
+        },
+        {
+          "requests_per_second": 338.3389095651946,
+          "elapsed_seconds": 3.7831888789999084,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 34692,
+          "phase_seconds": {
+            "submit": 3.401004647999912,
+            "admit": 0.1743604690001348,
+            "complete": 0.16072965399962413,
+            "retrieve": 0.0408311000003323
+          }
+        }
+      ]
+    },
+    {
+      "revision": "sql_initial_idle_fix",
+      "scenario": "endpoints_32",
+      "median_requests_per_second": 2216.0650667399686,
+      "runs": [
+        {
+          "requests_per_second": 2275.7087638552603,
+          "elapsed_seconds": 4.499697044999948,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 41472,
+          "phase_seconds": {
+            "submit": 0.970986881999579,
+            "admit": 1.8107002039999998,
+            "complete": 1.2996815010004639,
+            "retrieve": 0.369034432999797
+          }
+        },
+        {
+          "requests_per_second": 2216.0650667399686,
+          "elapsed_seconds": 4.620802950999973,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 41348,
+          "phase_seconds": {
+            "submit": 1.0190638649999073,
+            "admit": 1.90233727299983,
+            "complete": 1.267895978000297,
+            "retrieve": 0.38636831299993446
+          }
+        },
+        {
+          "requests_per_second": 2180.752969333201,
+          "elapsed_seconds": 4.695625843000016,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 41508,
+          "phase_seconds": {
+            "submit": 1.0616732809997984,
+            "admit": 1.8680100940001694,
+            "complete": 1.297365628999728,
+            "retrieve": 0.41991897999980665
+          }
+        }
+      ]
+    },
+    {
+      "revision": "sql_initial_idle_fix",
+      "scenario": "batched_256k",
+      "median_requests_per_second": 809.8068346626334,
+      "runs": [
+        {
+          "requests_per_second": 706.7309124709305,
+          "elapsed_seconds": 3.622312190999992,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 136612,
+          "phase_seconds": {
+            "submit": 0.6986293860005617,
+            "admit": 1.7772523210001054,
+            "complete": 0.7316556749996153,
+            "retrieve": 0.3456106919998092
+          }
+        },
+        {
+          "requests_per_second": 819.7788055470608,
+          "elapsed_seconds": 3.122793591000004,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 136960,
+          "phase_seconds": {
+            "submit": 0.6240110509995702,
+            "admit": 1.4836334219999117,
+            "complete": 0.6481820000001335,
+            "retrieve": 0.3087780290001092
+          }
+        },
+        {
+          "requests_per_second": 809.8068346626334,
+          "elapsed_seconds": 3.161247708000019,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 137972,
+          "phase_seconds": {
+            "submit": 0.632846802000131,
+            "admit": 1.4702149899994765,
+            "complete": 0.6848126630001161,
+            "retrieve": 0.3158129880001752
+          }
+        }
+      ]
+    },
+    {
+      "revision": "pr142",
+      "scenario": "batched_4k",
+      "median_requests_per_second": 24291.99253052022,
+      "runs": [
+        {
+          "requests_per_second": 23827.741577272194,
+          "elapsed_seconds": 0.8595023550001315,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43356,
+          "phase_seconds": {
+            "submit": 0.0860269830013749,
+            "admit": 0.3239238360015406,
+            "complete": 0.33520287199962695,
+            "retrieve": 0.046617134997177345
+          }
+        },
+        {
+          "requests_per_second": 24291.99253052022,
+          "elapsed_seconds": 0.8430761689996871,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43340,
+          "phase_seconds": {
+            "submit": 0.08644495900034599,
+            "admit": 0.3047993399986808,
+            "complete": 0.3324146480008494,
+            "retrieve": 0.04878931499979444
+          }
+        },
+        {
+          "requests_per_second": 26936.75239883208,
+          "elapsed_seconds": 0.7602995229999578,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43460,
+          "phase_seconds": {
+            "submit": 0.07849691400087977,
+            "admit": 0.28173055600018415,
+            "complete": 0.2976113030013039,
+            "retrieve": 0.04077067299886039
+          }
+        }
+      ]
+    },
+    {
+      "revision": "shared_ram",
+      "scenario": "batched_4k",
+      "median_requests_per_second": 24973.059793505276,
+      "runs": [
+        {
+          "requests_per_second": 23572.778744423067,
+          "elapsed_seconds": 0.8687987200000862,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43324,
+          "phase_seconds": {
+            "submit": 0.09737625300022046,
+            "admit": 0.2435212369969122,
+            "complete": 0.39340599699926315,
+            "retrieve": 0.053526434999639605
+          }
+        },
+        {
+          "requests_per_second": 24973.059793505276,
+          "elapsed_seconds": 0.8200837290000891,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43404,
+          "phase_seconds": {
+            "submit": 0.09136108799793874,
+            "admit": 0.21813797899994825,
+            "complete": 0.3792780820012922,
+            "retrieve": 0.052181615998961206
+          }
+        },
+        {
+          "requests_per_second": 25229.0514227138,
+          "elapsed_seconds": 0.8117625849999968,
+          "payload_bytes": 4096,
+          "waves": 80,
+          "batch": 256,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 43388,
+          "phase_seconds": {
+            "submit": 0.09280245599893533,
+            "admit": 0.21633110399807265,
+            "complete": 0.3750917699985621,
+            "retrieve": 0.05291717699628862
+          }
+        }
+      ]
+    },
+    {
+      "revision": "pr142",
+      "scenario": "scheduled_4k",
+      "median_requests_per_second": 2879.0059771208,
+      "runs": [
+        {
+          "requests_per_second": 2820.7627433699113,
+          "elapsed_seconds": 0.4537779729998874,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 33344,
+          "phase_seconds": {
+            "submit": 0.404907306000041,
+            "admit": 0.0187961860001451,
+            "complete": 0.02372332200047822,
+            "retrieve": 0.002785168001537386
+          }
+        },
+        {
+          "requests_per_second": 2879.0059771208,
+          "elapsed_seconds": 0.44459789600023214,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 33484,
+          "phase_seconds": {
+            "submit": 0.3972228240008917,
+            "admit": 0.018066376001115714,
+            "complete": 0.022573557001578592,
+            "retrieve": 0.002761439001005783
+          }
+        },
+        {
+          "requests_per_second": 3193.3491876952344,
+          "elapsed_seconds": 0.4008330830001796,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 33320,
+          "phase_seconds": {
+            "submit": 0.35625507300028403,
+            "admit": 0.01676302600071722,
+            "complete": 0.021653322000020125,
+            "retrieve": 0.0026309290001336194
+          }
+        }
+      ]
+    },
+    {
+      "revision": "shared_ram",
+      "scenario": "scheduled_4k",
+      "median_requests_per_second": 3094.9126734618035,
+      "runs": [
+        {
+          "requests_per_second": 3344.1126886960865,
+          "elapsed_seconds": 0.3827622210001209,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 33616,
+          "phase_seconds": {
+            "submit": 0.34046111499947074,
+            "admit": 0.009734536999076226,
+            "complete": 0.025775194000289048,
+            "retrieve": 0.0031896940008664387
+          }
+        },
+        {
+          "requests_per_second": 2824.113880821509,
+          "elapsed_seconds": 0.45323951299997134,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 33692,
+          "phase_seconds": {
+            "submit": 0.4019026310006666,
+            "admit": 0.01121996799884073,
+            "complete": 0.031213927000862896,
+            "retrieve": 0.0032140079997589055
+          }
+        },
+        {
+          "requests_per_second": 3094.9126734618035,
+          "elapsed_seconds": 0.41358194399981585,
+          "payload_bytes": 4096,
+          "waves": 20,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": true,
+          "peak_rss_kib": 33488,
+          "phase_seconds": {
+            "submit": 0.3698947090006186,
+            "admit": 0.010693475998323265,
+            "complete": 0.026497157000903826,
+            "retrieve": 0.003054056000564742
+          }
+        }
+      ]
+    },
+    {
+      "revision": "pr142",
+      "scenario": "endpoints_32",
+      "median_requests_per_second": 21864.970292322312,
+      "runs": [
+        {
+          "requests_per_second": 21864.970292322312,
+          "elapsed_seconds": 0.46832901499965374,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 40076,
+          "phase_seconds": {
+            "submit": 0.06869859200196515,
+            "admit": 0.1696693400026561,
+            "complete": 0.15236563400003433,
+            "retrieve": 0.04824112999995123
+          }
+        },
+        {
+          "requests_per_second": 22902.247555692084,
+          "elapsed_seconds": 0.44711768899969684,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 40000,
+          "phase_seconds": {
+            "submit": 0.06373661499992522,
+            "admit": 0.14949263200014684,
+            "complete": 0.152304693998758,
+            "retrieve": 0.05264388099885764
+          }
+        },
+        {
+          "requests_per_second": 21712.42876607831,
+          "elapsed_seconds": 0.47161927900015144,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 39956,
+          "phase_seconds": {
+            "submit": 0.06771021600025051,
+            "admit": 0.1600070549998236,
+            "complete": 0.16287025299880042,
+            "retrieve": 0.05041346800135216
+          }
+        }
+      ]
+    },
+    {
+      "revision": "shared_ram",
+      "scenario": "endpoints_32",
+      "median_requests_per_second": 22507.361478772586,
+      "runs": [
+        {
+          "requests_per_second": 22507.361478772586,
+          "elapsed_seconds": 0.45496225799979584,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 40036,
+          "phase_seconds": {
+            "submit": 0.06732645199963372,
+            "admit": 0.1177669200001219,
+            "complete": 0.17801490300053047,
+            "retrieve": 0.055172323999158834
+          }
+        },
+        {
+          "requests_per_second": 21903.348727253957,
+          "elapsed_seconds": 0.46750842200026455,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 40096,
+          "phase_seconds": {
+            "submit": 0.07148131900066801,
+            "admit": 0.11631093500091083,
+            "complete": 0.18276030199876914,
+            "retrieve": 0.05810938299873669
+          }
+        },
+        {
+          "requests_per_second": 22683.219424104576,
+          "elapsed_seconds": 0.4514350370000102,
+          "payload_bytes": 4096,
+          "waves": 40,
+          "batch": 256,
+          "endpoints": 32,
+          "schedule_each": false,
+          "peak_rss_kib": 40040,
+          "phase_seconds": {
+            "submit": 0.06763821999902575,
+            "admit": 0.11467188299820918,
+            "complete": 0.17883079400007773,
+            "retrieve": 0.05437851800115823
+          }
+        }
+      ]
+    },
+    {
+      "revision": "pr142",
+      "scenario": "batched_256k",
+      "median_requests_per_second": 6267.992704599125,
+      "runs": [
+        {
+          "requests_per_second": 4705.19367346335,
+          "elapsed_seconds": 0.544079623000016,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 105968,
+          "phase_seconds": {
+            "submit": 0.08358900300072492,
+            "admit": 0.2595688470000823,
+            "complete": 0.05787886799998887,
+            "retrieve": 0.04467601199803539
+          }
+        },
+        {
+          "requests_per_second": 6267.992704599125,
+          "elapsed_seconds": 0.4084242149997408,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 105852,
+          "phase_seconds": {
+            "submit": 0.0635698669998419,
+            "admit": 0.1803504960007558,
+            "complete": 0.052961141998821404,
+            "retrieve": 0.047718939998958376
+          }
+        },
+        {
+          "requests_per_second": 6451.2145960077505,
+          "elapsed_seconds": 0.3968244989996492,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 105820,
+          "phase_seconds": {
+            "submit": 0.06271725599981437,
+            "admit": 0.17285290999870995,
+            "complete": 0.049604244000420294,
+            "retrieve": 0.04973660899895549
+          }
+        }
+      ]
+    },
+    {
+      "revision": "shared_ram",
+      "scenario": "batched_256k",
+      "median_requests_per_second": 5867.807896628003,
+      "runs": [
+        {
+          "requests_per_second": 4677.70894192133,
+          "elapsed_seconds": 0.5472764619998998,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 105932,
+          "phase_seconds": {
+            "submit": 0.06369495999979335,
+            "admit": 0.255443928999739,
+            "complete": 0.07668397500037827,
+            "retrieve": 0.04949962700084143
+          }
+        },
+        {
+          "requests_per_second": 6315.053281801666,
+          "elapsed_seconds": 0.40538058600031945,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 105944,
+          "phase_seconds": {
+            "submit": 0.06867581500273445,
+            "admit": 0.16255498500049725,
+            "complete": 0.06071260800035816,
+            "retrieve": 0.049437858001056156
+          }
+        },
+        {
+          "requests_per_second": 5867.807896628003,
+          "elapsed_seconds": 0.4362787679997382,
+          "payload_bytes": 262144,
+          "waves": 40,
+          "batch": 64,
+          "endpoints": 1,
+          "schedule_each": false,
+          "peak_rss_kib": 105936,
+          "phase_seconds": {
+            "submit": 0.0656490530013798,
+            "admit": 0.19324627300011343,
+            "complete": 0.06245944100055567,
+            "retrieve": 0.05262100299842132
+          }
+        }
+      ]
+    }
+  ]
+}

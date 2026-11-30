@@ -105,15 +105,11 @@ class FleetSim:
     return ws[0] if ws else None
 
   def queue(self, run: str, n: int) -> None:
-    if (ep := self.ctrl.samples.endpoints.get(run)) is not None:
-      for it in ep.queue.values():
-        self.ctrl.samples.q_bytes -= len(it.cmd.body)
-      ep.queue.clear()
-      op = Op.SAMPLE
-    else:
-      with self.ctrl.db:
-        self.ctrl.db.execute("DELETE FROM commands WHERE run_id=?", (run,))
-      op = Op.OPTIM_STEP
+    sample = self.ctrl.is_sampler(run)
+    with self.ctrl.db:
+      for item in self.ctrl.db.run_commands(run, sample=sample):
+        self.ctrl.db.remove_command(item.cmd.request_id, run, deleting=False, sample=sample)
+    op = Op.SAMPLE if sample else Op.OPTIM_STEP
     for _ in range(n):
       self.ctrl.submit_command(run, op, b"{}")
 
@@ -143,11 +139,11 @@ class FleetSim:
 
   def live_runs(self) -> list[str]:
     return [tr.run.id for tr in self.ctrl.db.list_runs(live_only=True)] + [
-      r for r, ep in self.ctrl.samples.endpoints.items() if ep.live
+      ep.run.id for ep in self.ctrl.list_sampling_runs()
     ]
 
   def is_live(self, name: str) -> bool:
-    if (ep := self.ctrl.samples.endpoints.get(name)) is not None:
+    if (ep := self.ctrl.db.get_run(name, sample=True)) is not None:
       return ep.live
     tr = self.ctrl.db.get_run(name)
     return bool(tr and tr.live)
@@ -191,8 +187,9 @@ class FleetSim:
           )
           if call.attempt is not None:
             fw[call.worker] = replace(wv, gpus=call.gpus)
-            if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
-              it.owner, it.gpus = None, ()
+            if it := self.ctrl.db.get_command(call.req_id, sample=True):
+              with self.ctrl.db:
+                self.ctrl.db.reclaim_sample(it)
             continue
           loaded = {**wv.loaded, call.cmd.run: False}
           dirty = tuple(sorted(set(wv.dirty) | {call.cmd.run}))
