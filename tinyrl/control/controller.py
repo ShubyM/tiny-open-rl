@@ -1,4 +1,4 @@
-"""Controller over a shared durable/ephemeral SQLite ledger and level-triggered `NodePlan`."""
+"""Controller over a shared run/request ledger and level-triggered `NodePlan`."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import msgspec
 
 from tinyrl.control import pager, policy, samples
 from tinyrl.control.db import DB
-from tinyrl.control.samples import SAMPLE_QUEUE_BYTES, SAMPLE_REPLY_BYTES, SamplePool
+from tinyrl.control.samples import SAMPLE_QUEUE_BYTES, SAMPLE_REPLY_BYTES
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import (
   COUNTERS,
@@ -77,11 +77,11 @@ class NodeConn:
 
 
 class Controller:
-  """Run and request truth lives in SQLite; only live links and cursor notifications live here."""
+  """One run/request lifecycle over durable training and ephemeral sampling storage."""
 
   def __init__(self, path: str | None = None, *, scheduler: Callable | None = None):
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
-    self.samples = SamplePool()
+    self.samples = self.db.samples
     self.nodes: dict[str, NodeConn] = {}
     self.fair_ms: dict[str, float] = {}
     self.made = self.event_seq = 0
@@ -348,14 +348,14 @@ class Controller:
   def submit_command(
     self, run_id: str, op: Op, body: bytes, seq_id=None, cost=1, uri=None, stability_refs=None, *, schedule: bool = True
   ) -> str | None:
-    if existing := self.seen_request(run_id, seq_id):
-      return existing
     now = time.time()
     state = self.db.state(run_id)
+    sample = state is not None and state.run.role == Role.SAMPLER
+    if seq_id is not None and (existing := self.db.seen_request(run_id, seq_id, now, sample=sample)):
+      return existing
     if state is None or not state.live:
       return None
     run = state.run
-    sample = run.role == Role.SAMPLER
     if sample and self.db.sample_queue_bytes + len(body) > samples.SAMPLE_QUEUE_BYTES:
       raise QueueFullError("sampling queue memory limit reached")
     if run_id not in self.fair_ms:
@@ -385,7 +385,7 @@ class Controller:
         version=ckpt.version if ckpt else None,
       )
     if sample and run.model_path and ckpt is None:
-      self.finish_sample(req_id, None, Reply.error(ValueError(f"no checkpoint at {run.model_path}")), None, 0)
+      self.finish(req_id, None, Reply.error(ValueError(f"no checkpoint at {run.model_path}")), None, 0)
     if schedule:
       self.schedule()
     return req_id
@@ -438,10 +438,7 @@ class Controller:
     if (tc := self.db.get_command(req_id, sample=sample)) is None:
       return False
     err = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
-    if sample:
-      self.finish_sample(req_id, tc.owner, err, None, tc.attempt)
-    else:
-      self.finish_train(req_id, tc.owner, err)
+    self.finish(req_id, tc.owner, err, attempt=tc.attempt)
     self.schedule()
     return True
 
@@ -472,84 +469,76 @@ class Controller:
         return charge.gpu_ms
     return 0.0
 
-  def finish_train(
+  def finish(
     self,
     req_id: str,
     owner: Owner | None,
     reply: Reply,
     charge: Charge | None = None,
+    attempt: int | None = None,
     *,
     mutated: bool = False,
     checkpoint: Checkpoint | None = None,
     dead: bool = False,
     loaded: bool = True,
   ) -> bool:
-    rid = req_id.partition("/")[0]
-    tr, tc = self.db.get_run(rid), self.db.get_command(req_id)
-    if tr is None or tc is None or tc.owner != owner:
+    sample, rid = attempt is not None, req_id.partition("/")[0]
+    state, item = self.db.get_run(rid, sample=sample), self.db.get_command(req_id, sample=sample)
+    if state is None or item is None or item.owner != owner or item.attempt != attempt:
       return False
-    now, deleting = time.time(), tc.cmd.op == Op.DELETE_MODEL and reply.ok
-    all_cmds = self.db.run_commands(rid) if deleting else [tc]
-    counters = dict(tr.counters)
-    status, next_owner, snapshot, del_at = tr.status, tr.owner, tr.snapshot, tr.deleted_at
-    if deleting:
-      status, next_owner, snapshot, del_at = RunStatus.DELETED, None, None, now
-    else:
-      if mutated:
-        snapshot, status = None, RunStatus.LIVE
-      if dead and owner:
-        next_owner, status = None, RunStatus.LOST if status == RunStatus.LIVE else status
-      elif dead or status in (RunStatus.FRESH, RunStatus.LOST) or (not loaded and status == RunStatus.SAVED):
-        next_owner = None
-
-    with self.db:
-      gpu_ms = self.apply_charge(tc.cmd, reply, charge, counters)
-      self.db.remove_command(req_id, rid, deleting=deleting)
-      self.db.save_reply(req_id, reply, now + REPLY_TTL)
+    now, deleting = time.time(), item.cmd.op == Op.DELETE_MODEL and reply.ok
+    commands = self.db.run_commands(rid) if deleting else [item]
+    counters = dict(state.counters)
+    if not sample:
+      status, next_owner, snapshot, del_at = state.status, state.owner, state.snapshot, state.deleted_at
       if deleting:
-        err = Reply.error(RuntimeError(f"run {rid} was deleted"))
-        for other in all_cmds:
-          if other.cmd.request_id != req_id:
-            self.db.save_reply(other.cmd.request_id, err, now + REPLY_TTL)
-      if checkpoint and reply.ok:
-        self.db.save_checkpoint(checkpoint)
-      self.db.save_run(
-        replace(tr, status=status, owner=next_owner, snapshot=snapshot, deleted_at=del_at, counters=counters)
-      )
-      if dead and owner and not deleting:
-        self.db.clear_owners_on(owner[1], owner[2], owner[0], lose=True)
+        status, next_owner, snapshot, del_at = RunStatus.DELETED, None, None, now
+      else:
+        if mutated:
+          snapshot, status = None, RunStatus.LIVE
+        if dead and owner:
+          next_owner, status = None, RunStatus.LOST if status == RunStatus.LIVE else status
+        elif dead or status in (RunStatus.FRESH, RunStatus.LOST) or (not loaded and status == RunStatus.SAVED):
+          next_owner = None
+      state = replace(state, status=status, owner=next_owner, snapshot=snapshot, deleted_at=del_at)
+    clean = replace(reply, stability=None) if sample and reply.stability is not None else reply
+    state = replace(state, counters=counters)
 
-    if deleting or self.db.head_command(rid) is None:
-      self.fair_ms.pop(rid, None)
-    elif rid in self.fair_ms:
-      self.fair_ms[rid] += gpu_ms
-    for item in all_cmds:
-      self.notify(item.cmd.request_id)
-    if deleting:
-      self.record_event(Ev.RUN_DELETED, {"run": rid})
-    return True
+    def store_result():
+      self.db.remove_command(req_id, rid, deleting=deleting, sample=sample)
+      self.db.save_reply(req_id, clean, now + REPLY_TTL, sample=sample)
+      self.db.save_run(state)
 
-  def finish_sample(self, req_id: str, owner: Owner | None, reply: Reply, charge: Charge | None, attempt: int) -> bool:
-    now = time.time()
-    if (hit := self.db.pending_sample(req_id, owner, attempt)) is None:
-      return False
-    ep, item = hit
-    rid, counters = item.cmd.run, dict(ep.counters)
-    clean = replace(reply, stability=None)
     with self.db:
       gpu_ms = self.apply_charge(item.cmd, reply, charge, counters)
-      if reply.ok and reply.stability:
-        self.db.record_stability(reply.stability, now + STABILITY_TTL, STABILITY_BYTES)
-      self.db.remove_command(req_id, rid, deleting=False, sample=True)
-      self.db.save_reply(req_id, clean, now + REPLY_TTL, sample=True)
+      if sample:
+        if reply.ok and reply.stability:
+          self.db.record_stability(reply.stability, now + STABILITY_TTL, STABILITY_BYTES)
+      else:
+        store_result()
+        if deleting:
+          err = Reply.error(RuntimeError(f"run {rid} was deleted"))
+          for other in commands:
+            if other.cmd.request_id != req_id:
+              self.db.save_reply(other.cmd.request_id, err, now + REPLY_TTL)
+        if checkpoint and reply.ok:
+          self.db.save_checkpoint(checkpoint)
+        if dead and owner and not deleting:
+          self.db.clear_owners_on(owner[1], owner[2], owner[0], lose=True)
+    if sample:
+      # RAM publication follows successful billing/provenance commit, with no await in between.
+      store_result()
       self.db.trim_sample_replies(req_id, samples.SAMPLE_REPLY_BYTES)
-      self.db.save_run(replace(ep, counters=counters))
-    if not self.db.has_requests(rid, sample=True):
+    if deleting or not self.db.has_requests(rid, sample=sample):
       self.fair_ms.pop(rid, None)
     elif rid in self.fair_ms:
       self.fair_ms[rid] += gpu_ms
-    self.samples.publish(item, clean)
-    self.notify(req_id)
+    if sample:
+      self.samples.publish(item, clean)
+    for cmd in commands:
+      self.notify(cmd.cmd.request_id)
+    if deleting:
+      self.record_event(Ev.RUN_DELETED, {"run": rid})
     return True
 
   # --- scheduler execution mechanisms ---
@@ -578,12 +567,16 @@ class Controller:
         tc.cmd.request_id, tr.run.id, (wid, node.id, node.boot_id), time.time(), block, snap, ver
       )
 
-  def claim_samples(self, node: NodeConn, wid: str, block: tuple[int, ...], batch: list[Cmd], now: float) -> None:
-    owner = (wid, node.id, node.boot_id)
+  def claim_samples(
+    self, node: NodeConn, wid: str, block: tuple[int, ...], batch: list[RequestState]
+  ) -> list[RequestState]:
+    owner, now = (wid, node.id, node.boot_id), time.time()
     with self.db:
-      for cmd in batch:
-        if item := self.db.get_command(cmd.request_id, sample=True):
-          self.db.claim_command(cmd.request_id, cmd.run, owner, time.time(), block, None, item.version, sample=True)
+      return [
+        self.db.get_command(item.cmd.request_id, sample=True)
+        for item in batch
+        if self.db.claim_command(item.cmd.request_id, item.cmd.run, owner, now, block, None, item.version, sample=True)
+      ]
 
   def apply_goals(self, node: NodeConn, workers: dict[str, WorkerGoal], stage: tuple[str, ...] = ()) -> None:
     """Release omitted owners only after outstanding work and unsaved physical state are safe."""
@@ -601,21 +594,23 @@ class Controller:
   def _build_plan(self, node: NodeConn, *, ack: tuple[str, ...] = (), sweep: tuple[str, ...] | None = None) -> NodePlan:
     calls, want = [], []
     for sample in (False, True):
-      for tc in self.db.claimed_commands(node.id, node.boot_id, sample=sample):
-        rid, req_id = tc.cmd.run, tc.cmd.request_id
+      for item in self.db.claimed_commands(node.id, node.boot_id, sample=sample):
+        rid, req_id = item.cmd.run, item.cmd.request_id
         if sample:
           want.append(req_id)
         if req_id in node.active:
           continue
-        full = self.db.get_command(req_id, hydrate=True, sample=sample)
+        full = item if sample else self.db.get_command(req_id, hydrate=True)
         state = self.db.get_run(rid, sample=sample)
         if full is None or state is None:
           continue
         cmd, run = full.cmd, state.run
-        if cmd.op == Op.FORWARD_BACKWARD and full.uri:
-          cmd = replace(cmd, custom_loss=self.get_custom_loss(full.uri))
+        if cmd.op == Op.FORWARD_BACKWARD and item.uri:
+          cmd = replace(cmd, custom_loss=self.get_custom_loss(item.uri))
         calls.append(
-          Grant(tc.owner[0], run.spec, tc.gpus, cmd, None if sample else run, tc.snapshot, tc.version, tc.attempt)
+          Grant(
+            item.owner[0], run.spec, item.gpus, cmd, None if sample else run, item.snapshot, item.version, item.attempt
+          )
         )
     return NodePlan(dict(node.plan.workers), tuple(calls), tuple(want), node.plan.stage, sweep, ack)
 
@@ -644,14 +639,14 @@ class Controller:
       while (head := self.db.head_command(rid)) is not None and head.owner is None:
         op, req_id = head.cmd.op, head.cmd.request_id
         if op == Op.LOAD_WEIGHTS and self.get_checkpoint(head.uri or "") is None:
-          self.finish_train(req_id, None, Reply.error(ValueError(f"no checkpoint at {head.uri}")))
+          self.finish(req_id, None, Reply.error(ValueError(f"no checkpoint at {head.uri}")))
         elif tr.owner is None and tr.status == RunStatus.LOST and op not in (Op.CREATE_MODEL, Op.LOAD_WEIGHTS):
           rep = (
             Reply(True, "application/json", json.dumps({"type": "delete_model", "model_id": rid}).encode())
             if op == Op.DELETE_MODEL
             else Reply.error(KeyError(f"model {rid} lost its unsaved steps when its trainer stopped; call load_state"))
           )
-          self.finish_train(req_id, None, rep)
+          self.finish(req_id, None, rep)
         else:
           break
         if (tr := self.db.get_run(rid)) is None or not tr.live:
@@ -687,7 +682,7 @@ class Controller:
   def _lose_workers(self, nid: str, bid: str, wid: str | None = None) -> None:
     for tc in self.db.claimed_commands(nid, bid, wid):
       err = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {tc.cmd.op}"))
-      self.finish_train(tc.cmd.request_id, tc.owner, err, dead=True)
+      self.finish(tc.cmd.request_id, tc.owner, err, dead=True)
     with self.db:
       if wid is None:
         self.db.add_fenced(bid)
@@ -754,19 +749,25 @@ class Controller:
       is_train = d.attempt is None
       dead = d.dead or (is_train and not d.ok)
       rep = d.reply or Reply.error(RuntimeError("train failed" if is_train else "sample failed"))
-      if is_train:
-        eff = d.effect or Effect()
-        accepted = self.finish_train(
-          d.req_id, owner, rep, d.charge, mutated=eff.mutated, checkpoint=eff.checkpoint, dead=dead, loaded=eff.loaded
-        )
-      elif (d.dead or not d.ok) and d.reply is None:
+      if not is_train and (d.dead or not d.ok) and d.reply is None:
         accepted = bool(
           self.db.reclaim_samples(
             lambda it, d=d, owner=owner: (it.cmd.request_id, it.owner, it.attempt) == (d.req_id, owner, d.attempt)
           )
         )
       else:
-        accepted = self.finish_sample(d.req_id, owner, rep, d.charge, d.attempt)
+        eff = d.effect or Effect()
+        accepted = self.finish(
+          d.req_id,
+          owner,
+          rep,
+          d.charge,
+          d.attempt,
+          mutated=eff.mutated,
+          checkpoint=eff.checkpoint,
+          dead=dead,
+          loaded=eff.loaded,
+        )
       if dead and (accepted or d.worker not in rep_workers):
         self._drop_worker(node, d.worker, emit_event=(d.worker in prev_workers or d.pid is not None))
         prev_workers.discard(d.worker)
@@ -806,7 +807,7 @@ class Controller:
     if snap.want_sweep and not node.draining and now >= self.sweep_due:
       self.sweep_due, sweep = now + SWEEP_S, tuple(self.live_versions())
     plan = self._build_plan(node, ack=tuple(ack), sweep=sweep)
-    node.last_pushed = msgspec.msgpack.encode(self._build_plan(node))
+    node.last_pushed = msgspec.msgpack.encode(replace(plan, ack=(), sweep=None))
     node.push_ev.clear()
     return plan
 

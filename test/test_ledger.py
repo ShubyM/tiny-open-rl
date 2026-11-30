@@ -211,7 +211,7 @@ class TestLedger(BusTest):
     t = self.take_one()
     self.bus.delete_run(run_id)
     self.assertFalse((await self.bus.wait_for_reply(req, 0)).ok)
-    self.assertFalse(self.bus.finish_train(req, (t.worker, "n1", "b1"), ok(), mutated=True))
+    self.assertFalse(self.bus.finish(req, (t.worker, "n1", "b1"), ok(), mutated=True))
 
   async def test_sample_finish_ignores_trainer_checkpoint_effects(self):
     sid = self.new_run(role=Role.SAMPLER)
@@ -288,10 +288,10 @@ class TestLedger(BusTest):
     req = self.bus.submit_command(sid, Op.SAMPLE, b"{}", cost=100)
     t = self.take_one("n1", "b1", 1)
     self.assertFalse(
-      self.bus.finish_sample(req, ("other", "n1", "b1"), ok(replica=-1), Charge(busy_ms=99, gpu_ms=99), t.attempt)
+      self.bus.finish(req, ("other", "n1", "b1"), ok(replica=-1), Charge(busy_ms=99, gpu_ms=99), t.attempt)
     )
     results = [
-      self.bus.finish_sample(req, (t.worker, "n1", "b1"), ok(replica=i), Charge(busy_ms=40, gpu_ms=40.5 + i), t.attempt)
+      self.bus.finish(req, (t.worker, "n1", "b1"), ok(replica=i), Charge(busy_ms=40, gpu_ms=40.5 + i), t.attempt)
       for i in range(5)
     ]
     self.assertEqual(sum(results), 1)
@@ -304,7 +304,7 @@ class TestLedger(BusTest):
     with self.bus.db:
       self.bus.db.discard_sample_replies((req,))
     self.assertFalse(
-      self.bus.finish_sample(req, (t.worker, "n1", "b1"), ok(late=True), Charge(busy_ms=100, gpu_ms=100), t.attempt)
+      self.bus.finish(req, (t.worker, "n1", "b1"), ok(late=True), Charge(busy_ms=100, gpu_ms=100), t.attempt)
     )
     with self.assertRaises(RequestGoneError):
       await self.bus.wait_for_reply(req, 0)
@@ -512,21 +512,21 @@ class TestLedger(BusTest):
     def fifo_scheduler(ctrl: Controller, now: float):
       [node] = ctrl.healthy_nodes().values()
       goals = {wid: WorkerGoal(w.spec, w.gpus, tuple(sorted(w.loaded))) for wid, w in node.workers.items()}
-      if ctrl.db.claimed_commands(node.id, node.boot_id) or ctrl.db.claimed_commands(node.id, node.boot_id, sample=True):
+      if ctrl.db.claimed_commands(node.id, node.boot_id) or ctrl.db.claimed_commands(
+        node.id, node.boot_id, sample=True
+      ):
         return {node.id: goals}, {}, []
-      for tr in ctrl.db.list_runs(live_only=True):
-        if (head := ctrl.db.head_command(tr.run.id)) is not None and head.owner is None:
-          wid = ctrl.alloc_worker_id(node.id)
-          ctrl.claim_train(node, wid, (0,), tr, head)
-          goals[wid] = WorkerGoal(tr.run.spec, (0,), (tr.run.id,))
-          return {node.id: goals}, {}, []
-      for ep in ctrl.list_sampling_runs():
-        rid = ep.run.id
-        if heads := ctrl.db.sample_heads((rid,), node.staged):
-          wid = ctrl.alloc_worker_id(node.id)
-          ctrl.claim_samples(node, wid, (0,), [heads[rid].cmd], now)
-          goals[wid] = WorkerGoal(ep.run.spec, (0,))
-          return {node.id: goals}, {}, []
+      for item in (it for q in ctrl.db.scheduling_requests()[0].values() for it in q.values()):
+        tr = ctrl.db.state(item.cmd.run)
+        if item.attempt is not None and item.version is not None and item.version not in node.staged:
+          continue
+        wid = ctrl.alloc_worker_id(node.id)
+        if item.attempt is None:
+          ctrl.claim_train(node, wid, (0,), tr, item)
+        else:
+          ctrl.claim_samples(node, wid, (0,), [item])
+        goals[wid] = WorkerGoal(tr.run.spec, (0,), (tr.run.id,) if item.attempt is None else ())
+        return {node.id: goals}, {}, []
       return {node.id: goals}, {}, []
 
     ctrl = Controller(":memory:", scheduler=fifo_scheduler)
@@ -1076,9 +1076,7 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
       )
     )
     self.assertEqual(await ctrl.wait_for_reply(running.cmd.request_id, 0), ok())
-    self.assertFalse(
-      ctrl.finish_sample(unseen.cmd.request_id, (unseen.worker, "east", "east"), ok(), None, unseen.attempt)
-    )
+    self.assertFalse(ctrl.finish(unseen.cmd.request_id, (unseen.worker, "east", "east"), ok(), None, unseen.attempt))
 
     ctrl.sync(NodeSnapshot("west", "west", gpus=1))
     east = sample_calls(ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,))))
@@ -1091,13 +1089,11 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     item = ctrl.db.get_command(current.req_id, sample=True)
     self.assertEqual((item.owner, item.attempt), ((current.worker, "east", "east"), current.attempt))
     self.assertIn(current.req_id, plan.want_samples)
-    self.assertFalse(ctrl.finish_sample(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, 0))
+    self.assertFalse(ctrl.finish(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, 0))
     self.assertFalse(
-      ctrl.finish_sample(unseen.cmd.request_id, (west_claim.worker, "west", "west"), ok(), None, west_claim.attempt)
+      ctrl.finish(unseen.cmd.request_id, (west_claim.worker, "west", "west"), ok(), None, west_claim.attempt)
     )
-    self.assertTrue(
-      ctrl.finish_sample(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, current.attempt)
-    )
+    self.assertTrue(ctrl.finish(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, current.attempt))
     self.assertEqual(await ctrl.wait_for_reply(unseen.cmd.request_id, 0), ok())
 
   async def test_unstaged_old_revision_does_not_block_later_samples_in_same_run(self):

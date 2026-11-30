@@ -1,23 +1,29 @@
-"""Sampling cursor notifications over the shared request ledger."""
+"""Ephemeral storage and sampling cursor notifications for the shared run/request ledger."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 
 from tinyrl.helpers import getenv
-from tinyrl.types import Reply, RequestState
+from tinyrl.types import Reply, RequestState, RunState
 
 SAMPLE_QUEUE_BYTES = getenv("SAMPLE_QUEUE_BYTES", 256 * 2**20)
 SAMPLE_REPLY_BYTES = getenv("SAMPLE_REPLY_BYTES", 256 * 2**20)
 
 
 class SamplePool:
-  """Cursor notifications only. The request ledger owns sampling runs, queues and replies."""
+  """Authoritative sampling storage. The controller uses the same states and transitions as training."""
 
   def __init__(self) -> None:
+    self.runs: dict[str, RunState] = {}
+    self.requests: dict[str, dict[str, RequestState]] = {}
+    self.replies: OrderedDict[str, tuple[Reply, float, bool]] = OrderedDict()
+    self.dedup: dict[tuple[str, int], tuple[str, float]] = {}
+    self.queue_bytes = self.reply_bytes = self.seq = self.claim_seq = 0
     self.completions: dict[tuple[str, int], list[tuple[int, str, bool, int | None]]] = {}
     self.completion_events: dict[tuple[str, int], asyncio.Event] = {}
     self.completion_cursor = 0
@@ -68,4 +74,3 @@ class SamplePool:
       for _, rid, ok, sz in ready
     ]
     return items, cursor
-

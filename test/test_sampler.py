@@ -448,8 +448,8 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     ctrl.expire_node("a", "b1")
     [t2] = sample_calls(ctrl.sync(NodeSnapshot("b", "b2", gpus=1)))
     winner = await worker.execute(t2.cmd)
-    self.assertTrue(ctrl.finish_sample(rid, (t2.worker, "b", "b2"), winner, None, t2.attempt))
-    self.assertFalse(ctrl.finish_sample(rid, (t1.worker, "a", "b1"), early, None, t1.attempt))
+    self.assertTrue(ctrl.finish(rid, (t2.worker, "b", "b2"), winner, None, t2.attempt))
+    self.assertFalse(ctrl.finish(rid, (t1.worker, "a", "b1"), early, None, t1.attempt))
 
     reply = await ctrl.wait_for_reply(rid, 0)
     self.assertIsNone(reply.stability)

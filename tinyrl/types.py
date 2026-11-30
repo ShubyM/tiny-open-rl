@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
+from functools import cached_property
 from time import time_ns
+from typing import NamedTuple
 
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
@@ -75,14 +77,14 @@ class Run:
   gpus: int = 1
   account: str = ""
 
-  @property
+  @cached_property
   def spec(self) -> WorkerSpec:
     return WorkerSpec(
       self.role, self.base, self.rank > 0, self.exclusive, self.train_run if self.exclusive else None, self.gpus
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RunState:
   run: Run
   created: float
@@ -113,8 +115,7 @@ class Cmd:
     return f"{self.run}/{self.entry_id}"
 
 
-@dataclass(frozen=True)
-class RequestState:
+class RequestState(NamedTuple):
   cmd: Cmd
   uri: str | None = None
   owner: Owner | None = None

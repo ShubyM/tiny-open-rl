@@ -22,7 +22,7 @@ jobs:
         ruff check .
         ruff format --check .
     - name: Line count
-      run: MAX_LINE_COUNT=6000 python sz.py
+      run: MAX_LINE_COUNT=5950 python sz.py
     - name: Test
       run: TINKER_PYTHON=$(which python) python -m unittest discover -s test -t . -v
     - name: Control-plane mutation tests

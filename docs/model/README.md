@@ -17,11 +17,11 @@ Every safety and accounting rule has a boolean flag in the model; flipping any s
 | Flag | Rule | Property violated when `FALSE` |
 | --- | --- | --- |
 | `ClearAfterExit` | Release `node.on[life]` only after `park()` or child exit | `GpuExclusive` |
-| `OwnerFencesWrite` | `finish_train` and `commit_snapshot` require exact `owner == (worker, node, boot_id)` | `MemoryMatchesPos` |
+| `OwnerFencesWrite` | `finish` and `commit_snapshot` require exact `owner == (worker, node, boot_id)` | `MemoryMatchesPos` |
 | `ExactSnapOnly` | `commit_snapshot` records `snapshot` iff clean snapshot saved; mutation clears superseded `snapshot` | `MemoryMatchesPos` |
 | `ReapChecksLease` | `expire_node` clears `owner` only after lease expiry and records durable `fenced` boot IDs | `LiveOwnerKept` |
 | `SerializeRunOps` | Ownership checks and state mutations run atomically in `Controller` inside one SQLite `IMMEDIATE` transaction | `MemoryMatchesPos` |
-| `SampleSetNX` | Stateless sampler replicas complete and bill a sample once (`SamplePool.pending` checks `item.owner == owner` and `item.attempt == attempt` before durable billing and reply publication) | `SampleChargedOnce` |
+| `SampleSetNX` | Stateless sampler replicas complete and bill a sample once (`Controller.finish` checks owner and attempt before durable billing and RAM reply publication) | `SampleChargedOnce` |
 | `UseDelta` | Planner advances `lag` from `service[a] - seen[a]` (never overwriting `service`) | `ExactAccounting` |
 | `KeepNegLag` | Sleeping preserves negative debt (decaying only as active peers receive work) and zeros positive idle credit | `NoFlickerGain` |
 | `AmortizeCost` | Preemption requires `ran >= holder.cost` and `lag[waiter] - lag[holder] >= switch_cost` | `GoodputBounded` |

@@ -107,8 +107,8 @@ class FleetSim:
   def queue(self, run: str, n: int) -> None:
     sample = self.ctrl.is_sampler(run)
     with self.ctrl.db:
-      table = "ephemeral.commands" if sample else "commands"
-      self.ctrl.db.execute(f"DELETE FROM {table} WHERE run_id=?", (run,))
+      for item in self.ctrl.db.run_commands(run, sample=sample):
+        self.ctrl.db.remove_command(item.cmd.request_id, run, deleting=False, sample=sample)
     op = Op.SAMPLE if sample else Op.OPTIM_STEP
     for _ in range(n):
       self.ctrl.submit_command(run, op, b"{}")
