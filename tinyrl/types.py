@@ -113,7 +113,7 @@ class Cmd:
 
 
 @dataclass(frozen=True)
-class TrainCmd:
+class RequestState:
   cmd: Cmd
   uri: str | None = None
   owner: Owner | None = None
@@ -121,6 +121,9 @@ class TrainCmd:
   gpus: tuple[int, ...] = ()
   snapshot: str | None = None
   version: str | None = None
+  attempt: int | None = None
+  cloned_sampler_id: int = 0
+  claim_seq: int = 0
 
 
 @dataclass(frozen=True)

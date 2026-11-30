@@ -301,7 +301,8 @@ class TestLedger(BusTest):
     self.assertEqual((run["cmds"], run["tokens"]), (1, 100))
     self.assertEqual(self.service()["bob"], 40.5 + winner)
 
-    self.bus.samples.replies.pop(req, None)
+    with self.bus.db:
+      self.bus.db.discard_sample_replies((req,))
     self.assertFalse(
       self.bus.finish_sample(req, (t.worker, "n1", "b1"), ok(late=True), Charge(busy_ms=100, gpu_ms=100), t.attempt)
     )
@@ -511,7 +512,7 @@ class TestLedger(BusTest):
     def fifo_scheduler(ctrl: Controller, now: float):
       [node] = ctrl.healthy_nodes().values()
       goals = {wid: WorkerGoal(w.spec, w.gpus, tuple(sorted(w.loaded))) for wid, w in node.workers.items()}
-      if ctrl.db.claimed_commands(node.id, node.boot_id) or ctrl.samples.active_for_node(node.id, node.boot_id):
+      if ctrl.db.claimed_commands(node.id, node.boot_id) or ctrl.db.claimed_commands(node.id, node.boot_id, sample=True):
         return {node.id: goals}, {}, []
       for tr in ctrl.db.list_runs(live_only=True):
         if (head := ctrl.db.head_command(tr.run.id)) is not None and head.owner is None:
@@ -915,7 +916,7 @@ class TestClaimStorage(BusTest):
     self.bus.create_run(Run(run, "base", 8, role=Role.SAMPLER, account="a"))
     req = self.bus.submit_command(run, Op.SAMPLE, b"{}", cost=7)
     [call] = sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
-    item = self.bus.samples.endpoints[run].queue[req]
+    item = self.bus.db.get_command(req, sample=True)
     counters = dict(self.bus.samples.endpoints[run].counters)
     claim = (item.owner, item.attempt)
     reply = Reply(True, "application/json", b"{}", {"seq": ("version", 0, 8)})
@@ -933,9 +934,10 @@ class TestClaimStorage(BusTest):
       self.bus.db.execute("DROP TRIGGER fail_stability_write")
 
     self.assertIsNone(await self.bus.wait_for_reply(req, 0))
+    item = self.bus.db.get_command(req, sample=True)
     self.assertEqual((item.owner, item.attempt), claim)
     self.assertEqual(self.bus.samples.endpoints[run].counters, counters)
-    self.assertEqual(self.bus.samples.q_bytes, 2)
+    self.assertEqual(self.bus.db.sample_queue_bytes, 2)
     self.assertEqual(self.bus.samples.completion_cursor, 0)
     self.assertEqual(self.bus.db.load_accounts()[0].get("a", 0), 0)
     self.assertEqual(sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1))), (call,))
@@ -943,7 +945,7 @@ class TestClaimStorage(BusTest):
     self.assertEqual(self.bus.sync(snap).ack, (done.ack_id,))
     self.assertEqual(await self.bus.wait_for_reply(req, 0), ok())
     self.assertEqual(self.bus.samples.completion_cursor, 1)
-    self.assertEqual(self.bus.samples.q_bytes, 0)
+    self.assertEqual(self.bus.db.sample_queue_bytes, 0)
     self.assertEqual(self.bus.db.load_accounts()[0]["a"], 5)
     self.assertEqual(self.bus.get_run(run)["tokens"], 7)
     self.assertEqual(self.bus.db.read_stability({"seq"}, time.time()), reply.stability)
@@ -1085,7 +1087,7 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     self.assertLess(west_claim.attempt, current.attempt)
     stale_failure = Completion(current.req_id, current.worker, False, attempt=unseen.attempt)
     plan = ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,), done=(stale_failure,)))
-    item = ctrl.samples.endpoints["sample"].queue[current.req_id]
+    item = ctrl.db.get_command(current.req_id, sample=True)
     self.assertEqual((item.owner, item.attempt), ((current.worker, "east", "east"), current.attempt))
     self.assertIn(current.req_id, plan.want_samples)
     self.assertFalse(ctrl.finish_sample(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, 0))

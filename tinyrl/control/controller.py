@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import msgspec
 
-from tinyrl.control import pager, policy
+from tinyrl.control import pager, policy, samples
 from tinyrl.control.db import DB
 from tinyrl.control.samples import SAMPLE_QUEUE_BYTES, SAMPLE_REPLY_BYTES, SamplePool
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
@@ -32,11 +32,13 @@ from tinyrl.types import (
   NodeSnapshot,
   Op,
   Owner,
+  QueueFullError,
   Reply,
+  RequestGoneError,
+  RequestState,
   Role,
   Run,
   RunStatus,
-  TrainCmd,
   TrainingRun,
   WorkerGoal,
   WorkerSpec,
@@ -79,7 +81,7 @@ class Controller:
 
   def __init__(self, path: str | None = None, *, scheduler: Callable | None = None):
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
-    self.samples = SamplePool()
+    self.samples = SamplePool(self.db)
     self.nodes: dict[str, NodeConn] = {}
     self.fair_ms: dict[str, float] = {}
     self.made = self.event_seq = 0
@@ -145,11 +147,11 @@ class Controller:
     self, tr_map: dict[str, TrainingRun] | None = None, q_counts: dict[str, int] | None = None
   ) -> list[tuple[str, WorkerSpec, int]]:
     tr_map = {tr.run.id: tr for tr in self.db.list_runs(live_only=True)} if tr_map is None else tr_map
-    q_counts = self.db.queue_counts() if q_counts is None else q_counts
+    q_counts = self.db.queue_counts() | self.db.queue_counts(sample=True) if q_counts is None else q_counts
     out = [(self.account(r, tr_map), tr.run.spec, q_counts.get(r, 0)) for r, tr in tr_map.items()]
     for r, ep in self.samples.endpoints.items():
       if ep.live and (not ep.run.spec.train_run or ep.run.spec.train_run in tr_map):
-        out.append((self.account(r, tr_map), ep.run.spec, len(ep.queue)))
+        out.append((self.account(r, tr_map), ep.run.spec, q_counts.get(r, 0)))
     return out
 
   def advance_lag(self, capacity: dict[str, int] | None = None) -> None:
@@ -257,8 +259,8 @@ class Controller:
   def delete_run(self, run_id: str) -> None:
     now = time.time()
     if run_id in self.samples.endpoints:
-      dropped, _ = self.samples.delete(run_id, now)
-      for cid in dropped:
+      self.fair_ms.pop(run_id, None)
+      for cid in self.samples.delete(run_id, now):
         self.notify(cid)
     elif (tr := self.db.get_run(run_id)) is not None:
       cmds = self.db.run_commands(run_id)
@@ -338,67 +340,56 @@ class Controller:
       {c.version for c in self.db.list_checkpoints(now) if c.version}
       | self.db.active_stability_refs(now)
       | self.db.live_command_versions()
-      | self.samples.live_versions()
     )
     return sorted({v.partition("@")[0] for v in vers})
 
   # --- commands, replies & billing ---
 
   def seen_request(self, run_id: str, seq_id: int | None) -> str | None:
-    if seq_id is None:
-      return None
-    now = time.time()
-    if run_id in self.samples.endpoints:
-      return self.samples.seen_request(run_id, seq_id, now)
-    return self.db.seen_request(run_id, seq_id, now)
+    if seq_id is not None:
+      return self.db.seen_request(run_id, seq_id, time.time(), sample=run_id in self.samples.endpoints)
+    return None
 
   def submit_command(
     self, run_id: str, op: Op, body: bytes, seq_id=None, cost=1, uri=None, stability_refs=None, *, schedule: bool = True
   ) -> str | None:
-    now = time.time()
-    if (ep := self.samples.endpoints.get(run_id)) is not None:
-      ckpt = self.get_checkpoint(ep.run.model_path) if ep.run.model_path else None
-      missing = f"no checkpoint at {ep.run.model_path}" if (ep.run.model_path and ckpt is None) else None
-      req_id = self.samples.submit(
-        run_id,
-        body,
-        seq_id=seq_id,
-        cost=cost,
-        version=ckpt.version if ckpt else None,
-        account_of=self.account,
-        now=now,
-        session_ttl=SESSION_TTL,
-      )
-      if req_id and missing:
-        self.finish_sample(req_id, None, Reply.error(ValueError(missing)), None, 0)
-      if req_id and schedule:
-        self.schedule()
-      return req_id
-
     if existing := self.seen_request(run_id, seq_id):
       return existing
-    if (tr := self.db.get_run(run_id)) is None or not tr.live:
+    now = time.time()
+    sample = run_id in self.samples.endpoints
+    state = self.samples.endpoints.get(run_id) if sample else self.db.get_run(run_id)
+    if state is None or not state.live:
       return None
+    run = state.run
+    if sample and self.db.sample_queue_bytes + len(body) > samples.SAMPLE_QUEUE_BYTES:
+      raise QueueFullError("sampling queue memory limit reached")
     if run_id not in self.fair_ms:
-      acct, spec = self.account(run_id), tr.run.spec
-      peers = [
-        v
-        for k, v in self.fair_ms.items()
-        if (o := self.db.get_run(k)) and o.live and o.run.spec == spec and self.account(k) == acct
-      ]
-      self.fair_ms[run_id] = min(peers, default=0.0)
+      acct, spec = self.account(run_id), run.spec
+      states = self.samples.endpoints.values() if sample else self.db.list_runs(live_only=True)
+      self.fair_ms[run_id] = min(
+        (self.fair_ms[o.run.id] for o in states if o.live and o.run.id in self.fair_ms
+         and o.run.spec == spec and self.account(o.run.id) == acct), default=0.0,
+      )
+    ckpt = self.get_checkpoint(run.model_path) if sample and run.model_path else None
     with self.db:
-      req_id = self.db.insert_command(run_id, Op(op), body, cost, uri, seq_id, now + SESSION_TTL, stability_refs, now)
+      req_id = self.db.insert_command(
+        run_id, Op.SAMPLE if sample else Op(op), body, cost, uri, seq_id, now + SESSION_TTL,
+        None if sample else stability_refs, now, sample=sample, version=ckpt.version if ckpt else None,
+      )
+    if sample and run.model_path and ckpt is None:
+      self.finish_sample(req_id, None, Reply.error(ValueError(f"no checkpoint at {run.model_path}")), None, 0)
     if schedule:
       self.schedule()
     return req_id
 
   def read_reply(self, req_id: str) -> Reply | None:
     now, read_ttl, rid = time.time(), min(REPLY_TTL, READ_REPLY_TTL), req_id.partition("/")[0]
-    if self.is_sampler(rid, req_id):
-      return self.samples.read_reply(req_id, now, read_ttl)
+    sample = self.is_sampler(rid, req_id)
     with self.db:
-      return self.db.read_reply(req_id, now, read_ttl)
+      reply = self.db.read_reply(req_id, now, read_ttl, sample=sample)
+    if reply is None and sample and self.db.get_command(req_id, sample=True) is None:
+      raise RequestGoneError(f"sampling request gone: {req_id}")
+    return reply
 
   async def wait_for_reply(self, req_id: str, timeout: float) -> Reply | None:
     deadline = time.monotonic() + max(0.0, timeout)
@@ -410,48 +401,35 @@ class Controller:
     return reply
 
   def queued_and_in_flight(self, run_id: str) -> dict:
-    if run_id in self.samples.endpoints:
-      return self.samples.queued_and_in_flight(run_id)
-    if (tr := self.db.get_run(run_id)) is None or not tr.live:
+    sample = run_id in self.samples.endpoints
+    state = self.samples.endpoints.get(run_id) if sample else self.db.get_run(run_id)
+    if state is None or not state.live:
       return {"live": False}
-    now, cmds = time.time(), self.db.run_commands(run_id)
+    now, cmds = time.time(), self.db.run_commands(run_id, sample=sample)
     fly = [
-      {
-        "request_id": tc.cmd.request_id,
-        "trainer": tc.owner[0],
-        "deliveries": 1,
-        "seconds": max(0.0, now - (tc.claimed_at or now)),
-      }
-      for tc in cmds
-      if tc.owner
+      {"request_id": tc.cmd.request_id, "trainer": tc.owner[0], "deliveries": 1,
+       "seconds": max(0.0, now - (tc.claimed_at or now))}
+      for tc in cmds if tc.owner
     ]
     return {"live": True, "queued": len(cmds) - len(fly), "in_flight": fly}
 
   def queue_state(self, req_id: str) -> str:
     rid = req_id.partition("/")[0]
-    if (ep := self.samples.endpoints.get(rid)) is not None:
-      if not ep.live or req_id not in ep.queue:
-        return "active"
-      need = ep.run.spec.gpus
-    else:
-      tr = self.db.get_run(rid)
-      if tr is None or not tr.live or self.db.get_command(req_id) is None:
-        return "active"
-      need = tr.run.spec.gpus
-    return "active" if any(n.gpus >= need for n in self.healthy_nodes().values()) else "paused_capacity"
+    sample = rid in self.samples.endpoints
+    state = self.samples.endpoints.get(rid) if sample else self.db.get_run(rid)
+    if state is None or not state.live or self.db.get_command(req_id, sample=sample) is None:
+      return "active"
+    return "active" if any(n.gpus >= state.run.spec.gpus for n in self.healthy_nodes().values()) else "paused_capacity"
 
   def cancel_request(self, req_id: str) -> bool:
-    rid = req_id.partition("/")[0]
-    err = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
-    if (ep := self.samples.endpoints.get(rid)) is not None:
-      if (it := ep.queue.get(req_id)) is None:
-        return False
-      self.finish_sample(req_id, it.owner, err, None, it.attempt)
-      self.schedule()
-      return True
-    if (tc := self.db.get_command(req_id)) is None:
+    sample = req_id.partition("/")[0] in self.samples.endpoints
+    if (tc := self.db.get_command(req_id, sample=sample)) is None:
       return False
-    self.finish_train(req_id, tc.owner, err)
+    err = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
+    if sample:
+      self.finish_sample(req_id, tc.owner, err, None, tc.attempt)
+    else:
+      self.finish_train(req_id, tc.owner, err)
     self.schedule()
     return True
 
@@ -544,17 +522,21 @@ class Controller:
     if (hit := self.samples.pending(req_id, owner, attempt)) is None:
       return False
     ep, item = hit
-    counters = dict(ep.counters)
-    writes = (reply.ok and reply.stability) or (charge and charge.gpu_ms)
-    with self.db if writes else contextlib.nullcontext():
+    rid, counters = item.cmd.run, dict(ep.counters)
+    clean = replace(reply, stability=None)
+    with self.db:
       gpu_ms = self.apply_charge(item.cmd, reply, charge, counters)
       if reply.ok and reply.stability:
         self.db.record_stability(reply.stability, now + STABILITY_TTL, STABILITY_BYTES)
-    # Publish only after the durable effects commit. A failed write leaves the claim retryable.
-    self.samples.complete(req_id, owner, reply, attempt, now + REPLY_TTL)
+      self.db.remove_command(req_id, rid, deleting=False, sample=True)
+      self.db.save_reply(req_id, clean, now + REPLY_TTL, sample=True)
+      self.db.trim_sample_replies(req_id, samples.SAMPLE_REPLY_BYTES)
     ep.counters = counters
-    if gpu_ms and ep.fair_ms is not None:
-      ep.fair_ms += gpu_ms
+    if not self.db.requests("run_id=?", (rid,), sample=True, limit=1):
+      self.fair_ms.pop(rid, None)
+    elif rid in self.fair_ms:
+      self.fair_ms[rid] += gpu_ms
+    self.samples.publish(item, clean)
     self.notify(req_id)
     return True
 
@@ -567,7 +549,7 @@ class Controller:
     self.record_event(Ev.PLACED, {"proc": wid, "node": node_id})
     return wid
 
-  def claim_train(self, node: NodeConn, wid: str, block: tuple[int, ...], tr: TrainingRun, tc: TrainCmd) -> bool:
+  def claim_train(self, node: NodeConn, wid: str, block: tuple[int, ...], tr: TrainingRun, tc: RequestState) -> bool:
     op = tc.cmd.op
     ver = (
       self.checkpoint_version(tc.uri or "")
@@ -586,8 +568,10 @@ class Controller:
 
   def claim_samples(self, node: NodeConn, wid: str, block: tuple[int, ...], batch: list[Cmd], now: float) -> None:
     owner = (wid, node.id, node.boot_id)
-    for cmd in batch:
-      self.samples.claim(cmd, owner, block, now)
+    with self.db:
+      for cmd in batch:
+        if item := self.db.get_command(cmd.request_id, sample=True):
+          self.db.claim_command(cmd.request_id, cmd.run, owner, time.time(), block, None, item.version, sample=True)
 
   def apply_goals(self, node: NodeConn, workers: dict[str, WorkerGoal], stage: tuple[str, ...] = ()) -> None:
     """Release omitted owners only after outstanding work and unsaved physical state are safe."""
@@ -602,25 +586,24 @@ class Controller:
           self.db.clear_run_owner(rid, lose=True)
     node.plan = NodePlan(workers=workers, stage=stage)
 
-  def _train_calls(self, node: NodeConn) -> tuple[Grant, ...]:
-    calls = []
-    for tc in self.db.claimed_commands(node.id, node.boot_id):
-      if tc.cmd.request_id in node.active:
-        continue
-      full = self.db.get_command(tc.cmd.request_id, hydrate=True)
-      tr = self.db.get_run(tc.cmd.run)
-      if full is None or tr is None:
-        continue
-      cmd = full.cmd
-      if cmd.op == Op.FORWARD_BACKWARD and full.uri:
-        cmd = Cmd(cmd.run, cmd.entry_id, cmd.op, cmd.body, cmd.cost, cmd.stability, self.get_custom_loss(full.uri))
-      calls.append(Grant(tc.owner[0], tr.run.spec, tc.gpus, cmd, tr.run, tc.snapshot, tc.version))
-    return tuple(calls)
-
   def _build_plan(self, node: NodeConn, *, ack: tuple[str, ...] = (), sweep: tuple[str, ...] | None = None) -> NodePlan:
-    train_calls = self._train_calls(node)
-    sample_calls, want_samples = self.samples.calls_for_node(node.id, node.boot_id, node.active)
-    return NodePlan(dict(node.plan.workers), train_calls + sample_calls, want_samples, node.plan.stage, sweep, ack)
+    calls, want = [], []
+    for sample in (False, True):
+      for tc in self.db.claimed_commands(node.id, node.boot_id, sample=sample):
+        rid, req_id = tc.cmd.run, tc.cmd.request_id
+        if sample:
+          want.append(req_id)
+        if req_id in node.active:
+          continue
+        full = self.db.get_command(req_id, hydrate=True, sample=sample)
+        state = self.samples.endpoints.get(rid) if sample else self.db.get_run(rid)
+        if full is None or state is None:
+          continue
+        cmd, run = full.cmd, state.run
+        if cmd.op == Op.FORWARD_BACKWARD and full.uri:
+          cmd = replace(cmd, custom_loss=self.get_custom_loss(full.uri))
+        calls.append(Grant(tc.owner[0], run.spec, tc.gpus, cmd, None if sample else run, tc.snapshot, tc.version, tc.attempt))
+    return NodePlan(dict(node.plan.workers), tuple(calls), tuple(want), node.plan.stage, sweep, ack)
 
   def _wake_node(self, node: NodeConn) -> None:
     if not node.gpus:
@@ -855,10 +838,10 @@ class Controller:
           **({"gpus": list(gpus)} if gpus else {}),
         }
     tr_list = self.db.list_runs(live_only=True)
-    q_counts = self.db.queue_counts()
+    q_counts = self.db.queue_counts() | self.db.queue_counts(sample=True)
     home = {tr.run.id: tr.owner[0] for tr in tr_list if tr.owner and tr.owner[0] in procs}
     jobs = {tr.run.id: {"spec": asdict(tr.run.spec), "backlog": q_counts.get(tr.run.id, 0)} for tr in tr_list} | {
-      r: {"spec": asdict(ep.run.spec), "backlog": len(ep.queue)}
+      r: {"spec": asdict(ep.run.spec), "backlog": q_counts.get(r, 0)}
       for r, ep in sorted(self.samples.endpoints.items())
       if ep.live
     }

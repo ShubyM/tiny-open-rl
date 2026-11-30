@@ -105,15 +105,12 @@ class FleetSim:
     return ws[0] if ws else None
 
   def queue(self, run: str, n: int) -> None:
-    if (ep := self.ctrl.samples.endpoints.get(run)) is not None:
-      for it in ep.queue.values():
-        self.ctrl.samples.q_bytes -= len(it.cmd.body)
-      ep.queue.clear()
-      op = Op.SAMPLE
-    else:
-      with self.ctrl.db:
-        self.ctrl.db.execute("DELETE FROM commands WHERE run_id=?", (run,))
-      op = Op.OPTIM_STEP
+    sample = run in self.ctrl.samples.endpoints
+    with self.ctrl.db:
+      table = "ephemeral.commands" if sample else "commands"
+      self.ctrl.db.execute(f"DELETE FROM {table} WHERE run_id=?", (run,))
+    self.ctrl.fair_ms.pop(run, None)
+    op = Op.SAMPLE if sample else Op.OPTIM_STEP
     for _ in range(n):
       self.ctrl.submit_command(run, op, b"{}")
 
@@ -191,8 +188,9 @@ class FleetSim:
           )
           if call.attempt is not None:
             fw[call.worker] = replace(wv, gpus=call.gpus)
-            if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
-              it.owner, it.gpus = None, ()
+            if it := self.ctrl.db.get_command(call.req_id, sample=True):
+              with self.ctrl.db:
+                self.ctrl.db.reclaim_sample(it)
             continue
           loaded = {**wv.loaded, call.cmd.run: False}
           dirty = tuple(sorted(set(wv.dirty) | {call.cmd.run}))

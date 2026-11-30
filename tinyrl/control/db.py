@@ -16,12 +16,12 @@ from tinyrl.types import (
   Op,
   Owner,
   Reply,
+  RequestState,
   Role,
   Run,
   RunStatus,
   SavedSnap,
   StabSlice,
-  TrainCmd,
   TrainingRun,
   parse_uri,
 )
@@ -59,6 +59,40 @@ _CMD_COLS = "id, run_id, op, cost, uri, owner_wid, owner_node, owner_boot, claim
 _SESSION_COLS = "id, active, seen, created, project_id, display_name, finish_reason, meta, user_meta"
 
 
+def schema(sample: bool) -> str:
+  return "ephemeral" if sample else "main"
+
+
+def memory_schema() -> str:
+  # Reuse the durable request tables; only sampling's retry and cache metadata is extra.
+  ddl = [
+    line.replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ephemeral.", 1)
+    for line in SCHEMA_SQL.splitlines()
+    if line.startswith(("CREATE TABLE IF NOT EXISTS commands ", "CREATE TABLE IF NOT EXISTS replies ", "CREATE TABLE IF NOT EXISTS dedup "))
+  ]
+  return "\n".join(ddl) + """
+ALTER TABLE ephemeral.commands ADD COLUMN attempt INT NOT NULL DEFAULT 0;
+ALTER TABLE ephemeral.commands ADD COLUMN cloned_sampler_id INT NOT NULL DEFAULT 0;
+ALTER TABLE ephemeral.commands ADD COLUMN claim_seq INT NOT NULL DEFAULT 0;
+ALTER TABLE ephemeral.replies ADD COLUMN size INT NOT NULL DEFAULT 0;
+ALTER TABLE ephemeral.replies ADD COLUMN was_read INT NOT NULL DEFAULT 0;
+ALTER TABLE ephemeral.replies ADD COLUMN access INT NOT NULL DEFAULT 0;
+CREATE INDEX ephemeral.cmd_run_seq ON commands(run_id, seq);
+CREATE INDEX ephemeral.cmd_owner ON commands(owner_node, owner_boot, owner_wid, claim_seq);
+CREATE INDEX ephemeral.cmd_claim_seq ON commands(claim_seq);
+CREATE INDEX ephemeral.reply_access ON replies(access);
+CREATE INDEX ephemeral.reply_lru ON replies(was_read DESC, access);
+CREATE INDEX ephemeral.reply_expiry ON replies(expires);
+CREATE INDEX ephemeral.dedup_expiry ON dedup(expires);
+CREATE TABLE ephemeral.bytes (queued INTEGER NOT NULL, replies INTEGER NOT NULL);
+INSERT INTO ephemeral.bytes VALUES (0,0);
+CREATE TRIGGER ephemeral.command_insert AFTER INSERT ON commands BEGIN UPDATE bytes SET queued=queued+length(NEW.body); END;
+CREATE TRIGGER ephemeral.command_delete AFTER DELETE ON commands BEGIN UPDATE bytes SET queued=queued-length(OLD.body); END;
+CREATE TRIGGER ephemeral.reply_insert AFTER INSERT ON replies BEGIN UPDATE bytes SET replies=replies+NEW.size; END;
+CREATE TRIGGER ephemeral.reply_delete AFTER DELETE ON replies BEGIN UPDATE bytes SET replies=replies-OLD.size; END;
+"""
+
+
 def _user_metadata(meta: str, user_meta: str) -> dict | None:
   return {str(k): str(v) for k, v in (json.loads(user_meta or "{}") or json.loads(meta or "{}")).items()} or None
 
@@ -80,13 +114,13 @@ def _run_from_row(row: tuple) -> TrainingRun:
   return TrainingRun(run, created, RunStatus(status), owner, snap, del_at, dict(zip(COUNTERS, cnts)))
 
 
-def _cmd_from_row(row: tuple) -> TrainCmd:
-  cid, rid, op, cost, uri, ow, on, ob, at, gpus_s, snap, ver, *payload = row
+def _cmd_from_row(row: tuple) -> RequestState:
+  cid, rid, op, cost, uri, ow, on, ob, at, gpus_s, snap, ver, attempt, clone, order, *payload = row
   body, stab = payload if payload else (b"", None)
   cmd = Cmd(rid, cid.partition("/")[2], Op(op), body, cost, decode(stab) if stab else None)
   owner = (ow, on, ob) if ow is not None else None
   gpus = tuple(int(x) for x in gpus_s.split(",") if x)
-  return TrainCmd(cmd, uri, owner, at, gpus, snap, ver)
+  return RequestState(cmd, uri, owner, at, gpus, snap, ver, attempt, clone, order)
 
 
 def _ckpt_from_row(row: tuple) -> Checkpoint:
@@ -122,6 +156,9 @@ class DB:
       for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000", "auto_vacuum=INCREMENTAL"):
         self.conn.execute(f"PRAGMA {pragma}")
       self.conn.executescript(f"BEGIN IMMEDIATE; {SCHEMA_SQL} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;")
+      self.conn.execute("PRAGMA temp_store=MEMORY")
+      self.conn.execute("ATTACH DATABASE ':memory:' AS ephemeral")
+      self.conn.executescript(memory_schema())
     except BaseException:
       self.conn.close()
       raise
@@ -343,84 +380,110 @@ class DB:
 
   # --- commands ---
 
-  def seen_request(self, run_id: str, seq_id: int, now: float) -> str | None:
-    row = self.one("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run_id, seq_id, now))
+  def seen_request(self, run_id: str, seq_id: int, now: float, *, sample: bool = False) -> str | None:
+    row = self.one(
+      f"SELECT req_id FROM {schema(sample)}.dedup WHERE run_id=? AND seq_id=? AND expires>?", (run_id, seq_id, now)
+    )
     return row[0] if row else None
 
   def insert_command(
-    self,
-    run_id: str,
-    op: Op,
-    body: bytes,
-    cost: int,
-    uri: str | None,
-    seq_id: int | None,
-    exp: float,
-    refs: set[str] | None,
-    now: float,
+    self, run_id: str, op: Op, body: bytes, cost: int, uri: str | None, seq_id: int | None,
+    exp: float, refs: set[str] | None, now: float, *, sample: bool = False, version: str | None = None,
   ) -> str:
+    db = schema(sample)
     stab = self.read_stability(refs, now) if refs else None
     cur = self.execute(
-      "INSERT INTO commands (id, run_id, op, cost, uri, body, stab) VALUES ('',?,?,?,?,?,?)",
-      (run_id, str(op), cost, uri, body, encode(stab) if stab else None),
+      f"INSERT INTO {db}.commands (id, run_id, op, cost, uri, body, stab, version) VALUES ('',?,?,?,?,?,?,?)",
+      (run_id, str(op), cost, uri, body, encode(stab) if stab else None, version),
     )
     seq = cur.lastrowid
     req_id = f"{run_id}/{time.time_ns() // 1_000_000}-{seq}"
-    self.execute("UPDATE commands SET id=? WHERE seq=?", (req_id, seq))
+    self.execute(f"UPDATE {db}.commands SET id=? WHERE seq=?", (req_id, seq))
     if seq_id is not None:
-      self.execute("INSERT OR REPLACE INTO dedup VALUES (?,?,?,?)", (run_id, seq_id, req_id, exp))
+      self.execute(f"INSERT OR REPLACE INTO {db}.dedup VALUES (?,?,?,?)", (run_id, seq_id, req_id, exp))
+      if sample and seq_id >= 0:
+        self.execute("UPDATE ephemeral.commands SET cloned_sampler_id=? WHERE seq=?", (seq_id // 1_000_000_000, seq))
     return req_id
 
-  def queue_counts(self) -> dict[str, int]:
-    return dict(self.execute("SELECT run_id, COUNT(*) FROM commands GROUP BY run_id"))
+  def queue_counts(self, *, sample: bool = False) -> dict[str, int]:
+    return dict(self.execute(f"SELECT run_id, COUNT(*) FROM {schema(sample)}.commands GROUP BY run_id"))
 
-  def run_commands(self, run_id: str) -> list[TrainCmd]:
-    return [
-      _cmd_from_row(r) for r in self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE run_id=? ORDER BY seq", (run_id,))
-    ]
+  def requests(
+    self, where: str, params: tuple = (), *, sample: bool = False, hydrate: bool = False,
+    order: str = "seq", limit: int = -1,
+  ) -> list[RequestState]:
+    extra = "attempt, cloned_sampler_id, claim_seq" if sample else "NULL, 0, 0"
+    cols = f"{_CMD_COLS}, {extra}" + (", body, stab" if hydrate else "")
+    sql = f"SELECT {cols} FROM {schema(sample)}.commands WHERE {where} ORDER BY {order} LIMIT ?"
+    return [_cmd_from_row(row) for row in self.execute(sql, (*params, limit))]
 
-  def head_command(self, run_id: str) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS} FROM commands WHERE run_id=? ORDER BY seq LIMIT 1", (run_id,))
-    return _cmd_from_row(row) if row else None
+  def run_commands(self, run_id: str, *, sample: bool = False) -> list[RequestState]:
+    return self.requests("run_id=?", (run_id,), sample=sample)
 
-  def get_command(self, req_id: str, *, hydrate: bool = False) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS}{', body, stab' if hydrate else ''} FROM commands WHERE id=?", (req_id,))
-    return _cmd_from_row(row) if row else None
+  def head_command(self, run_id: str) -> RequestState | None:
+    rows = self.requests("run_id=?", (run_id,), limit=1)
+    return rows[0] if rows else None
+
+  def get_command(self, req_id: str, *, hydrate: bool = False, sample: bool = False) -> RequestState | None:
+    rows = self.requests("id=?", (req_id,), sample=sample, hydrate=hydrate, limit=1)
+    return rows[0] if rows else None
 
   def claimed_commands(
-    self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None
-  ) -> list[TrainCmd]:
+    self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None, *, sample: bool = False
+  ) -> list[RequestState]:
     where, params = _owner_filter(node_id, boot_id, wid)
-    return [
-      _cmd_from_row(r) for r in self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE {where} ORDER BY seq", params)
-    ]
+    return self.requests(where, params, sample=sample, order="claim_seq" if sample else "seq")
 
   def claim_command(
-    self,
-    req_id: str,
-    run_id: str,
-    owner: Owner,
-    at: float,
-    gpus: tuple[int, ...],
-    snapshot: str | None,
-    version: str | None,
+    self, req_id: str, run_id: str, owner: Owner, at: float, gpus: tuple[int, ...],
+    snapshot: str | None, version: str | None, *, sample: bool = False,
   ) -> bool:
-    gpus_s = ",".join(map(str, gpus))
+    db = schema(sample)
+    extra = ", claim_seq=(SELECT COALESCE(MAX(claim_seq),0)+1 FROM ephemeral.commands)" if sample else ""
     cur = self.execute(
-      "UPDATE commands SET owner_wid=?, owner_node=?, owner_boot=?, claimed_at=?, gpus=?, snapshot=?, version=? WHERE id=? AND owner_wid IS NULL",
-      (*owner, at, gpus_s, snapshot, version, req_id),
+      f"UPDATE {db}.commands SET owner_wid=?, owner_node=?, owner_boot=?, claimed_at=?, gpus=?, snapshot=?, version=?{extra} WHERE id=? AND owner_wid IS NULL",
+      (*owner, at, ",".join(map(str, gpus)), snapshot, version, req_id),
     )
-    if cur.rowcount == 0:
-      return False
-    self.execute("UPDATE training_runs SET owner_wid=?, owner_node=?, owner_boot=? WHERE id=?", (*owner, run_id))
-    return True
+    if cur.rowcount and not sample:
+      self.execute("UPDATE training_runs SET owner_wid=?, owner_node=?, owner_boot=? WHERE id=?", (*owner, run_id))
+    return bool(cur.rowcount)
 
-  def remove_command(self, req_id: str | None, run_id: str, *, deleting: bool) -> None:
+  def reclaim_sample(self, request: RequestState) -> bool:
+    return bool(self.execute(
+      "UPDATE ephemeral.commands SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, claimed_at=0, gpus='', attempt=attempt+1 WHERE id=? AND owner_wid=? AND owner_node=? AND owner_boot=? AND attempt=?",
+      (request.cmd.request_id, *request.owner, request.attempt),
+    ).rowcount)
+
+  def remove_command(self, req_id: str | None, run_id: str, *, deleting: bool, sample: bool = False) -> None:
+    db = schema(sample)
     if deleting:
-      self.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
-      self.execute("DELETE FROM checkpoints WHERE owned=1 AND run_id=?", (run_id,))
+      self.execute(f"DELETE FROM {db}.commands WHERE run_id=?", (run_id,))
+      if sample:
+        self.execute("DELETE FROM ephemeral.dedup WHERE run_id=?", (run_id,))
+      else:
+        self.execute("DELETE FROM checkpoints WHERE owned=1 AND run_id=?", (run_id,))
     elif req_id is not None:
-      self.execute("DELETE FROM commands WHERE id=?", (req_id,))
+      self.execute(f"DELETE FROM {db}.commands WHERE id=?", (req_id,))
+
+  @property
+  def sample_queue_bytes(self) -> int:
+    return self.one("SELECT queued FROM ephemeral.bytes")[0]
+
+  def trim_sample_replies(self, newest: str, budget: int) -> None:
+    while self.one("SELECT replies FROM ephemeral.bytes")[0] > budget:
+      victim = self.one(
+        "SELECT id FROM ephemeral.replies WHERE id!=? AND size>0 ORDER BY was_read DESC, access LIMIT 1", (newest,)
+      )
+      if victim is None:
+        break
+      self.execute("DELETE FROM ephemeral.replies WHERE id=?", victim)
+
+  def discard_sample_replies(self, ids) -> None:
+    self.conn.executemany("DELETE FROM ephemeral.replies WHERE id=?", ((rid,) for rid in ids))
+
+  def gc_samples(self, now: float) -> None:
+    for table in ("replies", "dedup"):
+      self.execute(f"DELETE FROM ephemeral.{table} WHERE expires<=?", (now,))
 
   def live_command_versions(self) -> set[str]:
     vers: set[str] = set()
@@ -435,7 +498,7 @@ class DB:
       "SELECT snapshot FROM training_runs WHERE status != 'deleted' AND snapshot IS NOT NULL"
     ):
       vers.add(snap)
-    return vers
+    return vers | {v for (v,) in self.execute("SELECT DISTINCT version FROM ephemeral.commands WHERE version IS NOT NULL")}
 
   # --- accounts ---
 
@@ -467,14 +530,22 @@ class DB:
 
   # --- replies, checkpoints, fencing, stability, gc ---
 
-  def save_reply(self, req_id: str, reply: Reply, expires: float) -> None:
-    self.execute("INSERT OR REPLACE INTO replies VALUES (?,?,?)", (req_id, expires, encode(reply)))
+  def save_reply(self, req_id: str, reply: Reply, expires: float, *, sample: bool = False) -> None:
+    if sample:
+      self.execute(
+        "INSERT INTO ephemeral.replies (id,expires,data,size,access) VALUES (?,?,?,?,(SELECT COALESCE(MAX(access),0)+1 FROM ephemeral.replies))",
+        (req_id, expires, encode(reply), len(reply.body)),
+      )
+    else:
+      self.execute("INSERT OR REPLACE INTO replies VALUES (?,?,?)", (req_id, expires, encode(reply)))
 
-  def read_reply(self, req_id: str, now: float, read_ttl: float) -> Reply | None:
-    row = self.one("SELECT expires, data FROM replies WHERE id=?", (req_id,))
+  def read_reply(self, req_id: str, now: float, read_ttl: float, *, sample: bool = False) -> Reply | None:
+    table = f"{schema(sample)}.replies"
+    row = self.one(f"SELECT expires, data FROM {table} WHERE id=?", (req_id,))
     if row is None or row[0] <= now:
       return None
-    self.execute("UPDATE replies SET expires=? WHERE id=?", (min(row[0], now + read_ttl), req_id))
+    extra = ", was_read=1, access=(SELECT COALESCE(MAX(access),0)+1 FROM ephemeral.replies)" if sample else ""
+    self.execute(f"UPDATE {table} SET expires=?{extra} WHERE id=?", (min(row[0], now + read_ttl), req_id))
     return decode(row[1], type=Reply)
 
   def save_checkpoint(self, c: Checkpoint) -> None:

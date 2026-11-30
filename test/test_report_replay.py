@@ -100,8 +100,8 @@ class TestSavedReportReplay(unittest.IsolatedAsyncioTestCase):
     before = self.ctrl.db.get_run("r")
     self.ctrl.create_run(Run("s", "tiny", 4, role=Role.SAMPLER))
     req = self.ctrl.submit_command("s", Op.SAMPLE, b"{}")
-    item = self.ctrl.samples.endpoints["s"].queue[req]
-    self.ctrl.samples.claim(item.cmd, ("sampler", "n", "b"), (0,), 0)
+    with self.ctrl.db:
+      self.ctrl.db.claim_command(req, "s", ("sampler", "n", "b"), 0, (0,), None, None, sample=True)
     self.ctrl.db.execute(
       "CREATE TEMP TRIGGER fail_fence AFTER DELETE ON saved_reports BEGIN SELECT RAISE(ABORT, 'fence failed'); END"
     )
@@ -113,14 +113,14 @@ class TestSavedReportReplay(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.ctrl.db.get_run("r"), before)
     self.assertFalse(self.ctrl.db.is_fenced("b"))
     self.assertEqual(self.ctrl.db.one("SELECT COUNT(*) FROM saved_reports"), (1,))
-    self.assertEqual(item.owner, ("sampler", "n", "b"))
+    self.assertEqual(self.ctrl.db.get_command(req, sample=True).owner, ("sampler", "n", "b"))
 
     self.ctrl.expire_node("n", "b")
     self.assertTrue(self.ctrl.db.is_fenced("b"))
     self.assertEqual(self.ctrl.db.live_boots(), set())
     state = self.ctrl.db.get_run("r")
     self.assertEqual((state.status, state.owner), (RunStatus.LOST, None))
-    self.assertIsNone(item.owner)
+    self.assertIsNone(self.ctrl.db.get_command(req, sample=True).owner)
 
   async def test_old_park_report_does_not_reset_a_new_quantum(self):
     self.ctrl.scheduler.on_park = pager.on_park
