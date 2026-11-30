@@ -820,14 +820,18 @@ class TestClaimStorage(BusTest):
     self.seed_checkpoint(uri, 1, version="second")
     second = self.bus.submit_command("s", Op.SAMPLE, b"{}")
     [replay] = [
-      t for t in sample_calls(self.bus.sync(NodeSnapshot("east", "boot1", gpus=1, staged=staged))) if t.cmd.request_id == first
+      t
+      for t in sample_calls(self.bus.sync(NodeSnapshot("east", "boot1", gpus=1, staged=staged)))
+      if t.cmd.request_id == first
     ]
     self.assertEqual(replay, initial)
     self.assertIn("first", self.bus.live_versions())
 
     self.bus.nodes["east"].until = 0
     [retry] = [
-      t for t in sample_calls(self.bus.sync(NodeSnapshot("west", "boot2", gpus=1, staged=staged))) if t.cmd.request_id == first
+      t
+      for t in sample_calls(self.bus.sync(NodeSnapshot("west", "boot2", gpus=1, staged=staged)))
+      if t.cmd.request_id == first
     ]
     self.assertEqual((retry.cmd.request_id, retry.version), (first, "first"))
     after = self.bus.sync(
@@ -1042,7 +1046,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.node.reconcile()
     await asyncio.sleep(0.01)
     self.assertEqual(self.model.call.await_count, 2)
-    self.assertEqual(self.node.pending_saves["w", "b"].version, "snap-b")
+    self.assertEqual(self.node.outbox["save:w:b"].version, "snap-b")
 
 
 class TestSampleFailover(unittest.IsolatedAsyncioTestCase):

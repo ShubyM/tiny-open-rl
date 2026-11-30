@@ -525,7 +525,7 @@ class TestNodeDaemon(BusTest):
     finally:
       release.set()
     await snap
-    self.assertIsNotNone(node.pending_saves["holder", a].version)
+    self.assertIsNotNone(node.outbox[f"save:holder:{a}"].version)
     self.assertEqual(overlap, [])
     await self.reply(req, node)
 
@@ -575,15 +575,14 @@ class TestNodeDaemon(BusTest):
         plan = self.bus.sync(NodeSnapshot("n1", daemon.boot_id, gpus=1))
         big = b"x" * (5 * 2**20)
         for call in sample_calls(plan):
-          daemon.done[call.req_id] = Completion(
-            call.req_id, call.worker, True, Reply(True, "application/octet-stream", big),
-            attempt=call.attempt,
+          daemon.outbox[call.req_id] = Completion(
+            call.req_id, call.worker, True, Reply(True, "application/octet-stream", big), attempt=call.attempt
           )
         async with daemon.control.connect() as ws:
           serve_task = asyncio.create_task(daemon.serve_socket(ws, 0.05, None))
           try:
             async with asyncio.timeout(5):
-              while daemon.done:
+              while daemon.outbox:
                 await asyncio.sleep(0.02)
           finally:
             serve_task.cancel()

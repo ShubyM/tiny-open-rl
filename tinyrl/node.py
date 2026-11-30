@@ -121,10 +121,8 @@ class NodeDaemon:
     self.workers: dict[str, WorkerHandle] = {}
     self.active: dict[str, tuple[Grant, asyncio.Task]] = {}
     self.maint_tasks: dict[str, asyncio.Task] = {}  # wid -> local park/save/drop/stop task
-    self.done: dict[str, Completion] = {}
-    self.pending_saves: dict[tuple[str, str], SavedSnap] = {}
+    self.outbox: dict[str, Completion | SavedSnap | float] = {}
     self.save_retry_at: dict[tuple[str, str], float] = {}
-    self.parked: dict[str, float] = {}
     self.staged: dict[str, str] = {}
     self.staging: dict[str, asyncio.Task] = {}
     self.stage_failures: dict[str, int] = {}
@@ -149,9 +147,7 @@ class NodeDaemon:
     return bool(
       self.active
       or self.maint_tasks
-      or self.done
-      or self.pending_saves
-      or self.parked
+      or self.outbox
       or self.staging
       or self.sweep_task
     )
@@ -161,7 +157,7 @@ class NodeDaemon:
 
   def _drained(self, deadline: float | None) -> bool:
     return deadline is not None and (
-      (not self.workers and not self.active and not self.maint_tasks and not self.done and not self.pending_saves)
+      (not self.workers and not self.active and not self.maint_tasks and not self.outbox)
       or time.monotonic() >= deadline
     )
 
@@ -280,7 +276,7 @@ class NodeDaemon:
           worker.loaded.pop(run_id, None)
           worker.dirty.discard(run_id)
         else:
-          self.pending_saves[wid, run_id] = SavedSnap(wid, run_id, ver)
+          self.outbox[f"save:{wid}:{run_id}"] = SavedSnap(wid, run_id, ver)
           self.save_retry_at.pop((wid, run_id), None)
     except asyncio.CancelledError:
       await asyncio.shield(self.drop_worker(wid, worker))
@@ -303,7 +299,7 @@ class NodeDaemon:
 
   async def _park_worker(self, wid: str, worker: WorkerHandle) -> None:
     try:
-      self.parked[wid] = await worker.park()
+      self.outbox[f"park:{wid}"] = await worker.park()
     except asyncio.CancelledError:
       await asyncio.shield(self.drop_worker(wid, worker))
       raise
@@ -314,7 +310,7 @@ class NodeDaemon:
     """Level-triggered local reconciliation: save dirty runs, drop unwanted runs, park idle GPUs, stop evicted workers."""
     now = time.monotonic()
     # Commit mutations before saving their state; reply frame limits can delay their acknowledgement.
-    uncommitted = {d.worker for d in self.done.values() if d.attempt is None}
+    uncommitted = {d.worker for d in self.outbox.values() if isinstance(d, Completion) and d.attempt is None}
     for wid, w in list(self.workers.items()):
       if self._worker_busy(wid) or wid in uncommitted:
         continue
@@ -329,7 +325,9 @@ class NodeDaemon:
       if clean := [r for r in unwanted if r not in w.dirty]:
         self._bg(self.maint_tasks, wid, self._drop_run(wid, w, clean[0]), on_finish=self.reconcile)
       elif ready_save := [
-        r for r in unwanted if (wid, r) not in self.pending_saves and now >= self.save_retry_at.get((wid, r), 0.0)
+        r
+        for r in unwanted
+        if f"save:{wid}:{r}" not in self.outbox and now >= self.save_retry_at.get((wid, r), 0.0)
       ]:
         self._bg(self.maint_tasks, wid, self._save_run(wid, w, ready_save[0]), on_finish=self.reconcile)
 
@@ -362,8 +360,8 @@ class NodeDaemon:
 
     done, frame_bytes = [], 0
     for sampling in (False, True):
-      for item in self.done.values():
-        if (item.attempt is not None) != sampling:
+      for item in self.outbox.values():
+        if not isinstance(item, Completion) or (item.attempt is not None) != sampling:
           continue
         sz = (len(item.reply.body) if item.reply else 0) + 512
         if done and frame_bytes + sz > DONE_FRAME_BYTES:
@@ -384,8 +382,8 @@ class NodeDaemon:
       tuple(self.staged),
       tuple(self.active),
       tuple(done),
-      tuple(self.pending_saves.values()),
-      tuple(self.parked.items()),
+      tuple(d for d in self.outbox.values() if isinstance(d, SavedSnap)),
+      tuple((key.removeprefix("park:"), d) for key, d in self.outbox.items() if isinstance(d, float)),
     )
 
   def apply(self, plan: NodePlan) -> None:
@@ -393,15 +391,9 @@ class NodeDaemon:
     if plan.reset:
       raise FencedError("controller reset node incarnation")
     for key in plan.ack:
-      if key.startswith("save:"):
-        _, wid, rid = key.split(":", 2)
-        self.pending_saves.pop((wid, rid), None)
-        if w := self.workers.get(wid):
-          w.dirty.discard(rid)
-      elif key.startswith("park:"):
-        self.parked.pop(key.removeprefix("park:"), None)
-      else:
-        self.done.pop(key, None)
+      item = self.outbox.pop(key, None)
+      if isinstance(item, SavedSnap) and (w := self.workers.get(item.worker)):
+        w.dirty.discard(item.run_id)
 
     want_samples = set(plan.want_samples)
     for rid, (call, task) in self.active.items():
@@ -416,11 +408,11 @@ class NodeDaemon:
     for call in plan.calls:
       if call.attempt is not None and call.req_id not in want_samples:
         continue
-      if call.req_id in self.active or call.req_id in self.done or call.worker in self.maint_tasks:
+      if call.req_id in self.active or call.req_id in self.outbox or call.worker in self.maint_tasks:
         continue
 
       async def run(c: Grant = call) -> None:
-        self.done[c.req_id] = await self.execute(c)
+        self.outbox[c.req_id] = await self.execute(c)
 
       self._bg(self.active, call.req_id, run(), wrap=lambda bg, c=call: (c, bg), on_finish=self.reconcile)
 
@@ -545,10 +537,8 @@ class NodeDaemon:
     for d in (
       self.active,
       self.maint_tasks,
-      self.done,
-      self.pending_saves,
+      self.outbox,
       self.save_retry_at,
-      self.parked,
       self.staging,
       self.stage_failures,
     ):
