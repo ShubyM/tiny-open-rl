@@ -1,4 +1,4 @@
-"""Controller kernel: thin coordinator over SQLite (durable runs) + SamplePool (RAM) + level-triggered `NodePlan`."""
+"""Controller over a shared durable/ephemeral SQLite ledger and level-triggered `NodePlan`."""
 
 from __future__ import annotations
 
@@ -38,8 +38,8 @@ from tinyrl.types import (
   RequestState,
   Role,
   Run,
+  RunState,
   RunStatus,
-  TrainingRun,
   WorkerGoal,
   WorkerSpec,
   WorkerView,
@@ -77,11 +77,11 @@ class NodeConn:
 
 
 class Controller:
-  """Zero RAM shadow of SQLite: durable truth lives in `db`, stateless sampling in `samples`, live links in `nodes`."""
+  """Run and request truth lives in SQLite; only live links and cursor notifications live here."""
 
   def __init__(self, path: str | None = None, *, scheduler: Callable | None = None):
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
-    self.samples = SamplePool(self.db)
+    self.samples = SamplePool()
     self.nodes: dict[str, NodeConn] = {}
     self.fair_ms: dict[str, float] = {}
     self.made = self.event_seq = 0
@@ -123,36 +123,32 @@ class Controller:
     return {nid: n for nid, n in sorted(self.nodes.items()) if n.gpus and not n.draining}
 
   def is_sampler(self, run_id: str, req_id: str = "") -> bool:
-    if run_id in self.samples.endpoints:
-      return True
-    if self.db.get_run(run_id) is not None:
-      return False
-    return req_id.startswith("samp-")
+    state = self.db.state(run_id)
+    return state.run.role == Role.SAMPLER if state else req_id.startswith("samp-")
 
-  def account(self, run_id: str, tr_map: dict[str, TrainingRun] | None = None) -> str:
-    if (ep := self.samples.endpoints.get(run_id)) is not None and ep.live:
-      if ep.run.account:
-        return ep.run.account
-      if pid := ep.run.train_run:
-        p = tr_map.get(pid) if tr_map is not None else self.db.get_run(pid)
-        if p is not None and p.live:
-          return self.account(pid, tr_map)
-      return ep.run.session or run_id
-    tr = tr_map.get(run_id) if tr_map is not None else self.db.get_run(run_id)
-    if tr is None or not tr.live:
+  def account(self, run_id: str, runs: dict[str, RunState] | None = None) -> str:
+    state = self.db.state(run_id) if runs is None else runs.get(run_id)
+    if state is None or not state.live:
       return run_id
-    return tr.run.account or tr.run.session or run_id
+    run = state.run
+    if run.account:
+      return run.account
+    if run.role == Role.SAMPLER and (pid := run.train_run):
+      parent = self.db.get_run(pid) if runs is None else runs.get(pid)
+      if parent is not None and parent.live and parent.run.role == Role.TRAINER:
+        return parent.run.account or parent.run.session or pid
+    return run.session or run_id
 
   def demand_runs(
-    self, tr_map: dict[str, TrainingRun] | None = None, q_counts: dict[str, int] | None = None
+    self, runs: dict[str, RunState] | None = None, q_counts: dict[str, int] | None = None
   ) -> list[tuple[str, WorkerSpec, int]]:
-    tr_map = {tr.run.id: tr for tr in self.db.list_runs(live_only=True)} if tr_map is None else tr_map
+    runs = self.db.runs() if runs is None else runs
     q_counts = self.db.queue_counts() | self.db.queue_counts(sample=True) if q_counts is None else q_counts
-    out = [(self.account(r, tr_map), tr.run.spec, q_counts.get(r, 0)) for r, tr in tr_map.items()]
-    for r, ep in self.samples.endpoints.items():
-      if ep.live and (not ep.run.spec.train_run or ep.run.spec.train_run in tr_map):
-        out.append((self.account(r, tr_map), ep.run.spec, q_counts.get(r, 0)))
-    return out
+    return [
+      (self.account(r, runs), state.run.spec, q_counts.get(r, 0))
+      for r, state in runs.items()
+      if not state.run.spec.train_run or state.run.spec.train_run in runs
+    ]
 
   def advance_lag(self, capacity: dict[str, int] | None = None) -> None:
     cap = {nid: n.gpus for nid, n in self.nodes.items() if n.gpus and not n.draining} if capacity is None else capacity
@@ -173,7 +169,7 @@ class Controller:
     if (sess := self.db.load_session(sid)) is None:
       return None
     tr_ids = [tr.run.id for tr in self.db.list_runs(session_id=sid)]
-    samp_ids = sorted(r for r, ep in self.samples.endpoints.items() if ep.run.session == sid)
+    samp_ids = [tr.run.id for tr in self.db.list_runs(session_id=sid, sample=True)]
     return sess | {
       "live": time.time() - sess["seen"] < LIVE_SECONDS,
       "runs": sorted([*tr_ids, *samp_ids]),
@@ -212,8 +208,8 @@ class Controller:
   def end_session(self, sid: str) -> None:
     live_tr = [tr.run.id for tr in self.db.list_runs(live_only=True, session_id=sid)]
     queued = [bool(self.submit_command(r, Op.DELETE_MODEL, b"{}")) for r in live_tr]
-    for r in sorted(r for r, ep in self.samples.endpoints.items() if ep.live and ep.run.session == sid):
-      self.delete_run(r)
+    for tr in self.db.list_runs(live_only=True, session_id=sid, sample=True):
+      self.delete_run(tr.run.id)
     with self.db:
       if any(queued):
         self.db.touch_session(sid, time.time())
@@ -222,11 +218,8 @@ class Controller:
 
   def create_run(self, run: Run) -> None:
     now = time.time()
-    if run.role == Role.SAMPLER:
-      self.samples.create(run, now)
-    else:
-      with self.db:
-        self.db.save_run(TrainingRun(run, now))
+    with self.db:
+      self.db.save_run(RunState(run, now))
     fields = ("role", "base", "rank", "exclusive", "train_run", "gpus")
     self.record_event(Ev.RUN_CREATED, {"run": run.id, **{k: getattr(run, k) for k in fields}})
     self.schedule()
@@ -235,7 +228,7 @@ class Controller:
     self, run_id: str, base_model: str, rank: int, lora: dict, uri: str, version: str, size: int, meta: dict
   ) -> Checkpoint:
     now = time.time()
-    tr = TrainingRun(Run(run_id, base_model, rank, "", None, lora), now, status=RunStatus.SAVED)
+    tr = RunState(Run(run_id, base_model, rank, "", None, lora), now, status=RunStatus.SAVED)
     ckpt = Checkpoint(uri, version, size, now, None, False, meta)
     with self.db:
       self.db.save_run(tr)
@@ -243,34 +236,36 @@ class Controller:
     return ckpt
 
   def join_sampling_session(self, run_id: str) -> int:
-    return self.samples.join(run_id)
+    with self.db:
+      return self.db.join_sampler(run_id)
 
   def get_run(self, run_id: str) -> dict | None:
-    if (ep := self.samples.info(run_id)) is not None:
-      return ep
-    if (tr := self.db.get_run(run_id)) is None:
+    if (tr := self.db.state(run_id)) is None:
       return None
     extra = ({"owner": list(tr.owner)} if tr.owner else {}) | ({"snapshot": tr.snapshot} if tr.snapshot else {})
     return {**asdict(tr.run), "created": tr.created, "status": str(tr.status), **tr.counters, **extra}
 
-  def list_training_runs(self) -> list[TrainingRun]:
+  def list_training_runs(self) -> list[RunState]:
     return sorted(self.db.list_runs(), key=lambda tr: (-tr.created, tr.run.id))
+
+  def list_sampling_runs(self) -> list[RunState]:
+    return self.db.list_runs(live_only=True, sample=True)
 
   def delete_run(self, run_id: str) -> None:
     now = time.time()
-    if run_id in self.samples.endpoints:
-      self.fair_ms.pop(run_id, None)
-      for cid in self.samples.delete(run_id, now):
-        self.notify(cid)
-    elif (tr := self.db.get_run(run_id)) is not None:
-      cmds = self.db.run_commands(run_id)
-      err = Reply.error(RuntimeError(f"run {run_id} was deleted"))
+    if (tr := self.db.state(run_id)) is not None:
+      sample = tr.run.role == Role.SAMPLER
+      cmds = self.db.run_commands(run_id, sample=sample)
       with self.db:
-        for tc in cmds:
-          self.db.save_reply(tc.cmd.request_id, err, now + REPLY_TTL)
+        if not sample:
+          err = Reply.error(RuntimeError(f"run {run_id} was deleted"))
+          for tc in cmds:
+            self.db.save_reply(tc.cmd.request_id, err, now + REPLY_TTL)
         self.db.save_run(replace(tr, status=RunStatus.DELETED, owner=None, snapshot=None, deleted_at=now))
-        self.db.remove_command(None, run_id, deleting=True)
+        self.db.remove_command(None, run_id, deleting=True, sample=sample)
       self.fair_ms.pop(run_id, None)
+      if sample:
+        self.samples.prune(lambda r: r != run_id)
       for tc in cmds:
         self.notify(tc.cmd.request_id)
     self.record_event(Ev.RUN_DELETED, {"run": run_id})
@@ -326,7 +321,7 @@ class Controller:
     copied = Checkpoint(dest_uri, src.version, src.size, now, now + ttl_seconds if ttl_seconds else None, False, meta)
     with self.db:
       if self.db.get_run(dest_run_id) is None:
-        self.db.save_run(TrainingRun(Run(dest_run_id, base, rank, session_id or ""), now, status=RunStatus.SAVED))
+        self.db.save_run(RunState(Run(dest_run_id, base, rank, session_id or ""), now, status=RunStatus.SAVED))
       self.db.save_checkpoint(copied)
     return dest_uri
 
@@ -347,7 +342,7 @@ class Controller:
 
   def seen_request(self, run_id: str, seq_id: int | None) -> str | None:
     if seq_id is not None:
-      return self.db.seen_request(run_id, seq_id, time.time(), sample=run_id in self.samples.endpoints)
+      return self.db.seen_request(run_id, seq_id, time.time(), sample=self.is_sampler(run_id))
     return None
 
   def submit_command(
@@ -356,25 +351,38 @@ class Controller:
     if existing := self.seen_request(run_id, seq_id):
       return existing
     now = time.time()
-    sample = run_id in self.samples.endpoints
-    state = self.samples.endpoints.get(run_id) if sample else self.db.get_run(run_id)
+    state = self.db.state(run_id)
     if state is None or not state.live:
       return None
     run = state.run
+    sample = run.role == Role.SAMPLER
     if sample and self.db.sample_queue_bytes + len(body) > samples.SAMPLE_QUEUE_BYTES:
       raise QueueFullError("sampling queue memory limit reached")
     if run_id not in self.fair_ms:
       acct, spec = self.account(run_id), run.spec
-      states = self.samples.endpoints.values() if sample else self.db.list_runs(live_only=True)
+      states = self.db.list_runs(live_only=True, sample=sample)
       self.fair_ms[run_id] = min(
-        (self.fair_ms[o.run.id] for o in states if o.live and o.run.id in self.fair_ms
-         and o.run.spec == spec and self.account(o.run.id) == acct), default=0.0,
+        (
+          self.fair_ms[o.run.id]
+          for o in states
+          if o.live and o.run.id in self.fair_ms and o.run.spec == spec and self.account(o.run.id) == acct
+        ),
+        default=0.0,
       )
     ckpt = self.get_checkpoint(run.model_path) if sample and run.model_path else None
     with self.db:
       req_id = self.db.insert_command(
-        run_id, Op.SAMPLE if sample else Op(op), body, cost, uri, seq_id, now + SESSION_TTL,
-        None if sample else stability_refs, now, sample=sample, version=ckpt.version if ckpt else None,
+        run_id,
+        Op.SAMPLE if sample else Op(op),
+        body,
+        cost,
+        uri,
+        seq_id,
+        now + SESSION_TTL,
+        None if sample else stability_refs,
+        now,
+        sample=sample,
+        version=ckpt.version if ckpt else None,
       )
     if sample and run.model_path and ckpt is None:
       self.finish_sample(req_id, None, Reply.error(ValueError(f"no checkpoint at {run.model_path}")), None, 0)
@@ -401,28 +409,32 @@ class Controller:
     return reply
 
   def queued_and_in_flight(self, run_id: str) -> dict:
-    sample = run_id in self.samples.endpoints
-    state = self.samples.endpoints.get(run_id) if sample else self.db.get_run(run_id)
+    state = self.db.state(run_id)
     if state is None or not state.live:
       return {"live": False}
+    sample = state.run.role == Role.SAMPLER
     now, cmds = time.time(), self.db.run_commands(run_id, sample=sample)
     fly = [
-      {"request_id": tc.cmd.request_id, "trainer": tc.owner[0], "deliveries": 1,
-       "seconds": max(0.0, now - (tc.claimed_at or now))}
-      for tc in cmds if tc.owner
+      {
+        "request_id": tc.cmd.request_id,
+        "trainer": tc.owner[0],
+        "deliveries": 1,
+        "seconds": max(0.0, now - (tc.claimed_at or now)),
+      }
+      for tc in cmds
+      if tc.owner
     ]
     return {"live": True, "queued": len(cmds) - len(fly), "in_flight": fly}
 
   def queue_state(self, req_id: str) -> str:
     rid = req_id.partition("/")[0]
-    sample = rid in self.samples.endpoints
-    state = self.samples.endpoints.get(rid) if sample else self.db.get_run(rid)
-    if state is None or not state.live or self.db.get_command(req_id, sample=sample) is None:
+    state = self.db.state(rid)
+    if state is None or not state.live or self.db.get_command(req_id, sample=state.run.role == Role.SAMPLER) is None:
       return "active"
     return "active" if any(n.gpus >= state.run.spec.gpus for n in self.healthy_nodes().values()) else "paused_capacity"
 
   def cancel_request(self, req_id: str) -> bool:
-    sample = req_id.partition("/")[0] in self.samples.endpoints
+    sample = self.is_sampler(req_id.partition("/")[0], req_id)
     if (tc := self.db.get_command(req_id, sample=sample)) is None:
       return False
     err = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
@@ -441,9 +453,9 @@ class Controller:
     timeout: float = 30.0,
     retrieved_request_ids: Iterable[str] = (),
   ) -> tuple[list[dict], int]:
-    return await self.samples.retrieve_futures(
-      sampling_session_id, cloned_sampler_id, prev_cursor, timeout, retrieved_request_ids
-    )
+    with self.db:
+      self.db.discard_sample_replies(retrieved_request_ids)
+    return await self.samples.retrieve_futures(sampling_session_id, cloned_sampler_id, prev_cursor, timeout)
 
   def apply_charge(self, cmd: Cmd, reply: Reply, charge: Charge | None, counters: dict) -> float:
     counters["failed"] += int(not reply.ok)
@@ -519,7 +531,7 @@ class Controller:
 
   def finish_sample(self, req_id: str, owner: Owner | None, reply: Reply, charge: Charge | None, attempt: int) -> bool:
     now = time.time()
-    if (hit := self.samples.pending(req_id, owner, attempt)) is None:
+    if (hit := self.db.pending_sample(req_id, owner, attempt)) is None:
       return False
     ep, item = hit
     rid, counters = item.cmd.run, dict(ep.counters)
@@ -531,8 +543,8 @@ class Controller:
       self.db.remove_command(req_id, rid, deleting=False, sample=True)
       self.db.save_reply(req_id, clean, now + REPLY_TTL, sample=True)
       self.db.trim_sample_replies(req_id, samples.SAMPLE_REPLY_BYTES)
-    ep.counters = counters
-    if not self.db.requests("run_id=?", (rid,), sample=True, limit=1):
+      self.db.save_run(replace(ep, counters=counters))
+    if not self.db.has_requests(rid, sample=True):
       self.fair_ms.pop(rid, None)
     elif rid in self.fair_ms:
       self.fair_ms[rid] += gpu_ms
@@ -549,7 +561,7 @@ class Controller:
     self.record_event(Ev.PLACED, {"proc": wid, "node": node_id})
     return wid
 
-  def claim_train(self, node: NodeConn, wid: str, block: tuple[int, ...], tr: TrainingRun, tc: RequestState) -> bool:
+  def claim_train(self, node: NodeConn, wid: str, block: tuple[int, ...], tr: RunState, tc: RequestState) -> bool:
     op = tc.cmd.op
     ver = (
       self.checkpoint_version(tc.uri or "")
@@ -596,13 +608,15 @@ class Controller:
         if req_id in node.active:
           continue
         full = self.db.get_command(req_id, hydrate=True, sample=sample)
-        state = self.samples.endpoints.get(rid) if sample else self.db.get_run(rid)
+        state = self.db.get_run(rid, sample=sample)
         if full is None or state is None:
           continue
         cmd, run = full.cmd, state.run
         if cmd.op == Op.FORWARD_BACKWARD and full.uri:
           cmd = replace(cmd, custom_loss=self.get_custom_loss(full.uri))
-        calls.append(Grant(tc.owner[0], run.spec, tc.gpus, cmd, None if sample else run, tc.snapshot, tc.version, tc.attempt))
+        calls.append(
+          Grant(tc.owner[0], run.spec, tc.gpus, cmd, None if sample else run, tc.snapshot, tc.version, tc.attempt)
+        )
     return NodePlan(dict(node.plan.workers), tuple(calls), tuple(want), node.plan.stage, sweep, ack)
 
   def _wake_node(self, node: NodeConn) -> None:
@@ -678,7 +692,7 @@ class Controller:
       if wid is None:
         self.db.add_fenced(bid)
       self.db.clear_owners_on(nid, bid, wid, lose=True)
-    self.samples.reclaim(lambda it: it.owner[1:] == (nid, bid) and (wid is None or it.owner[0] == wid))
+    self.db.reclaim_samples(lambda it: it.owner[1:] == (nid, bid) and (wid is None or it.owner[0] == wid))
 
   def expire_nodes(self) -> bool:
     now = time.monotonic()
@@ -747,7 +761,7 @@ class Controller:
         )
       elif (d.dead or not d.ok) and d.reply is None:
         accepted = bool(
-          self.samples.reclaim(
+          self.db.reclaim_samples(
             lambda it, d=d, owner=owner: (it.cmd.request_id, it.owner, it.attempt) == (d.req_id, owner, d.attempt)
           )
         )
@@ -779,7 +793,7 @@ class Controller:
       self._drop_worker(node, wid, emit_event=True)
 
     if not was_up or snap.draining or lost_stage:
-      self.samples.reclaim(
+      self.db.reclaim_samples(
         lambda it: (
           it.owner[1:] == (node.id, node.boot_id)
           and it.cmd.request_id not in node.active
@@ -806,15 +820,15 @@ class Controller:
     if mono >= self.gc_due:
       with self.db:
         self.db.gc(now, SESSION_TTL)
-      live_s = self.db.session_ids()
-      self.samples.gc(now, SESSION_TTL, live_s)
+        self.db.gc_samples(now, now - SESSION_TTL)
+      self.samples.prune({r.run.id for r in self.list_sampling_runs()}.__contains__)
       self.db.vacuum(256)
       self.gc_due = mono + GC_S
     if changed or (self.next_wake is not None and mono >= self.next_wake):
       self.schedule()
 
   def workers_of(self, run_id: str) -> list[str]:
-    if (ep := self.samples.endpoints.get(run_id)) is not None:
+    if (ep := self.db.get_run(run_id, sample=True)) is not None:
       if not ep.live:
         return []
       return sorted(
@@ -840,10 +854,9 @@ class Controller:
     tr_list = self.db.list_runs(live_only=True)
     q_counts = self.db.queue_counts() | self.db.queue_counts(sample=True)
     home = {tr.run.id: tr.owner[0] for tr in tr_list if tr.owner and tr.owner[0] in procs}
-    jobs = {tr.run.id: {"spec": asdict(tr.run.spec), "backlog": q_counts.get(tr.run.id, 0)} for tr in tr_list} | {
-      r: {"spec": asdict(ep.run.spec), "backlog": q_counts.get(r, 0)}
-      for r, ep in sorted(self.samples.endpoints.items())
-      if ep.live
+    jobs = {
+      tr.run.id: {"spec": asdict(tr.run.spec), "backlog": q_counts.get(tr.run.id, 0)}
+      for tr in tr_list + self.list_sampling_runs()
     }
     service, lag, seen, weights = self.db.load_accounts()
     state = {

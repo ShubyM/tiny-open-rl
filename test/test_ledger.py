@@ -520,8 +520,9 @@ class TestLedger(BusTest):
           ctrl.claim_train(node, wid, (0,), tr, head)
           goals[wid] = WorkerGoal(tr.run.spec, (0,), (tr.run.id,))
           return {node.id: goals}, {}, []
-      for rid, ep in ctrl.samples.endpoints.items():
-        if ep.live and (heads := ctrl.samples.heads(ep.run.spec, node.staged)):
+      for ep in ctrl.list_sampling_runs():
+        rid = ep.run.id
+        if heads := ctrl.db.sample_heads((rid,), node.staged):
           wid = ctrl.alloc_worker_id(node.id)
           ctrl.claim_samples(node, wid, (0,), [heads[rid].cmd], now)
           goals[wid] = WorkerGoal(ep.run.spec, (0,))
@@ -917,7 +918,7 @@ class TestClaimStorage(BusTest):
     req = self.bus.submit_command(run, Op.SAMPLE, b"{}", cost=7)
     [call] = sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     item = self.bus.db.get_command(req, sample=True)
-    counters = dict(self.bus.samples.endpoints[run].counters)
+    counters = dict(self.bus.db.get_run(run, sample=True).counters)
     claim = (item.owner, item.attempt)
     reply = Reply(True, "application/json", b"{}", {"seq": ("version", 0, 8)})
     done = Completion(req, call.worker, True, reply, Charge(busy_ms=3, gpu_ms=5), attempt=call.attempt)
@@ -936,7 +937,7 @@ class TestClaimStorage(BusTest):
     self.assertIsNone(await self.bus.wait_for_reply(req, 0))
     item = self.bus.db.get_command(req, sample=True)
     self.assertEqual((item.owner, item.attempt), claim)
-    self.assertEqual(self.bus.samples.endpoints[run].counters, counters)
+    self.assertEqual(self.bus.db.get_run(run, sample=True).counters, counters)
     self.assertEqual(self.bus.db.sample_queue_bytes, 2)
     self.assertEqual(self.bus.samples.completion_cursor, 0)
     self.assertEqual(self.bus.db.load_accounts()[0].get("a", 0), 0)

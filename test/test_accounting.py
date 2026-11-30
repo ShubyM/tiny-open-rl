@@ -26,7 +26,7 @@ class TestAccounting(BusTest):
     self.addAsyncCleanup(node.aclose)
     await node.bind("worker", *runs)
     spec = (
-      self.bus.samples.endpoints[runs[0]].run.spec if role == Role.SAMPLER else self.bus.db.get_run(runs[0]).run.spec
+      self.bus.db.get_run(runs[0], sample=role == Role.SAMPLER).run.spec
     )
     return node, spec
 
@@ -78,7 +78,9 @@ class TestAccounting(BusTest):
     now, uri = 0, "tinker://trainer/sampler_weights/shared"
     self.seed_checkpoint(uri, 100, version="version")
     for run in ("a1", "a2"):
-      self.bus.samples.endpoints[run].run = replace(self.bus.samples.endpoints[run].run, model_path=uri)
+      state = self.bus.db.get_run(run, sample=True)
+      with self.bus.db:
+        self.bus.db.save_run(replace(state, run=replace(state.run, model_path=uri)))
     cache_dir = tempfile.TemporaryDirectory()
     self.addCleanup(cache_dir.cleanup)
     node.store.local_folder = Mock(return_value=(cache_dir.name, "version"))

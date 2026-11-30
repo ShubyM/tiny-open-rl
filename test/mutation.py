@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTROLLER = "tinyrl/control/controller.py"
-SAMPLES = "tinyrl/control/samples.py"
+SAMPLES = "tinyrl/control/db.py"
 LEDGER = CONTROLLER
 POLICY = "tinyrl/control/policy.py"
 ACCOUNTING = "tinyrl/workers/accounting.py"
@@ -38,7 +38,7 @@ CASES = [
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "apply_charge", "if charge.gpu_ms:", "if reply.ok and charge.gpu_ms:", BILLING),
   (CONTROLLER, "sync", "if self.db.is_fenced(snap.boot_id):", "if False:", CLAIM),
-  (SAMPLES, "pending", "item.owner != owner or item.attempt != attempt", "item.attempt != attempt", DEDUP),
+  (SAMPLES, "pending_sample", "item.owner != owner or item.attempt != attempt", "item.attempt != attempt", DEDUP),
   (LEDGER, "finish_train", "if mutated:", "if reply.ok and mutated:", RECOVERY),
 ]
 

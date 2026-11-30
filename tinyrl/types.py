@@ -83,7 +83,7 @@ class Run:
 
 
 @dataclass(frozen=True)
-class TrainingRun:
+class RunState:
   run: Run
   created: float
   status: RunStatus = RunStatus.FRESH
@@ -91,6 +91,7 @@ class TrainingRun:
   snapshot: str | None = None
   deleted_at: float = 0.0
   counters: dict[str, int] = field(default_factory=lambda: dict.fromkeys(COUNTERS, 0))
+  clients: int = 0
 
   @property
   def live(self) -> bool:

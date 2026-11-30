@@ -896,7 +896,7 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
     lines: list[str] = []
     entries = [
       (tr.run.id, tr.owner[0] if tr.owner else None, tr.counters) for tr in ctrl.list_training_runs() if tr.live
-    ] + [(rid, sampler_worker.get(ep.run.spec), ep.counters) for rid, ep in ctrl.samples.endpoints.items() if ep.live]
+    ] + [(ep.run.id, sampler_worker.get(ep.run.spec), ep.counters) for ep in ctrl.list_sampling_runs()]
     for run_id, wid, counters in sorted(entries):
       if wid:
         for key in COUNTERS:

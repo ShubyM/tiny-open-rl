@@ -105,11 +105,10 @@ class FleetSim:
     return ws[0] if ws else None
 
   def queue(self, run: str, n: int) -> None:
-    sample = run in self.ctrl.samples.endpoints
+    sample = self.ctrl.is_sampler(run)
     with self.ctrl.db:
       table = "ephemeral.commands" if sample else "commands"
       self.ctrl.db.execute(f"DELETE FROM {table} WHERE run_id=?", (run,))
-    self.ctrl.fair_ms.pop(run, None)
     op = Op.SAMPLE if sample else Op.OPTIM_STEP
     for _ in range(n):
       self.ctrl.submit_command(run, op, b"{}")
@@ -140,11 +139,11 @@ class FleetSim:
 
   def live_runs(self) -> list[str]:
     return [tr.run.id for tr in self.ctrl.db.list_runs(live_only=True)] + [
-      r for r, ep in self.ctrl.samples.endpoints.items() if ep.live
+      ep.run.id for ep in self.ctrl.list_sampling_runs()
     ]
 
   def is_live(self, name: str) -> bool:
-    if (ep := self.ctrl.samples.endpoints.get(name)) is not None:
+    if (ep := self.ctrl.db.get_run(name, sample=True)) is not None:
       return ep.live
     tr = self.ctrl.db.get_run(name)
     return bool(tr and tr.live)
