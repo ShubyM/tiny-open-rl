@@ -13,6 +13,7 @@ from tinyrl.helpers import getenv
 from tinyrl.types import (
   COUNTERS,
   Cmd,
+  Grant,
   Op,
   Owner,
   QueueFullError,
@@ -20,7 +21,6 @@ from tinyrl.types import (
   RequestGoneError,
   Run,
   RunStatus,
-  SampleCall,
   WorkerSpec,
 )
 
@@ -151,13 +151,13 @@ class SamplePool:
 
   def calls_for_node(
     self, node_id: str, boot_id: str, active_ids: set[str]
-  ) -> tuple[tuple[SampleCall, ...], tuple[str, ...]]:
+  ) -> tuple[tuple[Grant, ...], tuple[str, ...]]:
     calls, want = [], []
     for ep, it in self.active_for_node(node_id, boot_id):
       rid = it.cmd.request_id
       want.append(rid)
       if rid not in active_ids:
-        calls.append(SampleCall(rid, it.owner[0], ep.run.spec, it.gpus, it.cmd, it.version, it.attempt))
+        calls.append(Grant(it.owner[0], ep.run.spec, it.gpus, it.cmd, version=it.version, attempt=it.attempt))
     return tuple(calls), tuple(want)
 
   def worker_items(self, owner: Owner) -> list[tuple[SampleEndpoint, SampleItem]]:

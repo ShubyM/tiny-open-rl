@@ -18,16 +18,14 @@ from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, span
 from tinyrl.storage.store import Store
 from tinyrl.types import (
   Charge,
+  Completion,
   FencedError,
+  Grant,
   NodePlan,
   NodeSnapshot,
   Reply,
   Role,
-  SampleCall,
-  SampleDone,
   SavedSnap,
-  TrainCall,
-  TrainDone,
   WorkerSpec,
   WorkerView,
 )
@@ -121,9 +119,9 @@ class NodeDaemon:
     self.gpu_mib = gpu_memory_mib() if gpu_mib is None else gpu_mib
 
     self.workers: dict[str, WorkerHandle] = {}
-    self.active: dict[str, tuple[TrainCall | SampleCall, asyncio.Task]] = {}
+    self.active: dict[str, tuple[Grant, asyncio.Task]] = {}
     self.maint_tasks: dict[str, asyncio.Task] = {}  # wid -> local park/save/drop/stop task
-    self.done: dict[str, TrainDone | SampleDone] = {}
+    self.done: dict[str, Completion] = {}
     self.pending_saves: dict[tuple[str, str], SavedSnap] = {}
     self.save_retry_at: dict[tuple[str, str], float] = {}
     self.parked: dict[str, float] = {}
@@ -210,61 +208,53 @@ class NodeDaemon:
     if any(o is not worker and not set(o.resident).isdisjoint(gpus) for o in self.workers.values()):
       raise RuntimeError(f"GPU collision on {gpus}")
 
-  async def execute_train(self, call: TrainCall) -> TrainDone:
+  async def execute(self, call: Grant) -> Completion:
     worker = None
+    train = call.attempt is None
     try:
       worker = self._get_or_spawn(call.worker, call.spec, call.gpus)
-      with span("node.train"):
+      with span("node.train" if train else "node.sample"):
         self._check_gpu_free(worker, call.gpus)
         resume_s, charge = await worker.ensure_gpu(call.gpus), Charge()
-        async with worker.lock:
-          reply, effect = await worker.wave.run(
-            worker.model.call("execute", call.cmd, call.run, call.snapshot, call.version), charge
-          )
-          worker.loaded.pop(call.cmd.run, None)
-          if effect.loaded:
-            worker.loaded[call.cmd.run] = effect.open_grad
-            if effect.mutated:
-              worker.dirty.add(call.cmd.run)
-          else:
-            worker.dirty.discard(call.cmd.run)
-          if DEBUG:
-            print(f"{worker.id} {call.req_id} {call.cmd.op:24s} {charge.busy_ms:9d} ms")
-          return TrainDone(call.req_id, call.worker, True, reply, charge, effect, resume_s, False, worker.pid())
+        effect = None
+        if train:
+          assert call.run is not None
+          async with worker.lock:
+            reply, effect = await worker.wave.run(
+              worker.model.call("execute", call.cmd, call.run, call.snapshot, call.version), charge
+            )
+            worker.loaded.pop(call.cmd.run, None)
+            if effect.loaded:
+              worker.loaded[call.cmd.run] = effect.open_grad
+              if effect.mutated:
+                worker.dirty.add(call.cmd.run)
+            else:
+              worker.dirty.discard(call.cmd.run)
+            if DEBUG:
+              print(f"{worker.id} {call.req_id} {call.cmd.op:24s} {charge.busy_ms:9d} ms")
+        else:
+          checkpoint = None
+          if call.version:
+            try:
+              checkpoint = (await self.stage_version(call.version), call.version.partition("@")[0])
+            except Exception:
+              self.staged.pop(call.version, None)
+              return Completion(call.req_id, call.worker, False, pid=worker.pid(), attempt=call.attempt)
+          reply = await worker.model.execute(call.cmd, checkpoint, wave=worker.wave, charge=charge)
+          if not reply.ok and worker.exited():
+            await self.drop_worker(call.worker, worker)
+            return Completion(call.req_id, call.worker, False, reply, charge, dead=True, attempt=call.attempt)
+        return Completion(
+          call.req_id, call.worker, True, reply, charge, effect, resume_s, pid=worker.pid(), attempt=call.attempt
+        )
     except asyncio.CancelledError:
-      if worker is not None:
+      if train and worker is not None:
         await asyncio.shield(self.drop_worker(call.worker, worker))
       raise
     except Exception as exc:
       if worker is not None:
         await self.drop_worker(call.worker, worker)
-      return TrainDone(call.req_id, call.worker, False, Reply.error(exc), dead=True)
-
-  async def execute_sample(self, call: SampleCall) -> SampleDone:
-    worker = None
-    try:
-      worker = self._get_or_spawn(call.worker, call.spec, call.gpus)
-      with span("node.sample"):
-        self._check_gpu_free(worker, call.gpus)
-        resume_s, charge = await worker.ensure_gpu(call.gpus), Charge()
-        checkpoint = None
-        if call.version:
-          try:
-            checkpoint = (await self.stage_version(call.version), call.version.partition("@")[0])
-          except Exception:
-            self.staged.pop(call.version, None)
-            return SampleDone(call.req_id, call.worker, call.attempt, False, None, dead=False, pid=worker.pid())
-        reply = await worker.model.execute(call.cmd, checkpoint, wave=worker.wave, charge=charge)
-        if not reply.ok and worker.exited():
-          await self.drop_worker(call.worker, worker)
-          return SampleDone(call.req_id, call.worker, call.attempt, False, reply, charge, dead=True)
-        return SampleDone(call.req_id, call.worker, call.attempt, True, reply, charge, resume_s, False, worker.pid())
-    except asyncio.CancelledError:
-      raise
-    except Exception as exc:
-      if worker is not None:
-        await self.drop_worker(call.worker, worker)
-      return SampleDone(call.req_id, call.worker, call.attempt, False, Reply.error(exc), dead=True)
+      return Completion(call.req_id, call.worker, False, Reply.error(exc), dead=True, attempt=call.attempt)
 
   def _bg(self, registry: dict, key, coro, *, wrap=None, on_finish=None) -> None:
     async def runner() -> None:
@@ -324,7 +314,7 @@ class NodeDaemon:
     """Level-triggered local reconciliation: save dirty runs, drop unwanted runs, park idle GPUs, stop evicted workers."""
     now = time.monotonic()
     # Commit mutations before saving their state; reply frame limits can delay their acknowledgement.
-    uncommitted = {d.worker for d in self.done.values() if isinstance(d, TrainDone)}
+    uncommitted = {d.worker for d in self.done.values() if d.attempt is None}
     for wid, w in list(self.workers.items()):
       if self._worker_busy(wid) or wid in uncommitted:
         continue
@@ -371,9 +361,9 @@ class NodeDaemon:
       self.swept = time.time()
 
     done, frame_bytes = [], 0
-    for kind in (TrainDone, SampleDone):
+    for sampling in (False, True):
       for item in self.done.values():
-        if not isinstance(item, kind):
+        if (item.attempt is not None) != sampling:
           continue
         sz = (len(item.reply.body) if item.reply else 0) + 512
         if done and frame_bytes + sz > DONE_FRAME_BYTES:
@@ -393,8 +383,7 @@ class NodeDaemon:
       tuple(w.view() for w in self.workers.values()),
       tuple(self.staged),
       tuple(self.active),
-      tuple(d for d in done if isinstance(d, TrainDone)),
-      tuple(d for d in done if isinstance(d, SampleDone)),
+      tuple(done),
       tuple(self.pending_saves.values()),
       tuple(self.parked.items()),
     )
@@ -416,7 +405,7 @@ class NodeDaemon:
 
     want_samples = set(plan.want_samples)
     for rid, (call, task) in self.active.items():
-      if isinstance(call, SampleCall) and rid not in want_samples:
+      if call.attempt is not None and rid not in want_samples:
         task.cancel()
     for version in plan.stage:
       if version not in self.staged and version not in self.staging:
@@ -424,15 +413,14 @@ class NodeDaemon:
     if plan.sweep is not None and self.sweep_task is None:
       self.sweep_task = asyncio.create_task(self._sweep(set(plan.sweep)))
 
-    for call in (*plan.train, *plan.sample):
-      if isinstance(call, SampleCall) and call.req_id not in want_samples:
+    for call in plan.calls:
+      if call.attempt is not None and call.req_id not in want_samples:
         continue
       if call.req_id in self.active or call.req_id in self.done or call.worker in self.maint_tasks:
         continue
 
-      async def run(c: TrainCall | SampleCall = call) -> None:
-        execute = self.execute_train if isinstance(c, TrainCall) else self.execute_sample
-        self.done[c.req_id] = await execute(c)
+      async def run(c: Grant = call) -> None:
+        self.done[c.req_id] = await self.execute(c)
 
       self._bg(self.active, call.req_id, run(), wrap=lambda bg, c=call: (c, bg), on_finish=self.reconcile)
 

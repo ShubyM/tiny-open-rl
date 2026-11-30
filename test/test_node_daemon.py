@@ -12,13 +12,13 @@ from unittest.mock import AsyncMock, Mock, patch
 import torch
 
 from test.execution import TestNode
-from test.helpers import BusTest, new_id, serve_control, tiny
+from test.helpers import BusTest, new_id, sample_calls, serve_control, tiny
 from test.test_api import proto_body
 from test.test_process import require_unix
 from test.test_sampler import JOB
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Checkpoint, NodeSnapshot, Op, Reply, Role, Run, RunStatus, SampleDone, WorkerSpec, WorkerView
+from tinyrl.types import Checkpoint, Completion, NodeSnapshot, Op, Reply, Role, Run, RunStatus, WorkerSpec, WorkerView
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
 
@@ -248,7 +248,7 @@ class TestNodeDaemon(BusTest):
     while node.tasks():
       await asyncio.gather(*node.tasks())
     snap = await node.build_snapshot()
-    self.assertTrue(snap.train_done[0].effect.mutated)
+    self.assertTrue(snap.done[0].effect.mutated)
     self.assertEqual(snap.saved, ())
     node.apply(self.bus.sync(snap))
     while node.tasks():
@@ -574,9 +574,10 @@ class TestNodeDaemon(BusTest):
         reqs = [self.bus.submit_command("s1", Op.SAMPLE, b"{}") for _ in range(4)]
         plan = self.bus.sync(NodeSnapshot("n1", daemon.boot_id, gpus=1))
         big = b"x" * (5 * 2**20)
-        for call in plan.sample:
-          daemon.done[call.req_id] = SampleDone(
-            call.req_id, call.worker, call.attempt, True, Reply(True, "application/octet-stream", big)
+        for call in sample_calls(plan):
+          daemon.done[call.req_id] = Completion(
+            call.req_id, call.worker, True, Reply(True, "application/octet-stream", big),
+            attempt=call.attempt,
           )
         async with daemon.control.connect() as ws:
           serve_task = asyncio.create_task(daemon.serve_socket(ws, 0.05, None))
@@ -619,14 +620,14 @@ class TestNodeDaemon(BusTest):
     plan = self.bus.sync(
       NodeSnapshot("node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=("v1",))
     )
-    [sample_call] = plan.sample
-    done = await daemon.execute_sample(sample_call)
+    [sample_call] = sample_calls(plan)
+    done = await daemon.execute(sample_call)
     self.assertEqual((done.ok, done.dead, done.reply), (False, False, None))
     self.assertIn("w1", daemon.workers)
     model.close.assert_not_awaited()
     self.bus.sync(
       NodeSnapshot(
-        "node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=(), sample_done=(done,)
+        "node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=(), done=(done,)
       )
     )
     self.assertIn("w1", self.bus.nodes["node"].workers)

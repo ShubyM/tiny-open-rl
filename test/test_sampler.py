@@ -9,7 +9,7 @@ import httpx
 import numpy as np
 
 from test.execution import TestNode
-from test.helpers import BusTest, FakeEngine, tiny
+from test.helpers import BusTest, FakeEngine, sample_calls, tiny
 from tinyrl import wire
 from tinyrl.api.gateway import app
 from tinyrl.control.controller import Controller
@@ -417,10 +417,10 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     worker.running = mock.AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
 
-    [t1] = ctrl.sync(NodeSnapshot("a", "b1", gpus=1)).sample
+    [t1] = sample_calls(ctrl.sync(NodeSnapshot("a", "b1", gpus=1)))
     early = await worker.execute(t1.cmd)
     ctrl.expire_node("a", "b1")
-    [t2] = ctrl.sync(NodeSnapshot("b", "b2", gpus=1)).sample
+    [t2] = sample_calls(ctrl.sync(NodeSnapshot("b", "b2", gpus=1)))
     winner = await worker.execute(t2.cmd)
     self.assertTrue(ctrl.finish_sample(rid, (t2.worker, "b", "b2"), winner, None, t2.attempt))
     self.assertFalse(ctrl.finish_sample(rid, (t1.worker, "a", "b1"), early, None, t1.attempt))

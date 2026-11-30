@@ -12,7 +12,7 @@ import msgspec
 import torch
 
 from test.execution import InlineProcess, TestNode
-from test.helpers import BusTest, FakeEngine, new_id, tiny
+from test.helpers import BusTest, FakeEngine, new_id, sample_calls, tiny, train_calls
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
@@ -44,6 +44,7 @@ from tinyrl.storage.store import Store
 from tinyrl.types import (
   MAX_SEQS,
   Charge,
+  Completion,
   Cmd,
   Effect,
   NodePlan,
@@ -54,7 +55,6 @@ from tinyrl.types import (
   Run,
   RunStatus,
   SavedSnap,
-  TrainDone,
   WorkerSpec,
   WorkerView,
 )
@@ -166,7 +166,7 @@ class FleetSim:
         fw = self.fake_workers.setdefault(nid, {})
         plan = self.ctrl._build_plan(n)
         saved: list[SavedSnap] = []
-        train_done: list[TrainDone] = []
+        train_done: list[Completion] = []
         for wid, wv in list(fw.items()):
           goal = plan.workers.get(wid)
           if goal is None:
@@ -186,16 +186,21 @@ class FleetSim:
           if wv.gpus != goal.gpus or unwanted:
             fw[wid] = replace(wv, gpus=goal.gpus, loaded=loaded, dirty=tuple(sorted(dirty)))
             progressed = True
-        for call in plan.train:
+        for call in plan.calls:
           wv = fw.get(call.worker) or WorkerView(
             call.worker, call.spec, call.gpus, () if call.spec.movable else call.gpus
           )
+          if call.attempt is not None:
+            fw[call.worker] = replace(wv, gpus=call.gpus)
+            if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
+              it.owner, it.gpus = None, ()
+            continue
           loaded = {**wv.loaded, call.cmd.run: False}
           dirty = tuple(sorted(set(wv.dirty) | {call.cmd.run}))
           fw[call.worker] = replace(wv, gpus=call.gpus, loaded=loaded, dirty=dirty)
           if call.cmd.run == run_one_create and call.cmd.op == Op.CREATE_MODEL:
             train_done.append(
-              TrainDone(
+              Completion(
                 call.req_id,
                 call.worker,
                 True,
@@ -227,13 +232,6 @@ class FleetSim:
               for o in self.ctrl.db.list_runs(live_only=True)
             ):
               progressed = True
-        for call in plan.sample:
-          wv = fw.get(call.worker) or WorkerView(
-            call.worker, call.spec, call.gpus, () if call.spec.movable else call.gpus
-          )
-          fw[call.worker] = replace(wv, gpus=call.gpus)
-          if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
-            it.owner, it.gpus = None, ()
         if saved or train_done or fw != n.workers:
           self.ctrl.sync(
             NodeSnapshot(
@@ -241,7 +239,7 @@ class FleetSim:
               n.boot_id,
               gpus=n.gpus,
               workers=tuple(fw.values()),
-              train_done=tuple(train_done),
+              done=tuple(train_done),
               saved=tuple(saved),
             )
           )
@@ -1353,15 +1351,15 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     self.ctrl.create_run(Run("a", "base", 8, role=Role.SAMPLER))
     for _ in range(MAX_SEQS * 2):
       self.ctrl.submit_command("a", Op.SAMPLE, b"{}")
-    east = self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)).sample
+    east = sample_calls(self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)))
     self.ctrl.create_run(Run("b", "base", 8, role=Role.SAMPLER))
     for _ in range(MAX_SEQS):
       self.ctrl.submit_command("b", Op.SAMPLE, b"{}")
-    west = self.ctrl.sync(NodeSnapshot("west", "boot", gpus=1)).sample
+    west = sample_calls(self.ctrl.sync(NodeSnapshot("west", "boot", gpus=1)))
     for wave, run in ((east, "a"), (west, "b")):
       self.assertEqual(wave[0].gpus, (0,))
       self.assertEqual([t.cmd.run for t in wave], [run] * MAX_SEQS)
-    replay = self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)).sample
+    replay = sample_calls(self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)))
     self.assertEqual(replay, east)
 
   async def test_cold_start_while_peers_are_idle_does_not_delay_the_next_burst(self):
@@ -1371,13 +1369,13 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     ok = Reply(True, "application/json", b"{}")
 
     def serve(ms):
-      [t] = self.ctrl._build_plan(self.ctrl.nodes["node"]).train
+      [t] = train_calls(self.ctrl._build_plan(self.ctrl.nodes["node"]))
       self.ctrl.sync(
         NodeSnapshot(
           "node",
           "boot",
           gpus=1,
-          train_done=(TrainDone(t.req_id, t.worker, True, ok, Charge(gpu_ms=ms), Effect(True, True)),),
+          done=(Completion(t.req_id, t.worker, True, ok, Charge(gpu_ms=ms), Effect(True, True)),),
         )
       )
       return t.cmd.run
@@ -1396,26 +1394,26 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     self.ctrl.create_run(Run("third", "model3", 0, account="A"))
     for run in ("first", "second", "third"):
       self.ctrl.submit_command(run, Op.CREATE_MODEL, b"{}")
-    tasks = self.ctrl.sync(NodeSnapshot("node", "boot", gpus=2)).train
+    tasks = train_calls(self.ctrl.sync(NodeSnapshot("node", "boot", gpus=2)))
     self.assertEqual({t.gpus for t in tasks}, {(0,), (1,)})
     self.assertEqual({self.ctrl.account(t.cmd.run) for t in tasks}, {"A", "B"})
 
   async def test_busy_sampler_tops_up_for_its_account_and_drains_for_a_waiting_trainer(self):
     self.ctrl.create_run(Run("rollout", "base", 8, account="A", role=Role.SAMPLER))
     first = self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
-    [t1] = self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1)).sample
+    [t1] = sample_calls(self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1)))
     self.assertEqual(t1.cmd.request_id, first)
     wv = WorkerView(t1.worker, t1.spec, (0,))
     self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1, workers=(wv,), active=(first,)))
     second = self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
     raw = self.ctrl.poll_push("node", "boot")
-    [t2] = msgspec.msgpack.decode(raw, type=NodePlan).sample
+    [t2] = sample_calls(msgspec.msgpack.decode(raw, type=NodePlan))
     self.assertEqual(t2.cmd.request_id, second)
     self.ctrl.create_run(Run("train", "base", 8, account="B"))
     self.ctrl.submit_command("train", Op.OPTIM_STEP, b"{}")
     self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
     raw2 = self.ctrl.poll_push("node", "boot")
-    self.assertEqual(msgspec.msgpack.decode(raw2, type=NodePlan).sample if raw2 else (), (t2,))
+    self.assertEqual(sample_calls(msgspec.msgpack.decode(raw2, type=NodePlan)) if raw2 else (), (t2,))
 
 
 if __name__ == "__main__":

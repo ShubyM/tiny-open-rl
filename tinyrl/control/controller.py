@@ -27,6 +27,7 @@ from tinyrl.types import (
   Effect,
   Ev,
   Event,
+  Grant,
   NodePlan,
   NodeSnapshot,
   Op,
@@ -35,9 +36,7 @@ from tinyrl.types import (
   Role,
   Run,
   RunStatus,
-  TrainCall,
   TrainCmd,
-  TrainDone,
   TrainingRun,
   WorkerGoal,
   WorkerSpec,
@@ -614,7 +613,7 @@ class Controller:
           self.db.clear_run_owner(tr.run.id, lose=True)
     node.plan.workers.pop(wid, None)
 
-  def _train_calls(self, node: NodeConn) -> tuple[TrainCall, ...]:
+  def _train_calls(self, node: NodeConn) -> tuple[Grant, ...]:
     calls = []
     for tc in self.db.claimed_commands(node.id, node.boot_id):
       if tc.cmd.request_id in node.active:
@@ -626,13 +625,13 @@ class Controller:
       cmd = full.cmd
       if cmd.op == Op.FORWARD_BACKWARD and full.uri:
         cmd = Cmd(cmd.run, cmd.entry_id, cmd.op, cmd.body, cmd.cost, cmd.stability, self.get_custom_loss(full.uri))
-      calls.append(TrainCall(cmd.request_id, tc.owner[0], tr.run.spec, tc.gpus, cmd, tr.run, tc.snapshot, tc.version))
+      calls.append(Grant(tc.owner[0], tr.run.spec, tc.gpus, cmd, tr.run, tc.snapshot, tc.version))
     return tuple(calls)
 
   def _build_plan(self, node: NodeConn, *, ack: tuple[str, ...] = (), sweep: tuple[str, ...] | None = None) -> NodePlan:
     train_calls = self._train_calls(node)
     sample_calls, want_samples = self.samples.calls_for_node(node.id, node.boot_id, node.active)
-    return NodePlan(dict(node.plan.workers), train_calls, sample_calls, want_samples, node.plan.stage, sweep, ack)
+    return NodePlan(dict(node.plan.workers), train_calls + sample_calls, want_samples, node.plan.stage, sweep, ack)
 
   def _wake_node(self, node: NodeConn) -> None:
     if not node.gpus:
@@ -771,9 +770,9 @@ class Controller:
       ack.append(f"save:{s.worker}:{s.run_id}")
 
     on_done_cb = getattr(self.scheduler, "on_done", None)
-    for d in (*snap.train_done, *snap.sample_done):
+    for d in snap.done:
       owner = (d.worker, node.id, node.boot_id)
-      is_train = isinstance(d, TrainDone)
+      is_train = d.attempt is None
       dead = d.dead or (is_train and not d.ok)
       rep = d.reply or Reply.error(RuntimeError("train failed" if is_train else "sample failed"))
       if is_train:

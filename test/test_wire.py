@@ -1,9 +1,11 @@
 import unittest
 
+import msgspec
 import numpy as np
 
 from tinyrl import wire
 from tinyrl.proto import tinker_public_pb2 as pb
+from tinyrl.types import Cmd, Completion, Effect, Grant, NodePlan, NodeSnapshot, Op, Reply, Role, Run, WorkerSpec
 
 
 class TestRequests(unittest.TestCase):
@@ -82,6 +84,27 @@ class TestG2Wire(unittest.TestCase):
     tensor_3d = pb.Tensor(dense=array_3d.tobytes(), dtype=pb.DTYPE_INT64, shape=array_3d.shape)
     with self.assertRaisesRegex(ValueError, "shape"):
       wire.loss_input(tensor_3d)
+
+
+class TestNodeWire(unittest.TestCase):
+  def test_mixed_grants_and_completions_round_trip(self):
+    run = Run("r", "base", 4)
+    train = Grant("t", run.spec, (0,), Cmd("r", "1-1", Op.OPTIM_STEP, b"{}"), run)
+    sample = Grant(
+      "s", WorkerSpec(Role.SAMPLER, "base"), (1,), Cmd("s", "1-2", Op.SAMPLE, b"{}"), version="v1", attempt=0
+    )
+    plan = NodePlan(calls=(train, sample), want_samples=(sample.req_id,))
+    self.assertEqual(msgspec.msgpack.decode(msgspec.msgpack.encode(plan), type=NodePlan), plan)
+    reply = Reply(True, "application/json", b"{}")
+    snap = NodeSnapshot(
+      "node",
+      "boot",
+      done=(
+        Completion(train.req_id, train.worker, reply=reply, effect=Effect(loaded=True, mutated=True)),
+        Completion(sample.req_id, sample.worker, reply=reply, attempt=0),
+      ),
+    )
+    self.assertEqual(msgspec.msgpack.decode(msgspec.msgpack.encode(snap), type=NodeSnapshot), snap)
 
 
 if __name__ == "__main__":

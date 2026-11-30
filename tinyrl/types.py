@@ -201,30 +201,23 @@ class WorkerGoal:
 
 
 @dataclass(frozen=True)
-class TrainCall:
-  req_id: str
+class Grant:
   worker: str
   spec: WorkerSpec
   gpus: tuple[int, ...]
   cmd: Cmd
-  run: Run
+  run: Run | None = None
   snapshot: str | None = None
   version: str | None = None
+  attempt: int | None = None  # None = stateful training; integer = retryable sampling
+
+  @property
+  def req_id(self) -> str:
+    return self.cmd.request_id
 
 
 @dataclass(frozen=True)
-class SampleCall:
-  req_id: str
-  worker: str
-  spec: WorkerSpec
-  gpus: tuple[int, ...]
-  cmd: Cmd
-  version: str | None = None
-  attempt: int = 0
-
-
-@dataclass(frozen=True)
-class TrainDone:
+class Completion:
   req_id: str
   worker: str
   ok: bool = True
@@ -234,19 +227,7 @@ class TrainDone:
   duration_s: float = 0.0
   dead: bool = False
   pid: int | None = None
-
-
-@dataclass(frozen=True)
-class SampleDone:
-  req_id: str
-  worker: str
-  attempt: int = 0
-  ok: bool = True
-  reply: Reply | None = None
-  charge: Charge | None = None
-  duration_s: float = 0.0
-  dead: bool = False
-  pid: int | None = None
+  attempt: int | None = None
 
 
 @dataclass(frozen=True)
@@ -268,8 +249,7 @@ class NodeSnapshot:
   workers: tuple[WorkerView, ...] = ()
   staged: tuple[str, ...] = ()
   active: tuple[str, ...] = ()
-  train_done: tuple[TrainDone, ...] = ()
-  sample_done: tuple[SampleDone, ...] = ()
+  done: tuple[Completion, ...] = ()
   saved: tuple[SavedSnap, ...] = ()
   parked: tuple[tuple[str, float], ...] = ()  # (worker_id, park_duration_s)
 
@@ -277,8 +257,7 @@ class NodeSnapshot:
 @dataclass(frozen=True)
 class NodePlan:
   workers: dict[str, WorkerGoal] = field(default_factory=dict)
-  train: tuple[TrainCall, ...] = ()
-  sample: tuple[SampleCall, ...] = ()
+  calls: tuple[Grant, ...] = ()
   want_samples: tuple[str, ...] = ()
   stage: tuple[str, ...] = ()
   sweep: tuple[str, ...] | None = None
