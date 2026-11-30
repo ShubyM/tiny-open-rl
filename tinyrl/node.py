@@ -23,6 +23,7 @@ from tinyrl.types import (
   Grant,
   NodePlan,
   NodeSnapshot,
+  Parked,
   Reply,
   Role,
   SavedSnap,
@@ -69,18 +70,23 @@ class WorkerHandle:
       self.id, self.spec, self.resident, self.bound, dict(self.loaded), tuple(sorted(self.dirty)), self.pid()
     )
 
-  async def ensure_gpu(self, gpus: tuple[int, ...]) -> float:
-    if self.resident == gpus:
-      return 0.0
+  async def ensure_gpu(self, gpus: tuple[int, ...], workers) -> float:
     async with self.lock:
       if self.broken:
         raise RuntimeError("worker broken")
       if self.resident == gpus:
         return 0.0
+      if self.resident or any(w is not self and not set(w.resident).isdisjoint(gpus) for w in workers):
+        raise RuntimeError(f"GPUs must be parked before entering {gpus}")
       started = time.monotonic()
       pinned_trainer = self.spec.role == Role.TRAINER and not self.spec.movable
-      await self.model.resume(() if pinned_trainer else gpus)
+      # Reserve before the first await; retain occupancy if resume fails or is cancelled.
       self.resident = gpus
+      try:
+        await self.model.resume(() if pinned_trainer else gpus)
+      except BaseException:
+        self.broken = True
+        raise
       if not self.bound and not self.spec.movable:
         self.bound = gpus
       return time.monotonic() - started
@@ -95,17 +101,16 @@ class WorkerHandle:
       return time.monotonic() - started
 
   async def close(self) -> None:
-    try:
-      for attempt in range(CLOSE_RETRIES):
-        try:
-          await self.model.close()
-          return
-        except Exception as exc:
-          print(f"{self.id} could not close ({attempt + 1}/{CLOSE_RETRIES}): {exc!r}", file=sys.stderr, flush=True)
-          if attempt + 1 < CLOSE_RETRIES:
-            await asyncio.sleep(min(0.05, TICK))
-    finally:
-      self.resident = ()
+    for attempt in range(CLOSE_RETRIES):
+      try:
+        await self.model.close()
+        self.resident = ()
+        return
+      except Exception as exc:
+        print(f"{self.id} could not close ({attempt + 1}/{CLOSE_RETRIES}): {exc!r}", file=sys.stderr, flush=True)
+        if attempt + 1 == CLOSE_RETRIES:
+          raise
+        await asyncio.sleep(min(0.05, TICK))
 
 
 class NodeDaemon:
@@ -121,11 +126,11 @@ class NodeDaemon:
     self.workers: dict[str, WorkerHandle] = {}
     self.active: dict[str, tuple[Grant, asyncio.Task]] = {}
     self.maint_tasks: dict[str, asyncio.Task] = {}  # wid -> local park/save/drop/stop task
-    self.outbox: dict[str, Completion | SavedSnap | float] = {}
+    self.outbox: dict[str, Completion | SavedSnap | Parked] = {}
+    self.park_seq = 0
     self.save_retry_at: dict[tuple[str, str], float] = {}
     self.staged: dict[str, str] = {}
     self.staging: dict[str, asyncio.Task] = {}
-    self.stage_failures: dict[str, int] = {}
     self.plan = NodePlan()
     self.draining = False
     self.changed = asyncio.Event()
@@ -144,13 +149,7 @@ class NodeDaemon:
     return wid in self.maint_tasks or any(call.worker == wid for call, _ in self.active.values())
 
   def busy(self) -> bool:
-    return bool(
-      self.active
-      or self.maint_tasks
-      or self.outbox
-      or self.staging
-      or self.sweep_task
-    )
+    return bool(self.active or self.maint_tasks or self.outbox or self.staging or self.sweep_task)
 
   def _lease_expired(self) -> bool:
     return not self.draining and time.monotonic() - self.last_ok >= LEASE_MS / 1000
@@ -200,18 +199,13 @@ class NodeDaemon:
       w = self.workers[wid] = self.spawn(wid, spec, gpus)
     return w
 
-  def _check_gpu_free(self, worker: WorkerHandle, gpus: tuple[int, ...]) -> None:
-    if any(o is not worker and not set(o.resident).isdisjoint(gpus) for o in self.workers.values()):
-      raise RuntimeError(f"GPU collision on {gpus}")
-
   async def execute(self, call: Grant) -> Completion:
     worker = None
     train = call.attempt is None
     try:
       worker = self._get_or_spawn(call.worker, call.spec, call.gpus)
       with span("node.train" if train else "node.sample"):
-        self._check_gpu_free(worker, call.gpus)
-        resume_s, charge = await worker.ensure_gpu(call.gpus), Charge()
+        resume_s, charge = await worker.ensure_gpu(call.gpus, self.workers.values()), Charge()
         effect = None
         if train:
           assert call.run is not None
@@ -244,7 +238,7 @@ class NodeDaemon:
           call.req_id, call.worker, True, reply, charge, effect, resume_s, pid=worker.pid(), attempt=call.attempt
         )
     except asyncio.CancelledError:
-      if train and worker is not None:
+      if worker is not None and (train or worker.broken):
         await asyncio.shield(self.drop_worker(call.worker, worker))
       raise
     except Exception as exc:
@@ -258,53 +252,46 @@ class NodeDaemon:
         await coro
       finally:
         registry.pop(key, None)
-        if on_finish is not None:
-          on_finish()
         self.changed.set()
+      if on_finish is not None:
+        on_finish()
 
     t = asyncio.create_task(runner())
     registry[key] = wrap(t) if wrap else t
 
-  async def _save_run(self, wid: str, worker: WorkerHandle, run_id: str) -> None:
+  async def _maintain(self, worker: WorkerHandle, op: str, run_id: str = "") -> None:
+    """One serialized lifecycle operation; only failed saves can safely keep the worker alive."""
+    wid = worker.id
     try:
-      async with worker.lock:
-        if worker.exited():
-          await self.drop_worker(wid, worker)
-          return
-        ver = await worker.model.call("save_run", run_id, uuid.uuid4().hex)
-        if ver is None:
+      if op == "close":
+        await self.drop_worker(wid, worker)
+      elif op == "park":
+        duration = await worker.park()
+        self.park_seq += 1
+        self.outbox[f"park:{wid}"] = Parked(wid, self.park_seq, duration)
+      else:
+        async with worker.lock:
+          if worker.exited():
+            await self.drop_worker(wid, worker)
+            return
+          args = (run_id, uuid.uuid4().hex) if op == "save_run" else (run_id,)
+          ver = await worker.model.call(op, *args)
+          if op == "save_run" and ver is not None:
+            self.outbox[f"save:{wid}:{run_id}"] = SavedSnap(wid, run_id, ver)
+            self.save_retry_at.pop((wid, run_id), None)
+            return
           worker.loaded.pop(run_id, None)
           worker.dirty.discard(run_id)
-        else:
-          self.outbox[f"save:{wid}:{run_id}"] = SavedSnap(wid, run_id, ver)
-          self.save_retry_at.pop((wid, run_id), None)
     except asyncio.CancelledError:
       await asyncio.shield(self.drop_worker(wid, worker))
       raise
     except Exception:
-      if worker.exited() or getattr(worker.model, "broken", False):
-        await self.drop_worker(wid, worker)
-      else:
+      if op == "close":
+        raise
+      if op == "save_run" and not worker.exited() and not getattr(worker.model, "broken", False):
         self.save_retry_at[wid, run_id] = time.monotonic() + 0.05
-
-  async def _drop_run(self, wid: str, worker: WorkerHandle, run_id: str) -> None:
-    try:
-      async with worker.lock:
-        if not worker.exited() and run_id in worker.loaded:
-          await worker.model.call("drop_run", run_id)
-        worker.loaded.pop(run_id, None)
-        worker.dirty.discard(run_id)
-    except Exception:
-      await self.drop_worker(wid, worker)
-
-  async def _park_worker(self, wid: str, worker: WorkerHandle) -> None:
-    try:
-      self.outbox[f"park:{wid}"] = await worker.park()
-    except asyncio.CancelledError:
-      await asyncio.shield(self.drop_worker(wid, worker))
-      raise
-    except Exception:
-      await self.drop_worker(wid, worker)
+      else:
+        await self.drop_worker(wid, worker)
 
   def reconcile(self) -> None:
     """Level-triggered local reconciliation: save dirty runs, drop unwanted runs, park idle GPUs, stop evicted workers."""
@@ -318,26 +305,26 @@ class NodeDaemon:
       unwanted = sorted(w.loaded.keys() - set(goal.keep_runs) if goal else w.dirty & w.loaded.keys())
       if not unwanted:
         if goal is None:
-          self._bg(self.maint_tasks, wid, self.drop_worker(wid, w), on_finish=self.reconcile)
+          self._bg(self.maint_tasks, wid, self._maintain(w, "close"), on_finish=self.reconcile)
         elif w.resident and not goal.gpus:
-          self._bg(self.maint_tasks, wid, self._park_worker(wid, w), on_finish=self.reconcile)
+          self._bg(self.maint_tasks, wid, self._maintain(w, "park"), on_finish=self.reconcile)
         continue
       if clean := [r for r in unwanted if r not in w.dirty]:
-        self._bg(self.maint_tasks, wid, self._drop_run(wid, w, clean[0]), on_finish=self.reconcile)
+        self._bg(self.maint_tasks, wid, self._maintain(w, "drop_run", clean[0]), on_finish=self.reconcile)
       elif ready_save := [
-        r
-        for r in unwanted
-        if f"save:{wid}:{r}" not in self.outbox and now >= self.save_retry_at.get((wid, r), 0.0)
+        r for r in unwanted if f"save:{wid}:{r}" not in self.outbox and now >= self.save_retry_at.get((wid, r), 0.0)
       ]:
-        self._bg(self.maint_tasks, wid, self._save_run(wid, w, ready_save[0]), on_finish=self.reconcile)
+        self._bg(self.maint_tasks, wid, self._maintain(w, "save_run", ready_save[0]), on_finish=self.reconcile)
 
   async def _prefetch(self, version: str) -> None:
-    try:
-      await self.stage_version(version)
-      self.stage_failures.pop(version, None)
-    except Exception:
-      fails = self.stage_failures[version] = self.stage_failures.get(version, 0) + 1
-      await asyncio.sleep(min(10.0, 0.05 * (2 ** min(fails - 1, 8))))
+    delay = 0.05
+    while version in self.plan.stage:
+      try:
+        await self.stage_version(version)
+        return
+      except Exception:
+        await asyncio.sleep(delay)
+        delay = min(10.0, 2 * delay)
 
   async def _sweep(self, keep: set[str]) -> None:
     try:
@@ -383,15 +370,18 @@ class NodeDaemon:
       tuple(self.active),
       tuple(done),
       tuple(d for d in self.outbox.values() if isinstance(d, SavedSnap)),
-      tuple((key.removeprefix("park:"), d) for key, d in self.outbox.items() if isinstance(d, float)),
+      tuple(d for d in self.outbox.values() if isinstance(d, Parked)),
     )
 
   def apply(self, plan: NodePlan) -> None:
     self.last_ok = time.monotonic()
     if plan.reset:
       raise FencedError("controller reset node incarnation")
-    for key in plan.ack:
-      item = self.outbox.pop(key, None)
+    ack = set(plan.ack)
+    for key, item in list(self.outbox.items()):
+      if item.ack_id not in ack:
+        continue
+      del self.outbox[key]
       if isinstance(item, SavedSnap) and (w := self.workers.get(item.worker)):
         w.dirty.discard(item.run_id)
 
@@ -405,10 +395,18 @@ class NodeDaemon:
     if plan.sweep is not None and self.sweep_task is None:
       self.sweep_task = asyncio.create_task(self._sweep(set(plan.sweep)))
 
+    saving = {(s.worker, s.run_id) for s in self.outbox.values() if isinstance(s, SavedSnap)}
     for call in plan.calls:
       if call.attempt is not None and call.req_id not in want_samples:
         continue
-      if call.req_id in self.active or call.req_id in self.outbox or call.worker in self.maint_tasks:
+      if call.attempt is None and (call.worker, call.cmd.run) in saving:
+        continue  # a plan can arrive before the snapshot acknowledgement that makes this run clean
+      if (
+        call.req_id in self.active
+        or call.req_id in self.outbox
+        or call.worker in self.maint_tasks
+        or f"park:{call.worker}" in self.outbox
+      ):
         continue
 
       async def run(c: Grant = call) -> None:
@@ -540,7 +538,6 @@ class NodeDaemon:
       self.outbox,
       self.save_retry_at,
       self.staging,
-      self.stage_failures,
     ):
       d.clear()
     self.plan = NodePlan()

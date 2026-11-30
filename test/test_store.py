@@ -10,7 +10,7 @@ import torch
 
 from test.helpers import BusTest, new_id
 from tinyrl.storage.store import SHARD_BYTES, Store
-from tinyrl.types import Checkpoint, Effect, NodeSnapshot, Op, Reply, Run, TrainDone
+from tinyrl.types import Checkpoint, Completion, Effect, NodeSnapshot, Op, Reply, Run
 
 
 class TestStore(unittest.TestCase):
@@ -247,12 +247,12 @@ class TestRegistry(BusTest):
     uri = f"tinker://{run}/sampler_weights/session"
     self.seed_checkpoint(uri, 1, ttl=60, owned=True)
     self.bus.submit_command(run, Op.DELETE_MODEL, b"{}")
-    [t] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+    [t] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).calls
     for _ in range(20):
       self.bus.set_checkpoint_ttl(uri, 600)
     self.bus.sync(
       NodeSnapshot(
-        "n1", "b1", gpus=1, train_done=(TrainDone(t.req_id, t.worker, True, Reply(True, "application/json", b"{}")),)
+        "n1", "b1", gpus=1, done=(Completion(t.req_id, t.worker, True, Reply(True, "application/json", b"{}")),)
       )
     )
     self.assertFalse(self.bus.set_checkpoint_ttl(uri, 600))
@@ -272,27 +272,27 @@ class TestRegistry(BusTest):
         uri = f"tinker://{run}/weights/final"
         self.bus.create_run(Run(run, "base", 4))
         self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [t1] = self.bus.sync(NodeSnapshot("n1", b1, gpus=1)).train
+        [t1] = self.bus.sync(NodeSnapshot("n1", b1, gpus=1)).calls
         abandoned = t1.version
         self.bus.nodes["n1"].until = 0.0
         self.bus.maintain()
 
         self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [t2] = self.bus.sync(NodeSnapshot("n2", b2, gpus=1)).train
+        [t2] = self.bus.sync(NodeSnapshot("n2", b2, gpus=1)).calls
         version = t2.version
         winner = new.put({"w": torch.ones(2)}, version=version)
         sweep(new, grace=0)  # protected even before the reply publishes it
         reply = Reply(True, "application/json", b"{}")
         eff_win = Effect(loaded=True, checkpoint=Checkpoint(uri, winner, 8, 1.0))
         self.bus.sync(
-          NodeSnapshot("n2", b2, gpus=1, train_done=(TrainDone(t2.req_id, t2.worker, True, reply, effect=eff_win),))
+          NodeSnapshot("n2", b2, gpus=1, done=(Completion(t2.req_id, t2.worker, True, reply, effect=eff_win),))
         )
         new.upload_pending_saves()
         late = old.put({"w": torch.zeros(2)}, version=abandoned)
         old.upload_pending_saves()
         eff_late = Effect(loaded=True, checkpoint=Checkpoint(uri, late, 8, 1.0))
         res = self.bus.sync(
-          NodeSnapshot("n1", b1, gpus=1, train_done=(TrainDone(t1.req_id, t1.worker, True, reply, effect=eff_late),))
+          NodeSnapshot("n1", b1, gpus=1, done=(Completion(t1.req_id, t1.worker, True, reply, effect=eff_late),))
         )
         self.assertTrue(res.reset)
         reader = Store(root, cache=tempfile.mkdtemp())

@@ -21,30 +21,27 @@ SWITCH_BUDGET = max(0.01, float(getenv("SWITCH_BUDGET", 0.1)))
 class Demand(StrEnum):
   IDLE = "idle"
   READY = "ready"
+  RUNNING = "running"  # outstanding work or state save owns its current GPUs
   FINISH_STEP = "finish_step"  # holds GPUs across forward_backward -> optim_step
 
 
 @dataclass(frozen=True)
 class Worker:
-  gpus: int = 1
-  exclusive: bool = False
+  """Per-pass scheduling view shared by placement and GPU selection; never runtime ownership."""
+
+  spec: WorkerSpec = WorkerSpec()
   demand: Demand = Demand.READY
-  current: tuple[int, ...] = ()
+  current: tuple[int, ...] = ()  # reported residency or an outstanding grant
   bound: tuple[int, ...] = ()
-  gang: bool = False
   hold_until: float = 0.0
   lag: float = 0.0
   gpu_ms: float = 0.0
-
-
-@dataclass(frozen=True)
-class Placed:
-  node: str
-  worker: str
-  spec: WorkerSpec
-  busy: bool = False
-  lag: float = 0.0
   keep_runs: tuple[str, ...] = ()
+  ready: frozenset[str] = frozenset()
+
+
+def priority(w: Worker) -> tuple:
+  return (w.spec.exclusive, round(w.lag, 3), round(-w.gpu_ms, 3), bool(w.current))
 
 
 @dataclass(frozen=True)
@@ -67,16 +64,13 @@ def waterfill(capacity: float, demand: dict[str, float], weights: dict[str, floa
   pending = {acct: float(d) for acct, d in demand.items() if d > 0}
   weight = {acct: max(1e-9, float((weights or {}).get(acct, 1.0))) for acct in pending}
   while pending:
-    total_weight = sum(weight[acct] for acct in pending)
-    level = min(pending[acct] / weight[acct] for acct in pending)
-    if level * total_weight >= capacity - 1e-9:
-      for acct in pending:
-        rates[acct] = capacity * weight[acct] / total_weight
-      return rates
-    saturated = [acct for acct in pending if pending[acct] / weight[acct] <= level + 1e-9]
-    for acct in saturated:
-      rates[acct] = pending.pop(acct)
-      capacity -= rates[acct]
+    level = capacity / sum(weight[acct] for acct in pending)
+    full = {acct: d for acct, d in pending.items() if d <= level * weight[acct]}
+    if not full:
+      return rates | {acct: level * weight[acct] for acct in pending}
+    rates.update(full)
+    capacity -= sum(full.values())
+    pending = {acct: d for acct, d in pending.items() if acct not in full}
   return rates
 
 
@@ -187,15 +181,14 @@ def admit_samples(
   def can_use(ver: str | None) -> bool:
     return ver is None or ver in loaded_versions or len(loaded_versions) < max_loras
 
-  allocated = dict.fromkeys(runs_by_acct, 0)
-  rank_index = {acct: i for i, acct in enumerate(runs_by_acct)}
   active_counts = in_flight or {}
   admitted_by_acct: dict[str, list[Cmd]] = {acct: [] for acct in runs_by_acct}
   for _ in range(slots):
     eligible = [acct for acct, ring in runs_by_acct.items() if any(can_use(ver) for ver, _ in ring)]
     if not eligible:
       break
-    chosen = min(eligible, key=lambda acct: (active_counts.get(acct, 0) + allocated[acct], rank_index[acct]))
+    # Dict order already follows run priority; min preserves it when slot counts tie.
+    chosen = min(eligible, key=lambda acct: active_counts.get(acct, 0) + len(admitted_by_acct[acct]))
     ring = runs_by_acct[chosen]
     while not can_use(ring[0][0]):
       ring.rotate(-1)
@@ -203,7 +196,6 @@ def admit_samples(
     if ver is not None:
       loaded_versions.add(ver)
     admitted_by_acct[chosen].append(queue.popleft())
-    allocated[chosen] += 1
     if queue:
       ring.append((ver, queue))
   return [cmd for cmds in admitted_by_acct.values() for cmd in cmds]
@@ -225,41 +217,44 @@ def plan_gpus(
 ) -> tuple[dict[str, tuple[int, ...]], float | None]:
   """Select non-overlapping GPU blocks on one node and the next contested quantum deadline."""
   held = occupied | locked | {gpu for w in workers.values() for gpu in w.current}
-  gang_pinned = {gpu for w in workers.values() if w.gang for gpu in w.bound}
-  exclusive_waiting = any(w.exclusive and w.demand != Demand.IDLE and not w.current for w in workers.values())
+  gang_pinned = {gpu for w in workers.values() if w.spec.role == Role.TRAINER and w.spec.gpus > 1 for gpu in w.bound}
+  exclusive_waiting = any(
+    w.spec.exclusive and w.demand not in (Demand.IDLE, Demand.RUNNING) and not w.current for w in workers.values()
+  )
 
   keep: dict[str, tuple[int, ...]] = {}
   deadlines: list[float] = []
   for name, worker in workers.items():
+    if worker.demand == Demand.RUNNING:
+      keep[name] = worker.current
+      continue
     protected = bool(worker.current) and worker.demand != Demand.IDLE and not exclusive_waiting
     if protected and worker.hold_until > now:
       deadlines.append(worker.hold_until)
-    must_keep = worker.exclusive or (protected and (worker.hold_until > now or worker.demand == Demand.FINISH_STEP))
+    must_keep = worker.spec.exclusive or (
+      protected and (worker.hold_until > now or worker.demand == Demand.FINISH_STEP)
+    )
     if worker.current and must_keep:
       keep[name] = worker.current
 
   taken = set(locked).union(*keep.values())
-  exclusive_gpus = {gpu for name, block in keep.items() if workers[name].exclusive for gpu in block}
+  exclusive_gpus = {gpu for name, block in keep.items() if workers[name].spec.exclusive for gpu in block}
   reserved: set[int] = set()
   waiting = False
 
-  def priority(name: str) -> tuple:
-    w = workers[name]
-    return (w.exclusive, round(w.lag, 3), round(-w.gpu_ms, 3), bool(w.current), name)
-
   contenders = [name for name, w in workers.items() if name not in keep and w.demand != Demand.IDLE]
-  for name in sorted(contenders, key=priority, reverse=True):
+  for name in sorted(contenders, key=lambda n: (*priority(workers[n]), n), reverse=True):
     worker = workers[name]
-    options = [worker.bound] if worker.bound else blocks(total, worker.gpus)
+    options = [worker.bound] if worker.bound else blocks(total, worker.spec.gpus)
     free = [
       block for block in options if taken.isdisjoint(block) and (block == worker.current or reserved.isdisjoint(block))
     ]
     if free:
-      avoid = gang_pinned if worker.exclusive else set()
+      avoid = gang_pinned if worker.spec.exclusive else set()
       chosen = min(free, key=lambda b: (b != worker.current, not avoid.isdisjoint(b), not held.isdisjoint(b)))
       keep[name] = chosen
       taken.update(chosen)
-      if worker.exclusive:
+      if worker.spec.exclusive:
         exclusive_gpus.update(chosen)
     else:
       waiting = True
@@ -286,21 +281,21 @@ def sampler_replicas(spec: WorkerSpec, backlogs: list[int]) -> int:
   return max(1, by_seqs, by_loras)
 
 
-def node_stats(node: str, total: int, placed: list[Placed], skip: str = "") -> NodeStats:
-  on_node = [p for p in placed if p.node == node and p.worker != skip]
+def node_stats(node: str, total: int, placed: dict[tuple[str, str], Worker], skip: str = "") -> NodeStats:
+  on_node = [p for (nid, wid), p in placed.items() if nid == node and wid != skip]
   used = sum(p.spec.gpus for p in on_node)
   exclusive = sum(p.spec.gpus for p in on_node if p.spec.exclusive)
-  shared_busy = sum(p.spec.gpus for p in on_node if not p.spec.exclusive and p.busy)
+  shared_busy = sum(p.spec.gpus for p in on_node if not p.spec.exclusive and p.demand != Demand.IDLE)
   shared_capacity = total - exclusive
   load = shared_busy / max(1, shared_capacity)
-  min_lag = min((p.lag for p in on_node if not p.spec.exclusive and p.busy), default=float("inf"))
+  min_lag = min((p.lag for p in on_node if not p.spec.exclusive and p.demand != Demand.IDLE), default=float("inf"))
   return NodeStats(used=used, exclusive=exclusive, spare=shared_capacity - shared_busy, load=load, min_lag=min_lag)
 
 
 def can_host(
   node: str,
   nodes: dict[str, int],
-  placed: list[Placed],
+  placed: dict[tuple[str, str], Worker],
   spec: WorkerSpec,
   skip: str = "",
   only_spare: bool = False,
@@ -315,7 +310,7 @@ def can_host(
 def choose_node(
   spec: WorkerSpec,
   nodes: dict[str, int],
-  placed: list[Placed],
+  placed: dict[tuple[str, str], Worker],
   *,
   near: set[str] | frozenset[str] = frozenset(),
   owed_gpus: dict[str, int] | None = None,
@@ -334,22 +329,23 @@ def choose_node(
   return min(eligible, key=rank, default=None)
 
 
-def rebalance_target(target: Placed, nodes: dict[str, int], placed: list[Placed]) -> str | None:
-  if target.spec.exclusive or not target.busy or target.node not in nodes:
+def rebalance_target(loc: tuple[str, str], nodes: dict[str, int], placed: dict[tuple[str, str], Worker]) -> str | None:
+  target, (nid, wid) = placed[loc], loc
+  if target.spec.exclusive or target.demand == Demand.IDLE or nid not in nodes:
     return None
-  if node_stats(target.node, nodes[target.node], placed).spare >= 0:
+  if node_stats(nid, nodes[nid], placed).spare >= 0:
     return None
 
   candidates = {
     node: node_stats(node, nodes[node], placed)
     for node in sorted(nodes)
-    if node != target.node and can_host(node, nodes, placed, target.spec)
+    if node != nid and can_host(node, nodes, placed, target.spec)
   }
   with_spare = [node for node, stats in candidates.items() if stats.spare >= target.spec.gpus]
   if with_spare:
     return min(with_spare, key=lambda node: (candidates[node].used / nodes[node], node))
 
-  without = node_stats(target.node, nodes[target.node], placed, skip=target.worker)
+  without = node_stats(nid, nodes[nid], placed, skip=wid)
   current_heat = (round(without.load, 6), round(without.min_lag, 3))
   cooler = [
     (round(stats.load, 6), round(stats.min_lag, 3), node)

@@ -114,10 +114,8 @@ class Cmd:
 
 @dataclass(frozen=True)
 class TrainCmd:
-  seq: int
   cmd: Cmd
   uri: str | None = None
-  stab_vers: tuple[str, ...] = ()
   owner: Owner | None = None
   claimed_at: float = 0.0
   gpus: tuple[int, ...] = ()
@@ -229,12 +227,31 @@ class Completion:
   pid: int | None = None
   attempt: int | None = None
 
+  @property
+  def ack_id(self) -> str:
+    return self.req_id if self.attempt is None else f"{self.req_id}:{self.attempt}"
+
 
 @dataclass(frozen=True)
 class SavedSnap:
   worker: str
   run_id: str
   version: str | None
+
+  @property
+  def ack_id(self) -> str:
+    return f"save:{self.worker}:{self.run_id}:{self.version}"
+
+
+@dataclass(frozen=True)
+class Parked:
+  worker: str
+  seq: int
+  duration_s: float
+
+  @property
+  def ack_id(self) -> str:
+    return f"park:{self.worker}:{self.seq}"
 
 
 @dataclass(frozen=True)
@@ -251,7 +268,7 @@ class NodeSnapshot:
   active: tuple[str, ...] = ()
   done: tuple[Completion, ...] = ()
   saved: tuple[SavedSnap, ...] = ()
-  parked: tuple[tuple[str, float], ...] = ()  # (worker_id, park_duration_s)
+  parked: tuple[Parked, ...] = ()
 
 
 @dataclass(frozen=True)

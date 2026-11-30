@@ -85,9 +85,11 @@ class TestForwardPass(unittest.TestCase):
       topk_ids = torch.randint(0, 96, (*shape, 8))
       got_lp, got_head = target_logprobs(lm, ids, targets, topk_ids)
       want_head = want_full.gather(-1, topk_ids)
+      got_alternatives = target_logprobs(lm, ids, topk_ids)
     torch.testing.assert_close(got[mask.bool()], want[mask.bool()])
     torch.testing.assert_close(got_lp[mask.bool()], want[mask.bool()])
     torch.testing.assert_close(got_head[mask.bool()], want_head[mask.bool()])
+    torch.testing.assert_close(got_alternatives[mask.bool()], want_head[mask.bool()])
 
   def test_losses_are_their_definitions(self):
     g = torch.Generator().manual_seed(0)

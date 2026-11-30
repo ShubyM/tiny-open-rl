@@ -64,6 +64,7 @@ class NodeConn:
   workers: dict[str, WorkerView] = field(default_factory=dict)
   staged: set[str] = field(default_factory=set)
   active: set[str] = field(default_factory=set)
+  park_seq: int = 0
   plan: NodePlan = field(default_factory=NodePlan)
   last_pushed: bytes = b""
   push_ev: asyncio.Event = field(default_factory=asyncio.Event)
@@ -89,11 +90,8 @@ class Controller:
     self.next_wake: float | None = None
 
     grace = time.monotonic() + LEASE_MS / 1000
-    for _, nid, bid in self.db.live_owners():
+    for nid, bid in self.db.live_boots():
       self.nodes.setdefault(nid, NodeConn(nid, bid, gpus=0, until=grace))
-    for tc in self.db.claimed_commands():
-      if tc.owner:
-        self.nodes.setdefault(tc.owner[1], NodeConn(tc.owner[1], tc.owner[2], gpus=0, until=grace))
 
   @property
   def tick_s(self) -> float:
@@ -226,7 +224,7 @@ class Controller:
       self.samples.create(run, now)
     else:
       with self.db:
-        self.db.insert_run(TrainingRun(run, now))
+        self.db.save_run(TrainingRun(run, now))
     fields = ("role", "base", "rank", "exclusive", "train_run", "gpus")
     self.record_event(Ev.RUN_CREATED, {"run": run.id, **{k: getattr(run, k) for k in fields}})
     self.schedule()
@@ -238,7 +236,7 @@ class Controller:
     tr = TrainingRun(Run(run_id, base_model, rank, "", None, lora), now, status=RunStatus.SAVED)
     ckpt = Checkpoint(uri, version, size, now, None, False, meta)
     with self.db:
-      self.db.insert_run(tr)
+      self.db.save_run(tr)
       self.db.save_checkpoint(ckpt)
     return ckpt
 
@@ -268,9 +266,7 @@ class Controller:
       with self.db:
         for tc in cmds:
           self.db.save_reply(tc.cmd.request_id, err, now + REPLY_TTL)
-        self.db.update_run_state(
-          run_id, status=RunStatus.DELETED, owner=None, snapshot=None, deleted_at=now, counters=tr.counters
-        )
+        self.db.save_run(replace(tr, status=RunStatus.DELETED, owner=None, snapshot=None, deleted_at=now))
         self.db.remove_command(None, run_id, deleting=True)
       self.fair_ms.pop(run_id, None)
       for tc in cmds:
@@ -299,11 +295,11 @@ class Controller:
   def set_checkpoint_ttl(self, uri: str, ttl: int | None) -> bool:
     now = time.time()
     with self.db:
-      return self.db.set_checkpoint_ttl(uri, now + ttl if ttl else None, now)
+      return self.db.update_checkpoint(uri, now, expires_at=now + ttl if ttl else None)
 
   def set_checkpoint_public(self, uri: str, public: bool) -> bool:
     with self.db:
-      return self.db.set_checkpoint_public(uri, public, time.time())
+      return self.db.update_checkpoint(uri, time.time(), public=public)
 
   def copy_weights(
     self,
@@ -328,7 +324,7 @@ class Controller:
     copied = Checkpoint(dest_uri, src.version, src.size, now, now + ttl_seconds if ttl_seconds else None, False, meta)
     with self.db:
       if self.db.get_run(dest_run_id) is None:
-        self.db.insert_run(TrainingRun(Run(dest_run_id, base, rank, session_id or ""), now, status=RunStatus.SAVED))
+        self.db.save_run(TrainingRun(Run(dest_run_id, base, rank, session_id or ""), now, status=RunStatus.SAVED))
       self.db.save_checkpoint(copied)
     return dest_uri
 
@@ -527,8 +523,8 @@ class Controller:
             self.db.save_reply(other.cmd.request_id, err, now + REPLY_TTL)
       if checkpoint and reply.ok:
         self.db.save_checkpoint(checkpoint)
-      self.db.update_run_state(
-        rid, status=status, owner=next_owner, snapshot=snapshot, deleted_at=del_at, counters=counters
+      self.db.save_run(
+        replace(tr, status=status, owner=next_owner, snapshot=snapshot, deleted_at=del_at, counters=counters)
       )
       if dead and owner and not deleting:
         self.db.clear_owners_on(owner[1], owner[2], owner[0], lose=True)
@@ -593,25 +589,18 @@ class Controller:
     for cmd in batch:
       self.samples.claim(cmd, owner, block, now)
 
-  def detach_run(self, node: NodeConn, wid: str, run_id: str, tr: TrainingRun) -> None:
-    w = node.workers.get(wid)
-    if tr.status == RunStatus.LIVE and w is not None and run_id in w.loaded:
-      if (goal := node.plan.workers.get(wid)) is not None:
-        node.plan.workers[wid] = replace(goal, keep_runs=tuple(r for r in goal.keep_runs if r != run_id))
-      return
+  def apply_goals(self, node: NodeConn, workers: dict[str, WorkerGoal], stage: tuple[str, ...] = ()) -> None:
+    """Release omitted owners only after outstanding work and unsaved physical state are safe."""
+    busy = {tc.owner[0] for tc in self.db.claimed_commands(node.id, node.boot_id)}
     with self.db:
-      self.db.clear_run_owner(run_id, lose=False)
-
-  def evict_worker(self, node: NodeConn, wid: str) -> None:
-    w = node.workers.get(wid)
-    loaded = set(w.loaded) if w else set()
-    with self.db:
-      for tr in self.db.owned_runs(node.id, node.boot_id, wid):
-        if tr.status != RunStatus.LIVE:
-          self.db.clear_run_owner(tr.run.id, lose=False)
-        elif tr.run.id not in loaded:
-          self.db.clear_run_owner(tr.run.id, lose=True)
-    node.plan.workers.pop(wid, None)
+      for tr in self.db.owned_runs(node.id, node.boot_id):
+        wid, rid = tr.owner[0], tr.run.id
+        goal, reported = workers.get(wid), node.workers.get(wid)
+        if wid in busy or (goal is not None and rid in goal.keep_runs):
+          continue
+        if tr.status != RunStatus.LIVE or reported is None or rid not in reported.loaded:
+          self.db.clear_run_owner(rid, lose=True)
+    node.plan = NodePlan(workers=workers, stage=stage)
 
   def _train_calls(self, node: NodeConn) -> tuple[Grant, ...]:
     calls = []
@@ -673,18 +662,13 @@ class Controller:
 
     for node in self.nodes.values():
       if node.draining:
-        for wid in list(node.workers):
-          if not self.db.claimed_commands(node.id, node.boot_id, wid) and not self.samples.worker_items(
-            (wid, node.id, node.boot_id)
-          ):
-            self.evict_worker(node, wid)
-        node.plan = NodePlan()
+        self.apply_goals(node, {})
 
     if self.healthy_nodes():
       goals, stage_map, sched_dl = self.scheduler(self, now)
       deadlines.extend(sched_dl)
       for nid, node in self.healthy_nodes().items():
-        node.plan = NodePlan(workers=goals.get(nid, {}), stage=stage_map.get(nid, ()))
+        self.apply_goals(node, goals.get(nid, {}), stage_map.get(nid, ()))
 
     for node in self.nodes.values():
       self._wake_node(node)
@@ -701,13 +685,17 @@ class Controller:
     if (n := self.nodes.get(nid)) is not None and n.boot_id == bid:
       del self.nodes[nid]
     self.record_event(Ev.NODE_LOST, {"node": nid})
-    for tc in self.db.claimed_commands(nid, bid):
+    self._lose_workers(nid, bid)
+
+  def _lose_workers(self, nid: str, bid: str, wid: str | None = None) -> None:
+    for tc in self.db.claimed_commands(nid, bid, wid):
       err = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {tc.cmd.op}"))
       self.finish_train(tc.cmd.request_id, tc.owner, err, dead=True)
     with self.db:
-      self.db.add_fenced(bid)
-      self.db.clear_owners_on(nid, bid, lose=True)
-    self.samples.reclaim(lambda it: it.owner[1:] == (nid, bid))
+      if wid is None:
+        self.db.add_fenced(bid)
+      self.db.clear_owners_on(nid, bid, wid, lose=True)
+    self.samples.reclaim(lambda it: it.owner[1:] == (nid, bid) and (wid is None or it.owner[0] == wid))
 
   def expire_nodes(self) -> bool:
     now = time.monotonic()
@@ -719,13 +707,7 @@ class Controller:
   def _drop_worker(self, node: NodeConn, wid: str, *, emit_event: bool = True) -> None:
     node.workers.pop(wid, None)
     node.plan.workers.pop(wid, None)
-    owner = (wid, node.id, node.boot_id)
-    for tc in self.db.claimed_commands(node.id, node.boot_id, wid):
-      err = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {tc.cmd.op}"))
-      self.finish_train(tc.cmd.request_id, tc.owner, err, dead=True)
-    self.samples.reclaim(lambda it: it.owner == owner)
-    with self.db:
-      self.db.clear_owners_on(node.id, node.boot_id, wid, lose=True)
+    self._lose_workers(node.id, node.boot_id, wid)
     if emit_event:
       self.record_event(Ev.UNPLACED, {"proc": wid, "node": node.id})
 
@@ -766,8 +748,8 @@ class Controller:
     ack: list[str] = []
     for s in snap.saved:
       with self.db:
-        self.db.commit_snapshot(s.run_id, (s.worker, node.id, node.boot_id), s.version)
-      ack.append(f"save:{s.worker}:{s.run_id}")
+        self.db.commit_snapshot(s, (s.worker, node.id, node.boot_id))
+      ack.append(s.ack_id)
 
     on_done_cb = getattr(self.scheduler, "on_done", None)
     for d in snap.done:
@@ -800,13 +782,15 @@ class Controller:
           duration_s=d.duration_s,
           now=now,
         )
-      ack.append(d.req_id)
+      ack.append(d.ack_id)
 
     on_park_cb = getattr(self.scheduler, "on_park", None)
-    for wid, dur in snap.parked:
-      if on_park_cb:
-        on_park_cb(node.id, wid, dur)
-      ack.append(f"park:{wid}")
+    park_seq = node.park_seq
+    for p in snap.parked:
+      if p.seq > park_seq and on_park_cb:
+        on_park_cb(node.id, p.worker, p.duration_s)
+      node.park_seq = max(node.park_seq, p.seq)
+      ack.append(p.ack_id)
 
     for wid in sorted(prev_workers - rep_workers.keys()):
       self._drop_worker(node, wid, emit_event=True)

@@ -18,7 +18,25 @@ from test.test_process import require_unix
 from test.test_sampler import JOB
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Checkpoint, Completion, NodeSnapshot, Op, Reply, Role, Run, RunStatus, WorkerSpec, WorkerView
+from tinyrl.types import (
+  Checkpoint,
+  Cmd,
+  Completion,
+  Effect,
+  Grant,
+  NodePlan,
+  NodeSnapshot,
+  Op,
+  Parked,
+  Reply,
+  Role,
+  Run,
+  RunStatus,
+  SavedSnap,
+  WorkerGoal,
+  WorkerSpec,
+  WorkerView,
+)
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
 
@@ -369,7 +387,7 @@ class TestNodeDaemon(BusTest):
     other_spec = WorkerSpec(Role.TRAINER, base, False, True, None, 1)
     node.workers["other"] = WorkerHandle("other", other_spec, handle.model, resident=(0,))
     try:
-      await handle.ensure_gpu((1,))
+      await handle.ensure_gpu((1,), node.workers.values())
       self.assertEqual(handle.model.proc.pid, first)
       self.assertEqual(handle.resident, (1,))
     finally:
@@ -517,7 +535,7 @@ class TestNodeDaemon(BusTest):
     req = self.bus.submit_command(b, Op.CREATE_MODEL, json.dumps({"base_model": "b", "rank": 4, "lora": LORA}).encode())
     try:
       await self.until(parking.is_set, node)
-      snap = self.background(node._save_run("holder", holder, a))
+      snap = self.background(node._maintain(holder, "save_run", a))
       for _ in range(5):
         await asyncio.sleep(0)
       self.assertFalse(snap.done())
@@ -625,21 +643,141 @@ class TestNodeDaemon(BusTest):
     self.assertIn("w1", daemon.workers)
     model.close.assert_not_awaited()
     self.bus.sync(
-      NodeSnapshot(
-        "node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=(), done=(done,)
-      )
+      NodeSnapshot("node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=(), done=(done,))
     )
     self.assertIn("w1", self.bus.nodes["node"].workers)
     self.assertEqual(self.bus.queued_and_in_flight("samp-1"), {"live": True, "queued": 1, "in_flight": []})
     self.assertIsNone(await self.bus.wait_for_reply(req, 0))
 
-  async def test_worker_handle_close_bounds_retries_and_clears_resident(self):
+  async def test_worker_handle_keeps_gpu_reserved_when_close_fails(self):
     model = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("stuck")))
     handle = WorkerHandle("w1", WorkerSpec(), model, resident=(0,))
     with patch("tinyrl.node.TICK", 0.001):
-      await asyncio.wait_for(handle.close(), 1.0)
-    self.assertEqual(handle.resident, ())
+      with self.assertRaisesRegex(RuntimeError, "stuck"):
+        await asyncio.wait_for(handle.close(), 1.0)
+    self.assertEqual(handle.resident, (0,))
     self.assertEqual(model.close.await_count, 5)
+
+  async def test_slow_resume_reserves_gpu_without_blocking_an_independent_gpu(self):
+    node = self.node(gpus=2, real=True)
+    entered, closing, release_close = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_resume(_):
+      entered.set()
+      await asyncio.Event().wait()
+
+    async def slow_close():
+      closing.set()
+      await release_close.wait()
+
+    for wid in ("a", "b", "c"):
+      model = SimpleNamespace(
+        resume=AsyncMock(), close=AsyncMock(), execute=AsyncMock(return_value=Reply(True, "x", b"")), proc=None
+      )
+      node.workers[wid] = WorkerHandle(wid, WorkerSpec(Role.SAMPLER), model)
+    a, b, c = node.workers.values()
+    a.model.resume.side_effect, a.model.close.side_effect = slow_resume, slow_close
+
+    def grant(w, gpu):
+      return Grant(w.id, w.spec, (gpu,), Cmd(w.id, "1-1", Op.SAMPLE, b"{}"), attempt=0)
+
+    pending = self.background(node.execute(grant(a, 0)))
+    try:
+      await entered.wait()
+      self.assertFalse((await node.execute(grant(b, 0))).ok)
+      self.assertTrue((await asyncio.wait_for(node.execute(grant(c, 1)), 1)).ok)
+      self.assertFalse(pending.done())
+      self.assertEqual((a.resident, c.resident), ((0,), (1,)))
+      pending.cancel()
+      await closing.wait()
+      self.assertEqual(a.resident, (0,))
+    finally:
+      release_close.set()
+    await asyncio.gather(pending, return_exceptions=True)
+    self.assertEqual(a.resident, ())
+    self.assertNotIn("a", node.workers)
+
+  async def test_clear_does_not_restart_maintenance_from_cancelled_sampling(self):
+    node = self.node(gpus=2, real=True)
+    entered = asyncio.Event()
+
+    async def sample(*args, **kwargs):
+      entered.set()
+      await asyncio.Event().wait()
+
+    trainer = SimpleNamespace(call=AsyncMock(), close=AsyncMock(), proc=None)
+    sampler = SimpleNamespace(execute=sample, close=AsyncMock(), proc=None)
+    train_spec, sample_spec = WorkerSpec(), WorkerSpec(Role.SAMPLER)
+    worker = node.workers["t"] = WorkerHandle("t", train_spec, trainer, resident=(0,))
+    worker.loaded["r"], worker.dirty = False, {"r"}
+    node.workers["s"] = WorkerHandle("s", sample_spec, sampler, resident=(1,))
+    call = Grant("s", sample_spec, (1,), Cmd("s", "1-1", Op.SAMPLE, b"{}"), attempt=0)
+    node.apply(
+      NodePlan(
+        workers={"t": WorkerGoal(train_spec, (0,), ("r",)), "s": WorkerGoal(sample_spec, (1,))},
+        calls=(call,),
+        want_samples=(call.req_id,),
+      )
+    )
+    await entered.wait()
+    await node.clear()
+    self.assertEqual((node.workers, node.active, node.maint_tasks), ({}, {}, {}))
+    trainer.call.assert_not_awaited()
+    trainer.close.assert_awaited_once()
+    sampler.close.assert_awaited_once()
+
+  async def test_stale_acknowledgements_preserve_newer_reports_and_dirty_state(self):
+    node = self.node(real=True)
+    model = SimpleNamespace(close=AsyncMock(), proc=None)
+    spec = WorkerSpec()
+    worker = node.workers["w"] = WorkerHandle("w", spec, model, resident=(0,))
+    worker.loaded["r"], worker.dirty = False, {"r"}
+    goals = {"w": WorkerGoal(spec, (0,), ("r",))}
+    newer = Completion("sample/1-1", "s", attempt=1)
+    saved = SavedSnap("w", "r", "new-version")
+    parked = Parked("w", 2, 0.5)
+    reports = {newer.req_id: newer, "save:w:r": saved, "park:w": parked}
+    node.outbox.update(reports)
+
+    node.apply(
+      NodePlan(
+        workers=goals,
+        ack=(
+          Completion(newer.req_id, "s", attempt=0).ack_id,
+          SavedSnap("w", "r", "old-version").ack_id,
+          Parked("w", 1, 0.5).ack_id,
+        ),
+      )
+    )
+    self.assertEqual(node.outbox, reports)
+    self.assertEqual(worker.dirty, {"r"})
+
+    matching = (newer.ack_id, saved.ack_id, parked.ack_id)
+    node.apply(NodePlan(workers=goals, ack=matching))
+    self.assertEqual((node.outbox, worker.dirty), ({}, set()))
+    worker.dirty.add("r")  # a later mutation must survive replay of an already consumed acknowledgement
+    node.apply(NodePlan(workers=goals, ack=matching))
+    self.assertEqual(worker.dirty, {"r"})
+
+  async def test_training_waits_for_save_ack_before_mutating_that_run(self):
+    node = self.node(real=True)
+    run = Run("r", "base", 4)
+    reply = Reply(True, "application/json", b"{}")
+    model = SimpleNamespace(call=AsyncMock(return_value=(reply, Effect(True, True))), close=AsyncMock(), proc=None)
+    worker = node.workers["w"] = WorkerHandle("w", run.spec, model, resident=(0,))
+    worker.loaded["r"], worker.dirty = False, {"r"}
+    saved = node.outbox["save:w:r"] = SavedSnap("w", "r", "snapshot")
+    call = Grant("w", run.spec, (0,), Cmd("r", "1-1", Op.OPTIM_STEP, b"{}"), run)
+    goals = {"w": WorkerGoal(run.spec, (0,), ("r",))}
+    node.apply(NodePlan(workers=goals, calls=(call,)))
+    self.assertEqual(node.active, {})
+    model.call.assert_not_awaited()
+    node.apply(NodePlan(workers=goals, calls=(call,), ack=(saved.ack_id,)))
+    await asyncio.gather(*(task for _, task in node.active.values()))
+    self.assertEqual(worker.dirty, {"r"})
+    model.call.assert_awaited_once()
+    node.apply(NodePlan(workers=goals, ack=(saved.ack_id,)))
+    self.assertEqual(worker.dirty, {"r"})
 
 
 if __name__ == "__main__":

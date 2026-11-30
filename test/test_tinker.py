@@ -63,12 +63,14 @@ class TestTinkerSDK(unittest.TestCase):
       print(out.stdout)
       self.assertEqual(out.returncode, 0, out.stderr[-3000:])
 
-      model_id = out.stdout.split("model ")[1].split()[0]
+      sampler_path = next(
+        line.removeprefix("sampler ") for line in out.stdout.splitlines() if line.startswith("sampler ")
+      )
 
       async def published() -> Checkpoint | None:
         db = Controller(env["TINYRL_DB"])
         try:
-          return db.get_checkpoint(f"tinker://{model_id}/sampler_weights/final")
+          return db.get_checkpoint(sampler_path)
         finally:
           await db.aclose()
 
@@ -207,13 +209,13 @@ up = rest.external_weights_upload_start(
   base_model=base_model, lora_config=types.LoraConfig(rank=4), destination_project_id="proj-ext"
 ).result()
 for fname, u in up.urls.items():
-  req = urllib.request.Request(u, data=downloaded[fname], method="PUT")
+  req = urllib.request.Request(getattr(u, "url", u), data=downloaded[fname], headers=dict(getattr(u, "headers", {})), method="PUT")
   with urllib.request.urlopen(req) as resp:
     assert resp.status == 200
 fin1 = rest.external_weights_upload_finish(up.upload_id).result()
 fin2 = rest.external_weights_upload_finish(up.upload_id).result()
 assert fin1.tinker_path == fin2.tinker_path
-tc.load_state(fin1.tinker_path).result()
+svc.create_training_client_from_state(fin1.tinker_path).result()
 
 copied = rest.copy_weights(ext_path, destination_project_id="proj-copy").result()
 assert copied != ext_path

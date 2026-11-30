@@ -18,7 +18,7 @@ from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Charge, Cmd, NodeSnapshot, Op, Role, Run
 from tinyrl.workers.accounting import Wave
-from tinyrl.workers.sampler import Out, Sampler, Seq, encode
+from tinyrl.workers.sampler import Out, Sampler, Seq, encode, encode_target_prompt
 
 JOB = {
   "prompt": [1, 2, 3],
@@ -86,6 +86,22 @@ class TestSampler(BusTest):
     self.assertEqual(np.frombuffer(stk.token_ids, np.int32).tolist(), [7])
     self.assertEqual(np.frombuffer(stk.logprobs, np.float32).tolist(), [-0.5])
     self.assertEqual(res.sequences[0].stop_reason, pb.STOP_REASON_LENGTH)
+
+  def test_dense_and_sparse_prompt_targets_use_the_same_token_scores(self):
+    rows = [None, {1: -1.0, 2: -2.0}, None, {3: -3.0}]
+    dense = {"shape": [4, 2], "data": [1, 9, -1, 2, 3, -1, 7, -1]}
+    got, shape, crow, col = encode_target_prompt(dense, rows)
+    np.testing.assert_equal(got, [-1.0, wire.MASK_LOGPROB, 0.0, wire.MASK_LOGPROB, -3.0, 0.0, wire.MASK_LOGPROB, 0.0])
+    self.assertEqual((shape, crow, col), ([4, 2], None, None))
+    sparse = {
+      "shape": [4, 2],
+      "data": [1, 2, 3, -1],
+      "sparse_crow_indices": [0, 1, 2, 4, 4],
+      "sparse_col_indices": [0, 1, 0, 1],
+    }
+    vals, shape, crow, col = encode_target_prompt(sparse, rows)
+    np.testing.assert_equal(vals, got[[0, 3, 4, 5]])
+    self.assertEqual((shape, crow, col), ([4, 2], sparse["sparse_crow_indices"], sparse["sparse_col_indices"]))
 
   async def test_api_samples_base_lora_and_full_finetunes(self):
     base = f"{tempfile.mkdtemp()}/tiny"
@@ -383,6 +399,16 @@ class TestSampler(BusTest):
     self.assertFalse(sampler.running.load_cancelled)
     release.set()
     self.assertTrue((await asyncio.wait_for(t2, 2.0)).ok)
+    self.assertEqual((wave.active, sampler.loads), (0, {}))
+
+    started.clear()
+    release.clear()
+    last = asyncio.create_task(sampler.load_shared(("/tmp/c", "v2"), wave, Charge()))
+    await started.wait()
+    last.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await last
+    self.assertTrue(sampler.running.load_cancelled)
     self.assertEqual((wave.active, sampler.loads), (0, {}))
 
 

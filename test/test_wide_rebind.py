@@ -11,12 +11,12 @@ from test.helpers import BusTest, new_id
 from test.test_api import proto_body
 from tinyrl.control.policy import Worker, plan_gpus
 from tinyrl.storage.store import Store
-from tinyrl.types import Op, Run
+from tinyrl.types import Op, Run, WorkerSpec
 
 
 class TestWideSelection(unittest.TestCase):
   def test_exclusive_prefers_to_leave_a_parked_gangs_block_available(self):
-    workers = {"gang": Worker(gpus=2, bound=(0, 1), gang=True), "other": Worker(exclusive=True)}
+    workers = {"gang": Worker(WorkerSpec(gpus=2), bound=(0, 1)), "other": Worker(WorkerSpec(exclusive=True))}
     self.assertEqual(plan_gpus(workers, 4, 1)[0], {"other": (2,), "gang": (0, 1)})
     self.assertEqual(plan_gpus(workers, 2, 1)[0], {"other": (0,)})
 

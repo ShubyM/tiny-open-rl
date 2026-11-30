@@ -5,7 +5,20 @@ import numpy as np
 
 from tinyrl import wire
 from tinyrl.proto import tinker_public_pb2 as pb
-from tinyrl.types import Cmd, Completion, Effect, Grant, NodePlan, NodeSnapshot, Op, Reply, Role, Run, WorkerSpec
+from tinyrl.types import (
+  Cmd,
+  Completion,
+  Effect,
+  Grant,
+  NodePlan,
+  NodeSnapshot,
+  Op,
+  Parked,
+  Reply,
+  Role,
+  Run,
+  WorkerSpec,
+)
 
 
 class TestRequests(unittest.TestCase):
@@ -103,6 +116,7 @@ class TestNodeWire(unittest.TestCase):
         Completion(train.req_id, train.worker, reply=reply, effect=Effect(loaded=True, mutated=True)),
         Completion(sample.req_id, sample.worker, reply=reply, attempt=0),
       ),
+      parked=(Parked(train.worker, 1, 0.25),),
     )
     self.assertEqual(msgspec.msgpack.decode(msgspec.msgpack.encode(snap), type=NodeSnapshot), snap)
 

@@ -148,6 +148,52 @@ class TestAPI(BusTest):
       response = await self.post("save_weights", json={"model_id": run_id, "path": bad})
       self.assertEqual(response.status_code, 400)
 
+  async def test_sdk_restore_creates_a_deduplicated_run_with_weights_and_optimizer(self):
+    for full in (False, True):
+      with self.subTest(full=full):
+        source = await self.create_model(
+          user_metadata={"openrl.fine_tuning_type": "full"} if full else {},
+          lora_config={"rank": 4, "seed": 0, "lora_dropout": 0, "lora_alpha": 7},
+        )
+        await self.result(await self.post("forward_backward", content=proto_body(source, n=3), headers=PROTO))
+        await self.result(
+          await self.post("optim_step", json={"model_id": source, "adam_params": {"learning_rate": 0.01}})
+        )
+        saved = (await self.result(await self.post("save_weights", json={"model_id": source, "path": "resume"}))).json()
+        old_model = self.node.processes[self.worker(source)].trainer.model
+        expected = {k: t.clone() for k, t in old_model.training_state(source)[0].items()}
+        self.assertTrue(any(k.endswith(".exp_avg") for k in expected))
+
+        session = (
+          await self.post(
+            "create_session", json={"tags": ["openrl.account=restored", "openrl.gpus=2", "openrl.exclusive=true"]}
+          )
+        ).json()["session_id"]
+        body = {"session_id": session, "model_seq_id": 0, "path": saved["path"], "optimizer": True}
+        submitted = await self.post("load_weights", json=body)
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        run_id = f"{session}:train:0"
+        self.assertEqual(submitted.json()["model_id"], run_id)
+        self.assertEqual((await self.post("load_weights", json=body)).json(), submitted.json())
+        result = (await self.result(submitted)).json()
+        self.assertEqual((result["type"], result["model_id"], result["path"]), ("load_weights", run_id, saved["path"]))
+        restored = self.bus.db.get_run(run_id)
+        self.assertEqual(restored.run.lora["lora_alpha"], 7)
+        self.assertEqual(restored.run.lora["lora_dropout"], 0)
+        self.assertEqual(
+          (restored.run.rank, restored.run.gpus, restored.run.account, restored.run.exclusive),
+          (0 if full else 4, 2, "restored", True),
+        )
+        new_model = self.node.processes[self.worker(run_id)].trainer.model
+        actual = new_model.training_state(run_id)[0]
+        self.assertEqual(actual.keys(), expected.keys())
+        for key in expected:
+          self.assertTrue(torch.equal(actual[key], expected[key]), key)
+        self.assertEqual(restored.counters["cmds"], 1)
+        self.bus.delete_checkpoint(saved["path"])
+        self.assertEqual((await self.post("load_weights", json=body)).json(), submitted.json())
+        self.assertEqual((await self.result(submitted)).json(), result)
+
   async def test_checkpoints_are_listed_expire_and_delete(self):
     run_id = await self.create_model()
     await self.result(await self.post("save_weights", json={"model_id": run_id, "path": "final", "ttl_seconds": 7200}))
@@ -618,7 +664,7 @@ class TestAPI(BusTest):
       gpus=self.node.gpus,
       workers=tuple(w.view() for w in self.node.workers.values()),
     )
-    [first] = [t for t in self.bus.sync(hello).train if t.cmd.run == run_id]
+    [first] = [t for t in self.bus.sync(hello).calls if t.cmd.run == run_id]
     self.assertEqual(first.cmd.request_id, id0)
 
     await self.bus.aclose()
@@ -631,7 +677,7 @@ class TestAPI(BusTest):
     self.store.sweep(self.store.versions() - set(self.bus.live_versions()), 0)
 
     # The queued commands retain their own inputs across a restart, sample expiry, and store GC sweep.
-    [redelivered] = [t for t in self.bus.sync(hello).train if t.cmd.run == run_id]
+    [redelivered] = [t for t in self.bus.sync(hello).calls if t.cmd.run == run_id]
     self.assertEqual(redelivered, first)
     await self.node.drain(run_id)
     for req_id in (id0, id1):

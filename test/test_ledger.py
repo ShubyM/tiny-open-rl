@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,8 +19,8 @@ from tinyrl.storage.store import Store
 from tinyrl.types import (
   MAX_SEQS,
   Charge,
-  Completion,
   Checkpoint,
+  Completion,
   Effect,
   Ev,
   NodePlan,
@@ -260,7 +261,7 @@ class TestLedger(BusTest):
     acked = self.bus.sync(
       NodeSnapshot("n1", "b1", gpus=1, draining=True, workers=(wv,), saved=(SavedSnap(t1.worker, run_id, snap_ver),))
     )
-    self.assertIn(f"save:{t1.worker}:{run_id}", acked.ack)
+    self.assertIn(SavedSnap(t1.worker, run_id, snap_ver).ack_id, acked.ack)
     info = self.bus.get_run(run_id)
     self.assertIsNone(info.get("owner"))
     self.assertEqual(info["snapshot"], snap_ver)
@@ -496,9 +497,7 @@ class TestLedger(BusTest):
     self.bus.create_run(Run("r1", "base", 4))
     tr = self.bus.db.get_run("r1")
     with self.bus.db:
-      self.bus.db.update_run_state(
-        "r1", status=RunStatus.SAVED, owner=None, snapshot="missing-snap", deleted_at=0.0, counters=tr.counters
-      )
+      self.bus.db.save_run(replace(tr, status=RunStatus.SAVED, snapshot="missing-snap"))
     self.bus.submit_command("r1", Op.OPTIM_STEP, b"{}")
     [t] = train_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     err = Reply.error(ValueError("no checkpoint for version missing-snap"))
@@ -570,7 +569,7 @@ class TestLedger(BusTest):
       )
     )
     self.assertEqual(after.workers, {})
-    self.assertIn(f"save:{t_tr.worker}:tr", after.ack)
+    self.assertIn(SavedSnap(t_tr.worker, "tr", "snap-tr").ack_id, after.ack)
     self.assertEqual(ctrl.get_run("tr")["snapshot"], "snap-tr")
 
 
@@ -803,7 +802,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
           saved=(SavedSnap(wid, "a", "snap-a"), SavedSnap(wid, "b", "snap-b")),
         )
       )
-      self.assertEqual(set(acked.ack), {f"save:{wid}:a", f"save:{wid}:b"})
+      self.assertEqual(set(acked.ack), {SavedSnap(wid, "a", "snap-a").ack_id, SavedSnap(wid, "b", "snap-b").ack_id})
       self.assertEqual(acked.workers, {})
       self.assertEqual((ctrl.get_run("a")["snapshot"], ctrl.get_run("b")["snapshot"]), ("snap-a", "snap-b"))
 
@@ -901,11 +900,11 @@ class TestClaimStorage(BusTest):
             else {"done": (Completion(req, call.worker, True, ok(), Charge(gpu_ms=5), attempt=call.attempt),)}
           )
           snap = NodeSnapshot(node, "b", gpus=1, workers=(worker,), **result)
-          self.assertIn(req, ctrl.sync(snap).ack)
+          self.assertIn(snap.done[0].ack_id, ctrl.sync(snap).ack)
           timing = pager.timing(node, call.worker)
           first = (timing.gpu_ms, timing.hold_until, timing.idle_until)
           self.assertEqual(first[0], 5)
-          self.assertIn(req, ctrl.sync(snap).ack)
+          self.assertIn(snap.done[0].ack_id, ctrl.sync(snap).ack)
           self.assertEqual((timing.gpu_ms, timing.hold_until, timing.idle_until), first)
           self.assertEqual(ctrl.db.load_accounts()[0]["a"], 5)
         finally:
@@ -940,8 +939,8 @@ class TestClaimStorage(BusTest):
     self.assertEqual(self.bus.samples.completion_cursor, 0)
     self.assertEqual(self.bus.db.load_accounts()[0].get("a", 0), 0)
     self.assertEqual(sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1))), (call,))
-    self.assertEqual(self.bus.sync(snap).ack, (req,))
-    self.assertEqual(self.bus.sync(snap).ack, (req,))
+    self.assertEqual(self.bus.sync(snap).ack, (done.ack_id,))
+    self.assertEqual(self.bus.sync(snap).ack, (done.ack_id,))
     self.assertEqual(await self.bus.wait_for_reply(req, 0), ok())
     self.assertEqual(self.bus.samples.completion_cursor, 1)
     self.assertEqual(self.bus.samples.q_bytes, 0)
@@ -967,14 +966,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
       self.ctrl.create_run(Run(r, "base", 8))
       tr = self.ctrl.db.get_run(r)
       with self.ctrl.db:
-        self.ctrl.db.update_run_state(
-          r,
-          status=RunStatus.LIVE,
-          owner=("w", "n", self.node.boot_id),
-          snapshot=None,
-          deleted_at=0.0,
-          counters=tr.counters,
-        )
+        self.ctrl.db.save_run(replace(tr, status=RunStatus.LIVE, owner=("w", "n", self.node.boot_id)))
     await self.node.step_once()
 
   async def test_stop_saves_other_runs_and_retries_only_the_failed_snapshot(self):
@@ -1002,7 +994,8 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
   async def test_detach_keeps_source_until_controller_acknowledges_snapshot(self):
     self.model.call.return_value = "snap-b"
-    self.ctrl.detach_run(self.ctrl.nodes["n"], "w", "b", self.ctrl.db.get_run("b"))
+    node = self.ctrl.nodes["n"]
+    self.ctrl.apply_goals(node, {"w": replace(node.plan.workers["w"], keep_runs=("a",))})
     self.ctrl.schedule()
     plan = poll_plan(self.ctrl, "n", self.node.boot_id)
     self.assertEqual(plan.workers["w"].keep_runs, ("a",))
@@ -1031,7 +1024,8 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
   async def test_scale_out_detach_respects_failed_saves_backoff(self):
     self.model.call.side_effect = [OSError("storage unavailable"), "snap-b"]
-    self.ctrl.detach_run(self.ctrl.nodes["n"], "w", "b", self.ctrl.db.get_run("b"))
+    node = self.ctrl.nodes["n"]
+    self.ctrl.apply_goals(node, {"w": replace(node.plan.workers["w"], keep_runs=("a",))})
     self.ctrl.schedule()
     plan = poll_plan(self.ctrl, "n", self.node.boot_id)
     self.assertEqual(plan.workers["w"].keep_runs, ("a",))
@@ -1090,9 +1084,7 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     self.assertLess(unseen.attempt, west_claim.attempt)
     self.assertLess(west_claim.attempt, current.attempt)
     stale_failure = Completion(current.req_id, current.worker, False, attempt=unseen.attempt)
-    plan = ctrl.sync(
-      NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,), done=(stale_failure,))
-    )
+    plan = ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,), done=(stale_failure,)))
     item = ctrl.samples.endpoints["sample"].queue[current.req_id]
     self.assertEqual((item.owner, item.attempt), ((current.worker, "east", "east"), current.attempt))
     self.assertIn(current.req_id, plan.want_samples)

@@ -175,28 +175,21 @@ def target_logprobs(
     loss = LigerFusedLinearCrossEntropyLoss(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
     return -loss.view(targets.shape)
 
-  def chunk_lp(h: torch.Tensor, t: torch.Tensor, tk: torch.Tensor | None = None):
+  def chunk_lp(h: torch.Tensor, t: torch.Tensor):
     logits = head(h)
     if softcap:
       logits = torch.tanh(logits / softcap) * softcap
     logits = logits.float()
-    lse = logits.logsumexp(-1)
-    lp = logits.gather(-1, t[:, None])[:, 0] - lse
-    return lp if tk is None else (lp, logits.gather(-1, tk) - lse[:, None])
+    return logits.gather(-1, t) - logits.logsumexp(-1, keepdim=True)
 
-  if topk_ids is None and targets.ndim == 2:
-    chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK))
-    return torch.cat([checkpoint(chunk_lp, h, t, use_reentrant=False) for h, t in chunks]).view(targets.shape)
+  selected = targets.reshape(len(hidden), -1)
+  if topk_ids is not None:
+    selected = torch.cat((selected, topk_ids.reshape(len(hidden), -1)), dim=-1)
+  chunks = zip(hidden.split(CHUNK), selected.split(CHUNK))
+  lp = torch.cat([checkpoint(chunk_lp, h, t, use_reentrant=False) for h, t in chunks])
   if topk_ids is None:
-    k = targets.shape[-1]
-    chunks = zip(hidden.split(CHUNK), targets.reshape(-1, k).split(CHUNK))
-    return torch.cat([checkpoint(chunk_lp, h, tk[:, 0], tk, use_reentrant=False)[1] for h, tk in chunks]).view(
-      targets.shape
-    )
-  k = topk_ids.shape[-1]
-  chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK), topk_ids.reshape(-1, k).split(CHUNK))
-  pairs = [checkpoint(chunk_lp, h, t, tk, use_reentrant=False) for h, t, tk in chunks]
-  return torch.cat([p[0] for p in pairs]).view(targets.shape), torch.cat([p[1] for p in pairs]).view(*targets.shape, k)
+    return lp.view(targets.shape)
+  return lp[:, 0].view(targets.shape), lp[:, 1:].view(topk_ids.shape)
 
 
 # ***** model *****
@@ -362,19 +355,17 @@ class Model:
 
     # on the gpu autocast runs the adapters' matmuls in bf16 anyway, so PEFT's upcast of each layer's input to the fp32 adapter only adds casts
     gpu = lm.device.type == "cuda"
-    rank2_targets = bool(data and data[0].inputs["target_tokens"].ndim == 2)
+    dummy = wire.Datum(
+      np.zeros(1, np.int32),
+      {
+        "target_tokens": np.zeros((1, *(data[0].inputs["target_tokens"].shape[1:] if data else ())), np.int64),
+        "weights": np.zeros(1, np.float32),
+      },
+    )
     try:
       with torch.set_grad_enabled(not forward_only), disable_input_dtype_casting(lm, active=gpu):
         for step in range(steps):
           batch = passes[step] if step < len(passes) else []
-          if rank2_targets:
-            k_tgt = data[0].inputs["target_tokens"].shape[1]
-            dummy = wire.Datum(
-              np.zeros(1, np.int32),
-              {"target_tokens": np.zeros((1, k_tgt), np.int64), "weights": np.zeros(1, np.float32)},
-            )
-          else:
-            dummy = wire.Datum(np.zeros(1, np.int32), {"weights": np.zeros(1, np.float32)})
           seq = [data[i] for i in batch] or [dummy]
           blens = [lengths[i] for i in batch] or [1]
           x = (
