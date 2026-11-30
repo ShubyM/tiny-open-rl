@@ -1,4 +1,4 @@
-"""Durable SQLite WAL store: the sole owner of durable state and the only module in tinyrl that speaks SQL."""
+"""Shared SQLite ledger: durable training in main, ephemeral sampling in an attached memory database."""
 
 from __future__ import annotations
 
@@ -445,7 +445,7 @@ class DB:
   def queue_counts(self, *, sample: bool = False) -> dict[str, int]:
     return dict(self.execute(f"SELECT run_id, COUNT(*) FROM {schema(sample)}.commands GROUP BY run_id"))
 
-  def requests(
+  def _requests(
     self,
     where: str,
     params: tuple = (),
@@ -460,22 +460,22 @@ class DB:
     sql = f"SELECT {cols} FROM {schema(sample)}.commands WHERE {where} ORDER BY {order} LIMIT ?"
     return [_cmd_from_row(row) for row in self.execute(sql, (*params, limit))]
 
-  def run_commands(self, run_id: str, *, sample: bool = False) -> list[RequestState]:
-    return self.requests("run_id=?", (run_id,), sample=sample)
+  def run_commands(self, run_id: str | None = None, *, sample: bool = False) -> list[RequestState]:
+    return self._requests("run_id=?", (run_id,), sample=sample) if run_id is not None else self._requests("1", sample=sample)
 
   def head_command(self, run_id: str) -> RequestState | None:
-    rows = self.requests("run_id=?", (run_id,), limit=1)
+    rows = self._requests("run_id=?", (run_id,), limit=1)
     return rows[0] if rows else None
 
   def get_command(self, req_id: str, *, hydrate: bool = False, sample: bool = False) -> RequestState | None:
-    rows = self.requests("id=?", (req_id,), sample=sample, hydrate=hydrate, limit=1)
+    rows = self._requests("id=?", (req_id,), sample=sample, hydrate=hydrate, limit=1)
     return rows[0] if rows else None
 
   def claimed_commands(
     self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None, *, sample: bool = False
   ) -> list[RequestState]:
     where, params = _owner_filter(node_id, boot_id, wid)
-    return self.requests(where, params, sample=sample, order="claim_seq" if sample else "seq")
+    return self._requests(where, params, sample=sample, order="claim_seq" if sample else "seq")
 
   def claim_command(
     self,
@@ -531,14 +531,14 @@ class DB:
         break
       self.execute("DELETE FROM ephemeral.replies WHERE id=?", victim)
 
-  def discard_sample_replies(self, ids) -> None:
+  def discard_sample_replies(self, ids: Iterable[str]) -> None:
     self.conn.executemany("DELETE FROM ephemeral.replies WHERE id=?", ((rid,) for rid in ids))
 
   def sample_heads(self, runs: Iterable[str], staged: set[str], allow_base: bool = True) -> dict[str, RequestState]:
     out = {}
     versions = json.dumps(sorted(staged))
     for rid in runs:
-      rows = self.requests(
+      rows = self._requests(
         "run_id=? AND owner_wid IS NULL AND ((? AND version IS NULL) OR version IN (SELECT value FROM json_each(?)))",
         (rid, allow_base, versions),
         sample=True,
@@ -549,10 +549,8 @@ class DB:
     return out
 
   def sample_batch(self, rid: str, version: str | None, limit: int) -> list[Cmd]:
-    return [
-      r.cmd
-      for r in self.requests("run_id=? AND owner_wid IS NULL AND version IS ?", (rid, version), sample=True, limit=limit)
-    ]
+    rows = self._requests("run_id=? AND owner_wid IS NULL AND version IS ?", (rid, version), sample=True, limit=limit)
+    return [r.cmd for r in rows]
 
   def pending_sample(self, req_id: str, owner: Owner | None, attempt: int) -> tuple[RunState, RequestState] | None:
     ep = self.get_run(req_id.partition("/")[0], sample=True)
@@ -589,7 +587,8 @@ class DB:
       "SELECT snapshot FROM training_runs WHERE status != 'deleted' AND snapshot IS NOT NULL"
     ):
       vers.add(snap)
-    return vers | {v for (v,) in self.execute("SELECT DISTINCT version FROM ephemeral.commands WHERE version IS NOT NULL")}
+    vers.update(v for (v,) in self.execute("SELECT DISTINCT version FROM ephemeral.commands WHERE version IS NOT NULL"))
+    return vers
 
   # --- accounts ---
 

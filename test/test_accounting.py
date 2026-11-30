@@ -25,9 +25,7 @@ class TestAccounting(BusTest):
     node = TestNode(self.bus, store=store, gpus=2, node="node")
     self.addAsyncCleanup(node.aclose)
     await node.bind("worker", *runs)
-    spec = (
-      self.bus.db.get_run(runs[0], sample=role == Role.SAMPLER).run.spec
-    )
+    spec = self.bus.db.get_run(runs[0], sample=role == Role.SAMPLER).run.spec
     return node, spec
 
   def service(self) -> dict[str, float]:

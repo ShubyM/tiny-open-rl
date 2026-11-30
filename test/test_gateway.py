@@ -51,7 +51,7 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(s2.status_code, 200)
     self.assertEqual(s1.json()["request_id"], s2.json()["request_id"])
 
-    samplers = [r for r, ep in self.bus.samples.endpoints.items() if ep.live and r.startswith("samp-")]
+    samplers = [ep.run.id for ep in self.bus.list_sampling_runs() if ep.run.id.startswith("samp-")]
     self.assertEqual(len(samplers), 1)
 
   async def test_rejects_invalid_gpus(self):
@@ -75,7 +75,7 @@ class TestGatewayDedupe(BusTest):
         "/api/v1/save_weights_for_sampler", json={"model_id": "r1", "sampling_session_seq_id": 0}
       )
     self.assertEqual(res.status_code, 404)
-    self.assertEqual(list(self.bus.samples.endpoints), [])
+    self.assertEqual(self.bus.db.list_runs(sample=True), [])
 
   async def test_reconnect_same_boot_id_supersedes_stale_ws_pusher(self):
     runner, url = await serve_control(self.bus, host="127.0.0.1", port=0)

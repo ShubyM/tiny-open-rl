@@ -821,7 +821,8 @@ class Controller:
       with self.db:
         self.db.gc(now, SESSION_TTL)
         self.db.gc_samples(now, now - SESSION_TTL)
-      self.samples.prune({r.run.id for r in self.list_sampling_runs()}.__contains__)
+      live_samples = {r.run.id for r in self.list_sampling_runs()}
+      self.samples.prune(live_samples.__contains__)
       self.db.vacuum(256)
       self.gc_due = mono + GC_S
     if changed or (self.next_wake is not None and mono >= self.next_wake):
