@@ -4,12 +4,14 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
 import msgspec
 
-from test.helpers import BusTest, new_id, serve_control
+from test.helpers import BusTest, new_id, sample_calls, serve_control, train_calls
+from tinyrl.control import pager
 from tinyrl.control.controller import Controller
 from tinyrl.control.db import DB, SCHEMA_VERSION
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
@@ -18,6 +20,7 @@ from tinyrl.types import (
   MAX_SEQS,
   Charge,
   Checkpoint,
+  Completion,
   Effect,
   Ev,
   NodePlan,
@@ -29,10 +32,7 @@ from tinyrl.types import (
   Role,
   Run,
   RunStatus,
-  SampleCall,
-  SampleDone,
   SavedSnap,
-  TrainDone,
   WorkerGoal,
   WorkerSpec,
   WorkerView,
@@ -59,7 +59,7 @@ class TestLedger(BusTest):
 
   def take_one(self, node: str = "n1", boot: str = "b1", gpus: int = 1, workers=(), staged=()):
     plan = self.bus.sync(NodeSnapshot(node, boot, gpus=gpus, workers=workers, staged=staged))
-    [t] = [*plan.train, *plan.sample]
+    [t] = plan.calls
     return t
 
   def done(
@@ -78,12 +78,9 @@ class TestLedger(BusTest):
   ):
     if workers is None:
       workers = tuple(self.bus.nodes[node].workers.values()) if node in self.bus.nodes else ()
-    if isinstance(call, SampleCall):
-      sd = (SampleDone(call.req_id, call.worker, call.attempt, True, reply, charge),)
-      return self.bus.sync(NodeSnapshot(node, boot, gpus=1, workers=workers, staged=staged, sample_done=sd))
-    eff = Effect(loaded=loaded, mutated=mutated, checkpoint=checkpoint)
-    td = (TrainDone(call.req_id, call.worker, True, reply, charge, eff),)
-    return self.bus.sync(NodeSnapshot(node, boot, gpus=1, workers=workers, staged=staged, train_done=td))
+    eff = Effect(loaded=loaded, mutated=mutated, checkpoint=checkpoint) if call.attempt is None else None
+    result = Completion(call.req_id, call.worker, True, reply, charge, eff, attempt=call.attempt)
+    return self.bus.sync(NodeSnapshot(node, boot, gpus=1, workers=workers, staged=staged, done=(result,)))
 
   async def test_a_command_goes_through_take_and_finish_and_its_reply_comes_back(self):
     run_id = self.new_run(account="alice")
@@ -189,13 +186,13 @@ class TestLedger(BusTest):
     self.assertEqual(t1, t1_retry)
     wi = WorkerView(t1.worker, t1.spec, t1.gpus)
     held = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, workers=(wi,), active=(t1.req_id,)))
-    self.assertEqual(held.train, ())
+    self.assertEqual(train_calls(held), ())
     queue = self.bus.queued_and_in_flight(run_id)
     self.assertEqual(queue["queued"], 2)
     self.assertEqual([c["request_id"] for c in queue["in_flight"]], [request_ids[0]])
 
     next_msg = self.done("n1", "b1", t1, ok(), mutated=True)
-    [t2] = next_msg.train
+    [t2] = train_calls(next_msg)
     self.assertEqual(t2.cmd.request_id, request_ids[1])
 
   async def test_expired_dedupe_keys_are_swept_less_often_than_the_tick(self):
@@ -220,8 +217,9 @@ class TestLedger(BusTest):
     sid = self.new_run(role=Role.SAMPLER)
     self.bus.submit_command(sid, Op.SAMPLE, b"{}")
     t = self.take_one()
-    self.assertNotIn("effect", SampleDone.__dataclass_fields__)
-    self.done("n1", "b1", t, ok())
+    effect = Effect(checkpoint=Checkpoint(f"tinker://{sid}/weights/invalid", "bad", 1))
+    done = Completion(t.req_id, t.worker, True, ok(), effect=effect, attempt=t.attempt)
+    self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, done=(done,)))
     self.assertFalse(self.bus.db.conn.in_transaction)
     self.assertEqual(self.bus.list_checkpoints(sid), [])
 
@@ -263,7 +261,7 @@ class TestLedger(BusTest):
     acked = self.bus.sync(
       NodeSnapshot("n1", "b1", gpus=1, draining=True, workers=(wv,), saved=(SavedSnap(t1.worker, run_id, snap_ver),))
     )
-    self.assertIn(f"save:{t1.worker}:{run_id}", acked.ack)
+    self.assertIn(SavedSnap(t1.worker, run_id, snap_ver).ack_id, acked.ack)
     info = self.bus.get_run(run_id)
     self.assertIsNone(info.get("owner"))
     self.assertEqual(info["snapshot"], snap_ver)
@@ -279,7 +277,7 @@ class TestLedger(BusTest):
     self.assertIn(snap_ver, self.bus.live_versions())
 
     req3 = self.bus.submit_command(run_id, Op.OPTIM_STEP, b"{}")
-    [mut] = poll_plan(self.bus, "n2", "b2").train
+    [mut] = train_calls(poll_plan(self.bus, "n2", "b2"))
     self.assertEqual(mut.cmd.request_id, req3)
     self.done("n2", "b2", mut, ok(), mutated=True)
     self.assertIsNone(self.bus.get_run(run_id).get("snapshot"))
@@ -323,12 +321,12 @@ class TestLedger(BusTest):
   async def test_a_sample_in_flight_is_reclaimed_only_from_a_dead_node(self):
     session = self.new_run(role=Role.SAMPLER)
     requests = [self.bus.submit_command(session, Op.SAMPLE, b"{}") for _ in range(2)]
-    t1 = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).sample
+    t1 = sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     self.assertEqual([t.cmd.request_id for t in t1], requests)
-    t_empty = self.bus.sync(NodeSnapshot("n2", "b2", gpus=1)).sample
+    t_empty = sample_calls(self.bus.sync(NodeSnapshot("n2", "b2", gpus=1)))
     self.assertEqual(t_empty, ())
     self.bus.nodes["n1"].until = 0.0
-    t2 = self.bus.sync(NodeSnapshot("n2", "b2", gpus=1)).sample
+    t2 = sample_calls(self.bus.sync(NodeSnapshot("n2", "b2", gpus=1)))
     self.assertEqual([t.cmd.request_id for t in t2], requests)
 
   async def test_a_dead_node_daemon_stops_counting(self):
@@ -373,7 +371,7 @@ class TestLedger(BusTest):
     self.done("n1", "b1", t1, ok(), mutated=True)
     self.assertEqual(self.bus.get_run(keep)["status"], RunStatus.LIVE)
     self.bus.submit_command(drop, Op.FORWARD_BACKWARD, b"{}")
-    [taken] = poll_plan(self.bus, "n1", "b1").train
+    [taken] = train_calls(poll_plan(self.bus, "n1", "b1"))
     self.assertEqual((taken.worker, taken.cmd.run), (t1.worker, drop))
     self.bus.delete_run(drop)
     self.assertEqual(self.bus.get_run(keep)["status"], RunStatus.LIVE)
@@ -390,13 +388,13 @@ class TestLedger(BusTest):
     r2 = self.bus.submit_command(lora_sid, Op.SAMPLE, b"{}")
     plan = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1))
     self.assertIn("badver", set(plan.stage))
-    [s0] = plan.sample
+    [s0] = sample_calls(plan)
     self.assertEqual(s0.cmd.request_id, base_req)
     self.done("n1", "b1", s0, ok())
     for req in (r1, r2):
       self.assertIsNone(await self.bus.wait_for_reply(req, 0))
     plan2 = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, staged=("badver",)))
-    self.assertEqual([t.cmd.request_id for t in plan2.sample], [r1, r2])
+    self.assertEqual([t.cmd.request_id for t in sample_calls(plan2)], [r1, r2])
 
   async def test_sampler_billing_persists_across_maintain_and_reopen(self):
     self.bus.maintain()
@@ -423,7 +421,7 @@ class TestLedger(BusTest):
   async def test_sample_reply_lru_evicts_read_replies_before_unread(self):
     sid = self.new_run(role=Role.SAMPLER)
     reqs = [self.bus.submit_command(sid, Op.SAMPLE, b"{}") for _ in range(3)]
-    tasks = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).sample
+    tasks = sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     self.assertEqual([t.cmd.request_id for t in tasks], reqs)
     big = Reply(True, "application/json", b"x" * 60)
     with mock.patch("tinyrl.control.samples.SAMPLE_REPLY_BYTES", 120):
@@ -442,7 +440,7 @@ class TestLedger(BusTest):
     self.bus.put_checkpoint(Checkpoint("tinker://run_1/sampler_weights/s0", "v1", 10, 1.0, owned=True))
     self.bus.put_checkpoint(Checkpoint("tinker://runA1/sampler_weights/s0", "v2", 10, 1.0, owned=True))
     self.bus.submit_command("run_1", Op.DELETE_MODEL, b"{}")
-    [t] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+    [t] = train_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     self.done("n1", "b1", t, ok())
     self.assertIsNone(self.bus.get_checkpoint("tinker://run_1/sampler_weights/s0"))
     self.assertIsNotNone(self.bus.get_checkpoint("tinker://runA1/sampler_weights/s0"))
@@ -451,10 +449,12 @@ class TestLedger(BusTest):
     self.bus.create_run(Run("r1", "base", 0))
     req1 = self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
     req2 = self.bus.submit_command("r1", Op.OPTIM_STEP, b"{}")
-    [tr_task] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+    [tr_task] = train_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     wv = WorkerView(tr_task.worker, tr_task.spec, tr_task.gpus)
-    self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, workers=(wv,), active=(tr_task.req_id,)))
+    delivered = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, workers=(wv,), active=(tr_task.req_id,)))
+    self.assertIn(tr_task.worker, delivered.workers)
     self.bus.delete_run("r1")
+    self.assertIn(tr_task.worker, delivered.workers)  # Already delivered plans are immutable snapshots of intent.
     self.assertIn(tr_task.worker, self.bus.nodes["n1"].evicting)
     self.assertFalse((await self.bus.wait_for_reply(req1, 0)).ok)
     self.assertFalse((await self.bus.wait_for_reply(req2, 0)).ok)
@@ -466,7 +466,7 @@ class TestLedger(BusTest):
     self.bus.sync(NodeSnapshot("n1", "b1", gpus=1))
     self.bus.submit_command("s1", Op.SAMPLE, b"{}")
     self.bus.delete_run("s1")
-    self.assertEqual(poll_plan(self.bus, "n1", "b1").sample, ())
+    self.assertEqual(sample_calls(poll_plan(self.bus, "n1", "b1")), ())
     reply = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, active=("stale-task-id",)))
     self.assertNotIn("stale-task-id", reply.want_samples)
 
@@ -497,11 +497,9 @@ class TestLedger(BusTest):
     self.bus.create_run(Run("r1", "base", 4))
     tr = self.bus.db.get_run("r1")
     with self.bus.db:
-      self.bus.db.update_run_state(
-        "r1", status=RunStatus.SAVED, owner=None, snapshot="missing-snap", deleted_at=0.0, counters=tr.counters
-      )
+      self.bus.db.save_run(replace(tr, status=RunStatus.SAVED, snapshot="missing-snap"))
     self.bus.submit_command("r1", Op.OPTIM_STEP, b"{}")
-    [t] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+    [t] = train_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
     err = Reply.error(ValueError("no checkpoint for version missing-snap"))
     wv = WorkerView(t.worker, t.spec, t.gpus)
     plan = self.done("n1", "b1", t, err, loaded=False, workers=(wv,))
@@ -533,7 +531,7 @@ class TestLedger(BusTest):
     self.addAsyncCleanup(ctrl.aclose)
     ctrl.create_run(Run("tr", "base", 4))
     req_tr = ctrl.submit_command("tr", Op.OPTIM_STEP, b"{}")
-    [t_tr] = ctrl.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+    [t_tr] = train_calls(ctrl.sync(NodeSnapshot("n1", "b1", gpus=1)))
     self.assertEqual(t_tr.cmd.run, "tr")
     wv_tr = WorkerView(t_tr.worker, t_tr.spec, (0,), loaded={"tr": False}, dirty=("tr",))
     ctrl.sync(
@@ -542,14 +540,14 @@ class TestLedger(BusTest):
         "b1",
         gpus=1,
         workers=(wv_tr,),
-        train_done=(TrainDone(t_tr.req_id, t_tr.worker, True, ok(), effect=Effect(True, True)),),
+        done=(Completion(t_tr.req_id, t_tr.worker, True, ok(), effect=Effect(True, True)),),
       )
     )
     self.assertTrue((await ctrl.wait_for_reply(req_tr, 0)).ok)
 
     ctrl.create_run(Run("samp", "base", 4, role=Role.SAMPLER))
     req_s = ctrl.submit_command("samp", Op.SAMPLE, b"{}")
-    [t_s] = poll_plan(ctrl, "n1", "b1").sample
+    [t_s] = sample_calls(poll_plan(ctrl, "n1", "b1"))
     self.assertEqual(t_s.cmd.run, "samp")
     ctrl.sync(
       NodeSnapshot(
@@ -557,7 +555,7 @@ class TestLedger(BusTest):
         "b1",
         gpus=1,
         workers=(wv_tr,),
-        sample_done=(SampleDone(t_s.req_id, t_s.worker, t_s.attempt, True, ok()),),
+        done=(Completion(t_s.req_id, t_s.worker, True, ok(), attempt=t_s.attempt),),
       )
     )
     self.assertTrue((await ctrl.wait_for_reply(req_s, 0)).ok)
@@ -571,11 +569,52 @@ class TestLedger(BusTest):
       )
     )
     self.assertEqual(after.workers, {})
-    self.assertIn(f"save:{t_tr.worker}:tr", after.ack)
+    self.assertIn(SavedSnap(t_tr.worker, "tr", "snap-tr").ack_id, after.ack)
     self.assertEqual(ctrl.get_run("tr")["snapshot"], "snap-tr")
 
 
 class TestControlRestart(unittest.IsolatedAsyncioTestCase):
+  async def test_cancelled_completion_after_restart_uses_reported_worker_liveness(self):
+    for present in (False, True):
+      with self.subTest(present=present), tempfile.TemporaryDirectory() as tmp:
+        path = f"{tmp}/tinyrl.db"
+        ctrl = Controller(path)
+        ctrl.create_run(Run("r", "base", 8))
+        ctrl.submit_command("r", Op.CREATE_MODEL, b"{}")
+        [call] = train_calls(ctrl.sync(NodeSnapshot("n", "boot", gpus=1)))
+        worker = WorkerView(call.worker, call.spec, call.gpus, call.gpus, {"r": False}, ("r",))
+        ctrl.sync(
+          NodeSnapshot(
+            "n",
+            "boot",
+            gpus=1,
+            workers=(worker,),
+            done=(Completion(call.req_id, call.worker, True, ok(), effect=Effect(mutated=True)),),
+          )
+        )
+        req = ctrl.submit_command("r", Op.OPTIM_STEP, b"{}")
+        await ctrl.aclose()
+
+        ctrl = Controller(path)
+        try:
+          self.assertTrue(ctrl.cancel_request(req))
+          result = Completion(req, call.worker, False, dead=True)
+          plan = ctrl.sync(
+            NodeSnapshot(
+              "n",
+              "boot",
+              gpus=1,
+              workers=(worker,) if present else (),
+              done=(result,),
+            )
+          )
+          self.assertIn(req, plan.ack)
+          tr = ctrl.db.get_run("r")
+          self.assertEqual(tr.status, RunStatus.LIVE if present else RunStatus.LOST)
+          self.assertEqual(tr.owner, (call.worker, "n", "boot") if present else None)
+        finally:
+          await ctrl.aclose()
+
   async def test_a_node_that_never_returns_after_a_restart_is_lost_once(self):
     with tempfile.TemporaryDirectory() as tmp:
       bus = Controller(f"{tmp}/tinyrl.db")
@@ -583,7 +622,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         bus.create_run(Run(name, f"base-{name}", 0))
         bus.submit_command(name, Op.OPTIM_STEP, b"")
       plan = bus.sync(NodeSnapshot("n1", "b1", gpus=2))
-      self.assertEqual(len(plan.train), 2)
+      self.assertEqual(len(train_calls(plan)), 2)
       await bus.aclose()
       with mock.patch("tinyrl.control.controller.LEASE_MS", 0):
         bus = Controller(f"{tmp}/tinyrl.db")
@@ -609,7 +648,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         async with client.connect() as ws:
           await ws.send_bytes(msgspec.msgpack.encode(NodeSnapshot("node-a", "boot-a", gpus=1)))
           init = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodePlan)
-        [t1] = init.train
+        [t1] = train_calls(init)
         self.assertEqual((t1.gpus, t1.cmd.body), ((0,), b"\x00\xff"))
         ckpt = Checkpoint("tinker://tr-1/weights/v1", "ver1", 99, 1.0)
 
@@ -621,18 +660,18 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         async with client.connect() as ws:
           await ws.send_bytes(msgspec.msgpack.encode(NodeSnapshot("node-a", "boot-a", gpus=1)))
           replay = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodePlan)
-          self.assertEqual(replay.train, (t1,))
+          self.assertEqual(train_calls(replay), (t1,))
           wi = WorkerView(t1.worker, WorkerSpec(lora=True, base="base"), (0,))
           await ws.send_bytes(
             msgspec.msgpack.encode(NodeSnapshot("node-a", "boot-a", gpus=1, workers=(wi,), active=(t1.req_id,)))
           )
           held = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodePlan)
-          self.assertEqual(held.train, ())
-          done = TrainDone(
+          self.assertEqual(train_calls(held), ())
+          done = Completion(
             t1.req_id, t1.worker, True, ok(done=1), effect=Effect(loaded=True, mutated=True, checkpoint=ckpt)
           )
           await ws.send_bytes(
-            msgspec.msgpack.encode(NodeSnapshot("node-a", "boot-a", gpus=1, workers=(wi,), train_done=(done,)))
+            msgspec.msgpack.encode(NodeSnapshot("node-a", "boot-a", gpus=1, workers=(wi,), done=(done,)))
           )
           acked = msgspec.msgpack.decode(await ws.receive_bytes(), type=NodePlan)
           self.assertEqual(acked.ack, (t1.req_id,))
@@ -712,7 +751,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
       ctrl.create_run(Run("a", "base", 4))
       ctrl.create_run(Run("b", "base", 4))
       ctrl.submit_command("a", Op.OPTIM_STEP, b"{}")
-      [t_a1] = ctrl.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+      [t_a1] = train_calls(ctrl.sync(NodeSnapshot("n1", "b1", gpus=1)))
       wid, spec = t_a1.worker, t_a1.spec
       ctrl.sync(
         NodeSnapshot(
@@ -720,11 +759,11 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
           "b1",
           gpus=1,
           workers=(WorkerView(wid, spec, (0,), loaded={"a": False}, dirty=("a",)),),
-          train_done=(TrainDone(t_a1.req_id, wid, True, ok(), effect=Effect(True, True)),),
+          done=(Completion(t_a1.req_id, wid, True, ok(), effect=Effect(True, True)),),
         )
       )
       ctrl.submit_command("b", Op.OPTIM_STEP, b"{}")
-      [t_b1] = poll_plan(ctrl, "n1", "b1").train
+      [t_b1] = train_calls(poll_plan(ctrl, "n1", "b1"))
       wv = WorkerView(wid, spec, (0,), loaded={"a": False, "b": False}, dirty=("a", "b"))
       ctrl.sync(
         NodeSnapshot(
@@ -732,11 +771,11 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
           "b1",
           gpus=1,
           workers=(wv,),
-          train_done=(TrainDone(t_b1.req_id, wid, True, ok(), effect=Effect(True, True)),),
+          done=(Completion(t_b1.req_id, wid, True, ok(), effect=Effect(True, True)),),
         )
       )
       ctrl.submit_command("a", Op.OPTIM_STEP, b"{}")
-      [t_a2] = poll_plan(ctrl, "n1", "b1").train
+      [t_a2] = train_calls(poll_plan(ctrl, "n1", "b1"))
       await ctrl.aclose()
 
       ctrl = Controller(db_path)
@@ -748,7 +787,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
           "b1",
           gpus=1,
           workers=(wv,),
-          train_done=(TrainDone(t_a2.req_id, wid, True, ok(), effect=Effect(True, True)),),
+          done=(Completion(t_a2.req_id, wid, True, ok(), effect=Effect(True, True)),),
         )
       )
       drain = ctrl.sync(NodeSnapshot("n1", "b1", gpus=1, draining=True, workers=(wv,)))
@@ -763,7 +802,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
           saved=(SavedSnap(wid, "a", "snap-a"), SavedSnap(wid, "b", "snap-b")),
         )
       )
-      self.assertEqual(set(acked.ack), {f"save:{wid}:a", f"save:{wid}:b"})
+      self.assertEqual(set(acked.ack), {SavedSnap(wid, "a", "snap-a").ack_id, SavedSnap(wid, "b", "snap-b").ack_id})
       self.assertEqual(acked.workers, {})
       self.assertEqual((ctrl.get_run("a")["snapshot"], ctrl.get_run("b")["snapshot"]), ("snap-a", "snap-b"))
 
@@ -776,18 +815,22 @@ class TestClaimStorage(BusTest):
     first = self.bus.submit_command("s", Op.SAMPLE, b"{}")
     staged = ("first", "second")
 
-    [initial] = self.bus.sync(NodeSnapshot("east", "boot1", gpus=1, staged=staged)).sample
+    [initial] = sample_calls(self.bus.sync(NodeSnapshot("east", "boot1", gpus=1, staged=staged)))
     self.seed_checkpoint(uri, 1, version="second")
     second = self.bus.submit_command("s", Op.SAMPLE, b"{}")
     [replay] = [
-      t for t in self.bus.sync(NodeSnapshot("east", "boot1", gpus=1, staged=staged)).sample if t.cmd.request_id == first
+      t
+      for t in sample_calls(self.bus.sync(NodeSnapshot("east", "boot1", gpus=1, staged=staged)))
+      if t.cmd.request_id == first
     ]
     self.assertEqual(replay, initial)
     self.assertIn("first", self.bus.live_versions())
 
     self.bus.nodes["east"].until = 0
     [retry] = [
-      t for t in self.bus.sync(NodeSnapshot("west", "boot2", gpus=1, staged=staged)).sample if t.cmd.request_id == first
+      t
+      for t in sample_calls(self.bus.sync(NodeSnapshot("west", "boot2", gpus=1, staged=staged)))
+      if t.cmd.request_id == first
     ]
     self.assertEqual((retry.cmd.request_id, retry.version), (first, "first"))
     after = self.bus.sync(
@@ -796,11 +839,11 @@ class TestClaimStorage(BusTest):
         "boot2",
         gpus=1,
         staged=staged,
-        sample_done=(SampleDone(retry.req_id, retry.worker, retry.attempt, True, ok()),),
+        done=(Completion(retry.req_id, retry.worker, True, ok(), attempt=retry.attempt),),
       )
     )
     self.assertNotIn("first", self.bus.live_versions())
-    done_second = [t for t in after.sample if t.cmd.request_id == second]
+    done_second = [t for t in sample_calls(after) if t.cmd.request_id == second]
     self.assertEqual([(t.cmd.request_id, t.version) for t in done_second], [(second, "second")])
 
   async def test_redelivered_wave_preserves_interleaved_run_order(self):
@@ -808,35 +851,102 @@ class TestClaimStorage(BusTest):
       self.bus.create_run(Run(run, "base", 8, role=Role.SAMPLER, account="owner"))
       for _ in range(2):
         self.bus.submit_command(run, Op.SAMPLE, b"{}")
-    initial = self.bus.sync(NodeSnapshot("n", "boot", gpus=1)).sample
+    initial = sample_calls(self.bus.sync(NodeSnapshot("n", "boot", gpus=1)))
     self.assertEqual([t.cmd.run for t in initial], ["a", "b", "a", "b"])
-    replay = self.bus.sync(NodeSnapshot("n", "boot", gpus=1)).sample
+    replay = sample_calls(self.bus.sync(NodeSnapshot("n", "boot", gpus=1)))
     self.assertEqual(replay, initial)
 
   async def test_failed_finish_preserves_trainer_claim_and_bills_once_on_retry(self):
     self.bus.create_run(Run("r", "base", 8, account="a"))
     req = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
-    [task] = self.bus.sync(NodeSnapshot("n", "b", gpus=1)).train
+    [task] = train_calls(self.bus.sync(NodeSnapshot("n", "b", gpus=1)))
     self.bus.db.execute(
       """CREATE TEMP TRIGGER fail_run_write BEFORE UPDATE ON training_runs
          BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"""
     )
-    done = TrainDone(task.req_id, task.worker, True, ok(), Charge(gpu_ms=5), Effect(loaded=True, mutated=True))
+    done = Completion(task.req_id, task.worker, True, ok(), Charge(gpu_ms=5), Effect(loaded=True, mutated=True))
     try:
       with self.assertRaisesRegex(sqlite3.IntegrityError, "injected write failure"):
-        self.bus.sync(NodeSnapshot("n", "b", gpus=1, train_done=(done,)))
+        self.bus.sync(NodeSnapshot("n", "b", gpus=1, done=(done,)))
     finally:
       self.bus.db.execute("DROP TRIGGER fail_run_write")
 
     self.assertIsNone(await self.bus.wait_for_reply(req, 0))
     self.assertEqual([x["request_id"] for x in self.bus.queued_and_in_flight("r")["in_flight"]], [req])
-    [replay] = self.bus.sync(NodeSnapshot("n", "b", gpus=1)).train
+    [replay] = train_calls(self.bus.sync(NodeSnapshot("n", "b", gpus=1)))
     self.assertEqual(replay, task)
-    ack = self.bus.sync(NodeSnapshot("n", "b", gpus=1, train_done=(done,))).ack
+    ack = self.bus.sync(NodeSnapshot("n", "b", gpus=1, done=(done,))).ack
     self.assertEqual(ack, (task.req_id,))
     self.assertEqual(await self.bus.wait_for_reply(req, 0), ok())
     self.assertEqual(self.bus.db.load_accounts()[0]["a"], 5)
     self.assertEqual(self.bus.get_run("r")["steps"], 1)
+
+  async def test_replayed_completion_does_not_repeat_scheduler_accounting(self):
+    for role in Role:
+      with self.subTest(role=role):
+        ctrl = Controller(":memory:")
+        try:
+          node = f"n-{role}"
+          ctrl.create_run(Run("r", "base", 8, role=role, account="a"))
+          op = Op.OPTIM_STEP if role == Role.TRAINER else Op.SAMPLE
+          req = ctrl.submit_command("r", op, b"{}")
+          ctrl.submit_command("r", op, b"{}")
+          plan = ctrl.sync(NodeSnapshot(node, "b", gpus=1))
+          call = plan.calls[0]
+          worker = WorkerView(call.worker, call.spec, call.gpus, call.gpus, {"r": False})
+          result = (
+            {"done": (Completion(req, call.worker, True, ok(), Charge(gpu_ms=5), Effect(mutated=True)),)}
+            if role == Role.TRAINER
+            else {"done": (Completion(req, call.worker, True, ok(), Charge(gpu_ms=5), attempt=call.attempt),)}
+          )
+          snap = NodeSnapshot(node, "b", gpus=1, workers=(worker,), **result)
+          self.assertIn(snap.done[0].ack_id, ctrl.sync(snap).ack)
+          timing = pager.timing(node, call.worker)
+          first = (timing.gpu_ms, timing.hold_until, timing.idle_until)
+          self.assertEqual(first[0], 5)
+          self.assertIn(snap.done[0].ack_id, ctrl.sync(snap).ack)
+          self.assertEqual((timing.gpu_ms, timing.hold_until, timing.idle_until), first)
+          self.assertEqual(ctrl.db.load_accounts()[0]["a"], 5)
+        finally:
+          await ctrl.aclose()
+
+  async def test_failed_sample_finish_preserves_claim_reply_cursor_and_charge_for_retry(self):
+    run = new_id()
+    self.bus.create_run(Run(run, "base", 8, role=Role.SAMPLER, account="a"))
+    req = self.bus.submit_command(run, Op.SAMPLE, b"{}", cost=7)
+    [call] = sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)))
+    item = self.bus.samples.endpoints[run].queue[req]
+    counters = dict(self.bus.samples.endpoints[run].counters)
+    claim = (item.owner, item.attempt)
+    reply = Reply(True, "application/json", b"{}", {"seq": ("version", 0, 8)})
+    done = Completion(req, call.worker, True, reply, Charge(busy_ms=3, gpu_ms=5), attempt=call.attempt)
+    snap = NodeSnapshot("n1", "b1", gpus=1, done=(done,))
+    # Fail after billing has been written, so both durable effects must roll back.
+    self.bus.db.execute(
+      """CREATE TEMP TRIGGER fail_stability_write BEFORE INSERT ON stability
+         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"""
+    )
+    try:
+      with self.assertRaisesRegex(sqlite3.IntegrityError, "injected write failure"):
+        self.bus.sync(snap)
+    finally:
+      self.bus.db.execute("DROP TRIGGER fail_stability_write")
+
+    self.assertIsNone(await self.bus.wait_for_reply(req, 0))
+    self.assertEqual((item.owner, item.attempt), claim)
+    self.assertEqual(self.bus.samples.endpoints[run].counters, counters)
+    self.assertEqual(self.bus.samples.q_bytes, 2)
+    self.assertEqual(self.bus.samples.completion_cursor, 0)
+    self.assertEqual(self.bus.db.load_accounts()[0].get("a", 0), 0)
+    self.assertEqual(sample_calls(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1))), (call,))
+    self.assertEqual(self.bus.sync(snap).ack, (done.ack_id,))
+    self.assertEqual(self.bus.sync(snap).ack, (done.ack_id,))
+    self.assertEqual(await self.bus.wait_for_reply(req, 0), ok())
+    self.assertEqual(self.bus.samples.completion_cursor, 1)
+    self.assertEqual(self.bus.samples.q_bytes, 0)
+    self.assertEqual(self.bus.db.load_accounts()[0]["a"], 5)
+    self.assertEqual(self.bus.get_run(run)["tokens"], 7)
+    self.assertEqual(self.bus.db.read_stability({"seq"}, time.time()), reply.stability)
 
 
 class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
@@ -856,14 +966,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
       self.ctrl.create_run(Run(r, "base", 8))
       tr = self.ctrl.db.get_run(r)
       with self.ctrl.db:
-        self.ctrl.db.update_run_state(
-          r,
-          status=RunStatus.LIVE,
-          owner=("w", "n", self.node.boot_id),
-          snapshot=None,
-          deleted_at=0.0,
-          counters=tr.counters,
-        )
+        self.ctrl.db.save_run(replace(tr, status=RunStatus.LIVE, owner=("w", "n", self.node.boot_id)))
     await self.node.step_once()
 
   async def test_stop_saves_other_runs_and_retries_only_the_failed_snapshot(self):
@@ -891,7 +994,8 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
   async def test_detach_keeps_source_until_controller_acknowledges_snapshot(self):
     self.model.call.return_value = "snap-b"
-    self.ctrl.detach_run(self.ctrl.nodes["n"], "w", "b", self.ctrl.db.get_run("b"))
+    node = self.ctrl.nodes["n"]
+    self.ctrl.apply_goals(node, {"w": replace(node.plan.workers["w"], keep_runs=("a",))})
     self.ctrl.schedule()
     plan = poll_plan(self.ctrl, "n", self.node.boot_id)
     self.assertEqual(plan.workers["w"].keep_runs, ("a",))
@@ -920,7 +1024,8 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
   async def test_scale_out_detach_respects_failed_saves_backoff(self):
     self.model.call.side_effect = [OSError("storage unavailable"), "snap-b"]
-    self.ctrl.detach_run(self.ctrl.nodes["n"], "w", "b", self.ctrl.db.get_run("b"))
+    node = self.ctrl.nodes["n"]
+    self.ctrl.apply_goals(node, {"w": replace(node.plan.workers["w"], keep_runs=("a",))})
     self.ctrl.schedule()
     plan = poll_plan(self.ctrl, "n", self.node.boot_id)
     self.assertEqual(plan.workers["w"].keep_runs, ("a",))
@@ -935,7 +1040,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.node.reconcile()
     await asyncio.sleep(0.01)
     self.assertEqual(self.model.call.await_count, 2)
-    self.assertEqual(self.node.pending_saves["w", "b"].version, "snap-b")
+    self.assertEqual(self.node.outbox["save:w:b"].version, "snap-b")
 
 
 class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
@@ -948,14 +1053,14 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
       ctrl.sync(NodeSnapshot(node, node, gpus=1))
     ctrl.create_run(Run("sample", "base", 8, role=Role.SAMPLER, model_path=uri))
     ids = [ctrl.submit_command("sample", Op.SAMPLE, b"{}") for _ in range(MAX_SEQS + 1)]
-    first = ctrl.sync(NodeSnapshot("east", "east", gpus=1, staged=(version,))).sample
+    first = sample_calls(ctrl.sync(NodeSnapshot("east", "east", gpus=1, staged=(version,))))
     running, unseen = first[:2]
     self.assertEqual(running.cmd.request_id, ids[0])
 
     wi = WorkerView(running.worker, running.spec, running.gpus, running.gpus)
     evicted = ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), active=(running.req_id,)))
     self.assertNotIn(unseen.req_id, evicted.want_samples)
-    west = ctrl.sync(NodeSnapshot("west", "west", gpus=1, staged=(version,))).sample
+    west = sample_calls(ctrl.sync(NodeSnapshot("west", "west", gpus=1, staged=(version,))))
     west_claim = next(t for t in west if t.cmd.request_id == unseen.cmd.request_id)
     self.assertNotIn(running.cmd.request_id, [t.cmd.request_id for t in west])
     ctrl.sync(
@@ -964,7 +1069,7 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
         "east",
         gpus=1,
         workers=(wi,),
-        sample_done=(SampleDone(running.req_id, running.worker, running.attempt, True, ok()),),
+        done=(Completion(running.req_id, running.worker, True, ok(), attempt=running.attempt),),
       )
     )
     self.assertEqual(await ctrl.wait_for_reply(running.cmd.request_id, 0), ok())
@@ -973,11 +1078,16 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     )
 
     ctrl.sync(NodeSnapshot("west", "west", gpus=1))
-    east = ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,))).sample
+    east = sample_calls(ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,))))
     current = next(t for t in east if t.cmd.request_id == unseen.cmd.request_id)
     self.assertEqual((current.worker, current.version), (running.worker, version))
     self.assertLess(unseen.attempt, west_claim.attempt)
     self.assertLess(west_claim.attempt, current.attempt)
+    stale_failure = Completion(current.req_id, current.worker, False, attempt=unseen.attempt)
+    plan = ctrl.sync(NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,), done=(stale_failure,)))
+    item = ctrl.samples.endpoints["sample"].queue[current.req_id]
+    self.assertEqual((item.owner, item.attempt), ((current.worker, "east", "east"), current.attempt))
+    self.assertIn(current.req_id, plan.want_samples)
     self.assertFalse(ctrl.finish_sample(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, 0))
     self.assertFalse(
       ctrl.finish_sample(unseen.cmd.request_id, (west_claim.worker, "west", "west"), ok(), None, west_claim.attempt)
@@ -999,7 +1109,7 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     r1 = ctrl.sync(NodeSnapshot("n", "boot", gpus=1))
     self.assertEqual(set(r1.stage), {"v1", "v2"})
     r2 = ctrl.sync(NodeSnapshot("n", "boot", gpus=1, staged=("v2",)))
-    samples = r2.sample
+    samples = sample_calls(r2)
     self.assertEqual([t.cmd.request_id for t in samples], [ids[1], ids[3]])
     self.assertEqual(set(r2.stage), {"v1"})
 

@@ -1,6 +1,7 @@
 """Real `NodeDaemon` with a synchronous CPU model in place of the local socket process."""
 
 import asyncio
+from dataclasses import replace
 
 from test.helpers import FakeEngine, tiny
 from tinyrl.node import NodeDaemon
@@ -60,8 +61,7 @@ class TestNode(NodeDaemon):
 
   def tasks(self) -> list[asyncio.Task]:
     return [
-      *(tk for _, tk in self.active_train.values()),
-      *(tk for _, tk in self.active_sample.values()),
+      *(tk for _, tk in self.active.values()),
       *self.maint_tasks.values(),
       *self.staging.values(),
       *((self.sweep_task,) if self.sweep_task else ()),
@@ -81,25 +81,18 @@ class TestNode(NodeDaemon):
       else:
         tr = self.control.db.get_run(r)
         spec = tr.run.spec
-        ns.plan.workers.setdefault(proc, WorkerGoal(spec))
+        goal = ns.plan.workers.get(proc, WorkerGoal(spec))
+        ns.plan.workers[proc] = WorkerGoal(spec, goal.gpus, tuple(sorted(set(goal.keep_runs) | {r})))
         if tr.owner is None:
           with self.control.db:
-            self.control.db.update_run_state(
-              r,
-              status=tr.status,
-              owner=(proc, self.id, self.boot_id),
-              snapshot=tr.snapshot,
-              deleted_at=tr.deleted_at,
-              counters=tr.counters,
-            )
+            self.control.db.save_run(replace(tr, owner=(proc, self.id, self.boot_id)))
     self.control.schedule()
     await self.tick()
     return self.workers.get(proc)
 
   def drop_local(self, proc: str):
     if ns := self.control.nodes.get(self.id):
-      self.control.evict_worker(ns, proc)
-      ns.evicting.add(proc)
+      self.control.apply_goals(ns, {wid: goal for wid, goal in ns.plan.workers.items() if wid != proc}, ns.plan.stage)
     self.control.schedule()
     self.notify()
 

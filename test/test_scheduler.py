@@ -12,7 +12,7 @@ import msgspec
 import torch
 
 from test.execution import InlineProcess, TestNode
-from test.helpers import BusTest, FakeEngine, new_id, tiny
+from test.helpers import BusTest, FakeEngine, new_id, sample_calls, tiny, train_calls
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
@@ -22,7 +22,6 @@ from tinyrl.control.policy import (
   QUANTUM_MS,
   REBALANCE_MS,
   Demand,
-  Placed,
   Worker,
   account_demand,
   admit_samples,
@@ -45,6 +44,7 @@ from tinyrl.types import (
   MAX_SEQS,
   Charge,
   Cmd,
+  Completion,
   Effect,
   NodePlan,
   NodeSnapshot,
@@ -54,7 +54,6 @@ from tinyrl.types import (
   Run,
   RunStatus,
   SavedSnap,
-  TrainDone,
   WorkerSpec,
   WorkerView,
 )
@@ -166,7 +165,7 @@ class FleetSim:
         fw = self.fake_workers.setdefault(nid, {})
         plan = self.ctrl._build_plan(n)
         saved: list[SavedSnap] = []
-        train_done: list[TrainDone] = []
+        train_done: list[Completion] = []
         for wid, wv in list(fw.items()):
           goal = plan.workers.get(wid)
           if goal is None:
@@ -186,16 +185,21 @@ class FleetSim:
           if wv.gpus != goal.gpus or unwanted:
             fw[wid] = replace(wv, gpus=goal.gpus, loaded=loaded, dirty=tuple(sorted(dirty)))
             progressed = True
-        for call in plan.train:
+        for call in plan.calls:
           wv = fw.get(call.worker) or WorkerView(
             call.worker, call.spec, call.gpus, () if call.spec.movable else call.gpus
           )
+          if call.attempt is not None:
+            fw[call.worker] = replace(wv, gpus=call.gpus)
+            if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
+              it.owner, it.gpus = None, ()
+            continue
           loaded = {**wv.loaded, call.cmd.run: False}
           dirty = tuple(sorted(set(wv.dirty) | {call.cmd.run}))
           fw[call.worker] = replace(wv, gpus=call.gpus, loaded=loaded, dirty=dirty)
           if call.cmd.run == run_one_create and call.cmd.op == Op.CREATE_MODEL:
             train_done.append(
-              TrainDone(
+              Completion(
                 call.req_id,
                 call.worker,
                 True,
@@ -212,13 +216,8 @@ class FleetSim:
                 (call.req_id,),
               )
               if tr and tr.status != RunStatus.LIVE:
-                self.ctrl.db.update_run_state(
-                  call.cmd.run,
-                  status=RunStatus.LIVE,
-                  owner=(call.worker, nid, n.boot_id),
-                  snapshot=None,
-                  deleted_at=0.0,
-                  counters=tr.counters,
+                self.ctrl.db.save_run(
+                  replace(tr, status=RunStatus.LIVE, owner=(call.worker, nid, n.boot_id), snapshot=None)
                 )
             self.ctrl.fair_ms[call.cmd.run] = self.ctrl.fair_ms.get(call.cmd.run, 0.0) + 1.0
             pager.timing(nid, call.worker).gpu_ms += 1.0
@@ -227,13 +226,6 @@ class FleetSim:
               for o in self.ctrl.db.list_runs(live_only=True)
             ):
               progressed = True
-        for call in plan.sample:
-          wv = fw.get(call.worker) or WorkerView(
-            call.worker, call.spec, call.gpus, () if call.spec.movable else call.gpus
-          )
-          fw[call.worker] = replace(wv, gpus=call.gpus)
-          if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
-            it.owner, it.gpus = None, ()
         if saved or train_done or fw != n.workers:
           self.ctrl.sync(
             NodeSnapshot(
@@ -241,7 +233,7 @@ class FleetSim:
               n.boot_id,
               gpus=n.gpus,
               workers=tuple(fw.values()),
-              train_done=tuple(train_done),
+              done=tuple(train_done),
               saved=tuple(saved),
             )
           )
@@ -286,8 +278,8 @@ def check_fleet_invariants(test: unittest.TestCase, f: FleetSim) -> None:
 def check_gpu_invariants(test: unittest.TestCase, keep: dict, workers: dict[str, Worker], total: int) -> None:
   seen = []
   for p, gs in keep.items():
-    test.assertEqual(len(gs), workers[p].gpus)
-    test.assertEqual(len(set(gs)), workers[p].gpus)
+    test.assertEqual(len(gs), workers[p].spec.gpus)
+    test.assertEqual(len(set(gs)), workers[p].spec.gpus)
     test.assertTrue(all(0 <= g < total for g in gs))
     seen.extend(gs)
   test.assertEqual(len(seen), len(set(seen)))
@@ -342,14 +334,7 @@ class TestCluster(unittest.TestCase):
     f.ctrl.nodes["a"].plan.workers[y] = f.ctrl.nodes["b"].plan.workers.pop(y)
     tr_y = f.ctrl.db.get_run("y")
     with f.ctrl.db:
-      f.ctrl.db.update_run_state(
-        "y",
-        status=tr_y.status,
-        owner=(y, "a", f.boots["a"]),
-        snapshot=tr_y.snapshot,
-        deleted_at=0.0,
-        counters=tr_y.counters,
-      )
+      f.ctrl.db.save_run(replace(tr_y, owner=(y, "a", f.boots["a"])))
     sampler = f.run("sample", role="sampler", train_run="x", exclusive=True)
     self.assertEqual(f.node_of(sampler), "b")
 
@@ -387,9 +372,7 @@ class TestCluster(unittest.TestCase):
     f.node("c", 2)
     tr_w = f.ctrl.db.get_run("wide")
     with f.ctrl.db:
-      f.ctrl.db.update_run_state(
-        "wide", status=RunStatus.SAVED, owner=tr_w.owner, snapshot="snap", deleted_at=0.0, counters=tr_w.counters
-      )
+      f.ctrl.db.save_run(replace(tr_w, status=RunStatus.SAVED, snapshot="snap"))
     f.lose("b")
     p2 = f.home("wide")
     self.assertIsNotNone(p2)
@@ -536,21 +519,20 @@ class TestCluster(unittest.TestCase):
     self.assertEqual(len(shared), 2)
 
   def test_rotation_weighs_a_mover_against_the_busy_shared_procs_on_the_other_node(self):
-    def target(c_lag: float, n2: int = 1, extra: list[Placed] = ()) -> str | None:
-      me = Placed("n1", "me", WorkerSpec(Role.TRAINER, "me", True), True, 30000.0)
-      placed = [
-        me,
-        Placed("n1", "b", WorkerSpec(Role.TRAINER, "b", True), True, 25000.0),
-        Placed("n2", "c", WorkerSpec(Role.TRAINER, "c", True), True, c_lag),
-        *extra,
-      ]
-      return rebalance_target(me, {"n1": 1, "n2": n2}, placed)
+    def target(c_lag: float, n2: int = 1, extra: dict | None = None) -> str | None:
+      placed = {
+        ("n1", "me"): Worker(WorkerSpec(Role.TRAINER, "me", True), lag=30000.0),
+        ("n1", "b"): Worker(WorkerSpec(Role.TRAINER, "b", True), lag=25000.0),
+        ("n2", "c"): Worker(WorkerSpec(Role.TRAINER, "c", True), lag=c_lag),
+        **(extra or {}),
+      }
+      return rebalance_target(("n1", "me"), {"n1": 1, "n2": n2}, placed)
 
     self.assertEqual(target(5000.0), "n2")
     self.assertIsNone(target(15000.0))
-    self.assertIsNone(target(15000.0, extra=[Placed("n2", "d", WorkerSpec(Role.TRAINER, "d", True), False, 0.0)]))
+    self.assertIsNone(target(15000.0, extra={("n2", "d"): Worker(WorkerSpec(Role.TRAINER, "d", True), Demand.IDLE)}))
     self.assertIsNone(
-      target(15000.0, 2, [Placed("n2", "x", WorkerSpec(Role.TRAINER, "x", False, True), True, -50000.0)])
+      target(15000.0, 2, {("n2", "x"): Worker(WorkerSpec(Role.TRAINER, "x", False, True), lag=-50000.0)})
     )
 
   def test_only_a_trainer_is_owed_room_for_a_sampler(self):
@@ -739,12 +721,12 @@ class TestLocalQuantum(unittest.TestCase):
         cands = {}
         for wid, spec, gpus in rng.sample(specs, 3):
           h = node.workers.setdefault(wid, WorkerHandle(wid, spec, FakeModel(wid)))
-          cands[wid] = Worker(spec.gpus, False, Demand.READY, h.resident, gpus, spec.gpus > 1)
+          cands[wid] = Worker(spec, current=h.resident, bound=gpus)
         keep, _ = plan_gpus(cands, 4, 1.0)
         for wid, h in list(node.workers.items()):
           if h.resident and keep.get(wid) != h.resident:
             await h.park()
-        await asyncio.gather(*(node.workers[wid].ensure_gpu(gpus) for wid, gpus in keep.items()))
+        await asyncio.gather(*(node.workers[wid].ensure_gpu(gpus, node.workers.values()) for wid, gpus in keep.items()))
         flat = [g for h in node.workers.values() for g in h.resident]
         self.assertEqual(len(flat), len(set(flat)))
       self.assertEqual(violations, [])
@@ -809,7 +791,7 @@ class TestLocalQuantum(unittest.TestCase):
       "a": Worker(current=(0,), hold_until=2.0),
       "b": Worker(current=(1,), hold_until=3.0),
       "d": Worker(hold_until=2.0),
-      "wide": Worker(gpus=2, hold_until=2.0),
+      "wide": Worker(WorkerSpec(gpus=2), hold_until=2.0),
     }
     lag = {"wide": 5000.0, "d": 1000.0, "a": 0.0, "b": 0.0}
     keep, wake = apply_gpus(workers, quanta, lag.__getitem__, 2, 2.2)
@@ -819,7 +801,11 @@ class TestLocalQuantum(unittest.TestCase):
 
     lag, seen, svc = {}, {}, {}
     quanta = dict.fromkeys(("a", "b", "wide"), 1.0)
-    workers = {"a": Worker(hold_until=1.0), "b": Worker(hold_until=1.0), "wide": Worker(gpus=2, hold_until=1.0)}
+    workers = {
+      "a": Worker(hold_until=1.0),
+      "b": Worker(hold_until=1.0),
+      "wide": Worker(WorkerSpec(gpus=2), hold_until=1.0),
+    }
     both_ticks = gang_ticks = 0
     for i in range(180):
       keep, _ = apply_gpus(workers, quanta, lambda p, lg=lag, sn=seen: ready_lag(lg, sn, svc, p), 2, i * 0.5)
@@ -845,7 +831,7 @@ class TestLocalQuantum(unittest.TestCase):
       for i in range(6):
         w = rng.choice([1, 1, 2]) if total >= 2 else 1
         quanta[f"p{i}"] = q = rng.choice([0.5, 2.0])
-        workers[f"p{i}"] = Worker(gpus=w, exclusive=rng.random() < 0.15, hold_until=q)
+        workers[f"p{i}"] = Worker(WorkerSpec(gpus=w, exclusive=rng.random() < 0.15), hold_until=q)
       for _ in range(60):
         now += rng.uniform(0.0, 1.5)
         for p, w in list(workers.items()):
@@ -928,13 +914,13 @@ class TestMultiNodeFairness(unittest.TestCase):
             svc[accts[p]] = svc.get(accts[p], 0.0) + ms
           workers[p] = (n, w)
       lag, seen = update_lag(lag, seen, svc, float(sum(nodes.values())), demand, weights)
-      placed = [
-        Placed(pn, p, WorkerSpec(Role.TRAINER, p, True), True, ready_lag(lag, seen, svc, accts[p]))
+      placed = {
+        (pn, p): Worker(WorkerSpec(Role.TRAINER, p, True), lag=ready_lag(lag, seen, svc, accts[p]))
         for p, pn in sorted(placement.items())
-      ]
-      for pl in sorted(placed, key=lambda x: (-x.lag, x.worker)):
-        if dst := rebalance_target(pl, nodes, placed):
-          placement[pl.worker] = dst
+      }
+      for loc in sorted(placed, key=lambda loc: (-placed[loc].lag, loc[1])):
+        if dst := rebalance_target(loc, nodes, placed):
+          placement[loc[1]] = dst
           moves += 1
           break
     return moves, svc, placement
@@ -981,7 +967,7 @@ class TestMultiNodeFairness(unittest.TestCase):
     spec = WorkerSpec(Role.SAMPLER, "b", True)
     self.assertEqual(sampler_replicas(spec, [0, 0]), 1)
     self.assertEqual(sampler_replicas(WorkerSpec(Role.SAMPLER, "b", True, True, "t"), [99 * MAX_SEQS]), 1)
-    placed = [Placed("a", "w1", WorkerSpec(Role.TRAINER, "x", False, True), True)]
+    placed = {("a", "w1"): Worker(WorkerSpec(Role.TRAINER, "x", False, True))}
     self.assertEqual(node_stats("a", 2, placed).spare, 1)
     self.assertFalse(can_host("missing", {"a": 2}, placed, spec))
     self.assertEqual(choose_node(spec, {"a": 2}, placed), "a")
@@ -1332,9 +1318,22 @@ class TestFleetGrants(unittest.TestCase):
     self.assertEqual(projected_lag({}, {}, {}, {}, runs, nodes, [])("a"), 0)
 
   def test_occupied_gpus_prevent_exclusive_overlap(self):
-    cands = {"x": Worker(exclusive=True, lag=10_000)}
+    cands = {"x": Worker(WorkerSpec(exclusive=True), lag=10_000)}
     self.assertEqual(plan_gpus(cands, 2, 0.0, locked={1})[0], {"x": (0,)})
     self.assertEqual(plan_gpus(cands, 2, 0.0, locked={0, 1})[0], {})
+
+  def test_running_exclusive_leaves_a_usable_block_for_a_waiting_gang(self):
+    workers = {
+      "exclusive": Worker(WorkerSpec(exclusive=True), Demand.RUNNING, current=(0,)),
+      "active": Worker(demand=Demand.RUNNING, current=(3,)),
+      "gang": Worker(WorkerSpec(gpus=2), lag=100),
+      "single": Worker(),
+    }
+    keep, _ = plan_gpus(workers, 4, 0)
+    self.assertEqual(keep, {"exclusive": (0,), "active": (3,), "single": (1,)})
+    workers["active"] = replace(workers["active"], demand=Demand.IDLE)
+    workers["single"] = replace(workers["single"], current=keep["single"])
+    self.assertEqual(plan_gpus(workers, 4, 0)[0], {"exclusive": (0,), "gang": (2, 3), "single": (1,)})
 
   def test_only_ready_work_protects_a_residents_quantum(self):
     res = Worker(current=(0,), hold_until=0.25)
@@ -1353,15 +1352,15 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     self.ctrl.create_run(Run("a", "base", 8, role=Role.SAMPLER))
     for _ in range(MAX_SEQS * 2):
       self.ctrl.submit_command("a", Op.SAMPLE, b"{}")
-    east = self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)).sample
+    east = sample_calls(self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)))
     self.ctrl.create_run(Run("b", "base", 8, role=Role.SAMPLER))
     for _ in range(MAX_SEQS):
       self.ctrl.submit_command("b", Op.SAMPLE, b"{}")
-    west = self.ctrl.sync(NodeSnapshot("west", "boot", gpus=1)).sample
+    west = sample_calls(self.ctrl.sync(NodeSnapshot("west", "boot", gpus=1)))
     for wave, run in ((east, "a"), (west, "b")):
       self.assertEqual(wave[0].gpus, (0,))
       self.assertEqual([t.cmd.run for t in wave], [run] * MAX_SEQS)
-    replay = self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)).sample
+    replay = sample_calls(self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)))
     self.assertEqual(replay, east)
 
   async def test_cold_start_while_peers_are_idle_does_not_delay_the_next_burst(self):
@@ -1371,13 +1370,13 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     ok = Reply(True, "application/json", b"{}")
 
     def serve(ms):
-      [t] = self.ctrl._build_plan(self.ctrl.nodes["node"]).train
+      [t] = train_calls(self.ctrl._build_plan(self.ctrl.nodes["node"]))
       self.ctrl.sync(
         NodeSnapshot(
           "node",
           "boot",
           gpus=1,
-          train_done=(TrainDone(t.req_id, t.worker, True, ok, Charge(gpu_ms=ms), Effect(True, True)),),
+          done=(Completion(t.req_id, t.worker, True, ok, Charge(gpu_ms=ms), Effect(True, True)),),
         )
       )
       return t.cmd.run
@@ -1396,26 +1395,26 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     self.ctrl.create_run(Run("third", "model3", 0, account="A"))
     for run in ("first", "second", "third"):
       self.ctrl.submit_command(run, Op.CREATE_MODEL, b"{}")
-    tasks = self.ctrl.sync(NodeSnapshot("node", "boot", gpus=2)).train
+    tasks = train_calls(self.ctrl.sync(NodeSnapshot("node", "boot", gpus=2)))
     self.assertEqual({t.gpus for t in tasks}, {(0,), (1,)})
     self.assertEqual({self.ctrl.account(t.cmd.run) for t in tasks}, {"A", "B"})
 
   async def test_busy_sampler_tops_up_for_its_account_and_drains_for_a_waiting_trainer(self):
     self.ctrl.create_run(Run("rollout", "base", 8, account="A", role=Role.SAMPLER))
     first = self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
-    [t1] = self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1)).sample
+    [t1] = sample_calls(self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1)))
     self.assertEqual(t1.cmd.request_id, first)
     wv = WorkerView(t1.worker, t1.spec, (0,))
     self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1, workers=(wv,), active=(first,)))
     second = self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
     raw = self.ctrl.poll_push("node", "boot")
-    [t2] = msgspec.msgpack.decode(raw, type=NodePlan).sample
+    [t2] = sample_calls(msgspec.msgpack.decode(raw, type=NodePlan))
     self.assertEqual(t2.cmd.request_id, second)
     self.ctrl.create_run(Run("train", "base", 8, account="B"))
     self.ctrl.submit_command("train", Op.OPTIM_STEP, b"{}")
     self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
     raw2 = self.ctrl.poll_push("node", "boot")
-    self.assertEqual(msgspec.msgpack.decode(raw2, type=NodePlan).sample if raw2 else (), (t2,))
+    self.assertEqual(sample_calls(msgspec.msgpack.decode(raw2, type=NodePlan)) if raw2 else (), (t2,))
 
 
 if __name__ == "__main__":

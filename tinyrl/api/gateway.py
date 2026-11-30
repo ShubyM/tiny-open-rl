@@ -372,6 +372,26 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
     ctrl.heartbeat_session(session_id)
     return {"type": "session_heartbeat"}
 
+  async def make_trainer(run_id, base_model, session, lora, user_metadata, rank=None) -> Run:
+    if "/" in session:
+      raise ValueError("session_id must not contain '/'")
+    meta = (ctrl.get_session(session) or {}).get("metadata", {}) | (user_metadata or {})
+    if rank is None:
+      rank = 0 if meta.get("openrl.fine_tuning_type") == "full" else int(lora.get("rank", 16))
+    raw_gpus = meta.get("openrl.gpus")
+    gpus = (
+      int(raw_gpus)
+      if raw_gpus is not None
+      else (1 if rank else await asyncio.to_thread(estimator.gpus, base_model, "full"))
+    )
+    if gpus < 1:
+      raise ValueError(f"openrl.gpus must be at least 1, got {gpus}")
+    exclusive, account = str(meta.get("openrl.exclusive")).lower() == "true", str(meta.get("openrl.account") or "")
+    run = Run(run_id, base_model, rank, session, None, lora, exclusive, gpus=gpus, account=account)
+    if not ctrl.get_run(run_id):
+      ctrl.create_run(run)
+    return run
+
   @api.post("/api/v1/create_model")
   async def create_model(
     base_model: str = Body(),
@@ -381,26 +401,10 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
     model_seq_id: int | None = Body(None),
   ):
     session = session_id or ""
-    if "/" in session:
-      raise ValueError("session_id must not contain '/'")
-    lora = lora_config or {}
-    meta = (ctrl.get_session(session) or {}).get("metadata", {}) | (user_metadata or {})
-    rank = 0 if meta.get("openrl.fine_tuning_type") == "full" else int(lora.get("rank", 16))
     run_id = f"{session}-{model_seq_id}" if session and model_seq_id is not None else str(uuid.uuid4())
-
-    raw_gpus = meta.get("openrl.gpus")
-    gpus = (
-      int(raw_gpus)
-      if raw_gpus is not None
-      else (1 if rank else await asyncio.to_thread(estimator.gpus, base_model, "full"))
-    )
-    if gpus < 1:
-      raise ValueError(f"openrl.gpus must be at least 1, got {gpus}")
-    if not ctrl.get_run(run_id):
-      exclusive, account = str(meta.get("openrl.exclusive")).lower() == "true", str(meta.get("openrl.account") or "")
-      ctrl.create_run(Run(run_id, base_model, rank, session, None, lora, exclusive, gpus=gpus, account=account))
+    run = await make_trainer(run_id, base_model, session, lora_config or {}, user_metadata)
     dedup_seq = -1 if (session and model_seq_id is not None) else None
-    return submit(run_id, Op.CREATE_MODEL, {"base_model": base_model, "rank": rank, "lora": lora}, dedup_seq)
+    return submit(run.id, Op.CREATE_MODEL, {"base_model": run.base, "rank": run.rank, "lora": run.lora}, dedup_seq)
 
   @api.post("/api/v1/get_info")
   async def get_info(req: ModelReq):
@@ -464,8 +468,30 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
 
   @api.post("/api/v1/load_weights")
   async def load_weights(
-    model_id: str = Body(), path: str = Body(), seq_id: int | None = Body(None), optimizer: bool = Body(False)
+    path: str = Body(),
+    model_id: str | None = Body(None),
+    seq_id: int | None = Body(None),
+    optimizer: bool = Body(False),
+    session_id: str | None = Body(None),
+    model_seq_id: int | None = Body(None),
+    base_model: str | None = Body(None),
+    user_metadata: dict | None = Body(None),
   ):
+    if model_id is None:
+      if not session_id or model_seq_id is None:
+        raise ValueError("load_weights requires model_id or session_id and model_seq_id")
+      model_id, seq_id = f"{session_id}:train:{model_seq_id}", -1
+      if existing := ctrl.seen_request(model_id, seq_id):
+        return {"request_id": existing, "model_id": model_id}
+      if (ckpt := ctrl.get_checkpoint(path)) is None:
+        raise LookupError(f"no checkpoint at {path}")
+      source = ctrl.get_run(parse_uri(path)[0]) or {}
+      base = base_model or ckpt.meta.get("base") or source.get("base")
+      rank = ckpt.meta.get("rank", source.get("rank"))
+      if not base or rank is None:
+        raise ValueError(f"checkpoint {path} does not identify its base model and rank")
+      lora = source.get("lora", {}) | ckpt.meta.get("flags", {}) | {"rank": int(rank)}
+      await make_trainer(model_id, base, session_id, lora, user_metadata, int(rank))
     uri = ckpt_uri(model_id, "weights", path)
     return submit(model_id, Op.LOAD_WEIGHTS, {"uri": uri, "optimizer": optimizer}, seq_id, uri=uri)
 
@@ -715,13 +741,9 @@ def app(ctrl: Controller | None = None, *, control: bool = False, store=None) ->
     }
 
   @api.post("/api/v1/training_runs/{run}/checkpoints/{cid:path}/publish")
-  async def publish_checkpoint(run: str, cid: str):
-    if not ctrl.set_checkpoint_public(f"tinker://{run}/{cid}", True):
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
-
   @api.delete("/api/v1/training_runs/{run}/checkpoints/{cid:path}/publish")
-  async def unpublish_checkpoint(run: str, cid: str):
-    if not ctrl.set_checkpoint_public(f"tinker://{run}/{cid}", False):
+  async def publish_checkpoint(run: str, cid: str, request: Request):
+    if not ctrl.set_checkpoint_public(f"tinker://{run}/{cid}", request.method == "POST"):
       raise HTTPException(404, f"no checkpoint {cid} in {run}")
 
   @api.put("/api/v1/training_runs/{run}/checkpoints/{cid:path}/ttl")

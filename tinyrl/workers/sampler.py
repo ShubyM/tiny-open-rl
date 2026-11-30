@@ -42,22 +42,15 @@ def encode_target_prompt(
 ) -> tuple[np.ndarray, list[int], list[int] | None, list[int] | None]:
   shape, data = [int(d) for d in spec["shape"]], spec["data"]
   crow, col = spec.get("sparse_crow_indices"), spec.get("sparse_col_indices")
-  if crow is not None and col is not None:
-    vals = []
-    for r in range(shape[0]):
-      row = prompt_rows[r + 1] if r + 1 < len(prompt_rows) else None
-      for idx in range(crow[r], crow[r + 1]):
-        tid = int(data[idx])
-        vals.append(0.0 if tid < 0 else (row.get(tid, wire.MASK_LOGPROB) if row else wire.MASK_LOGPROB))
-    return np.array(vals, np.float32), shape, crow, col
-  n, k = shape
-  vals = np.full((n, k), wire.MASK_LOGPROB, np.float32)
-  for r in range(n):
+  sparse = crow is not None and col is not None
+  vals = []
+  for r in range(shape[0]):
     row = prompt_rows[r + 1] if r + 1 < len(prompt_rows) else None
-    for c in range(k):
-      tid = int(data[r * k + c])
-      vals[r, c] = 0.0 if tid < 0 else (row.get(tid, wire.MASK_LOGPROB) if row else wire.MASK_LOGPROB)
-  return vals.reshape(-1), shape, None, None
+    indices = range(crow[r], crow[r + 1]) if sparse else range(r * shape[1], (r + 1) * shape[1])
+    for idx in indices:
+      tid = int(data[idx])
+      vals.append(0.0 if tid < 0 else (row.get(tid, wire.MASK_LOGPROB) if row else wire.MASK_LOGPROB))
+  return np.array(vals, np.float32), shape, crow if sparse else None, col if sparse else None
 
 
 def encode_prompt_alt(
@@ -101,7 +94,6 @@ class SharedLoad:
   task: asyncio.Task
   cost: Charge
   waiters: int = 0
-  active: int = 0
 
 
 def pack_stability_blob(request_id: str, out: Out, store) -> dict[str, StabSlice]:
@@ -151,14 +143,13 @@ class Sampler:
       entry = SharedLoad(task=task, cost=cost)
       self.loads[checkpoint] = entry
     entry.waiters += 1
-    entry.active += 1
     cancelled = False
     try:
       await asyncio.shield(entry.task)
     except asyncio.CancelledError:
       cancelled = True
       entry.waiters -= 1
-      if entry.active == 1:
+      if not entry.waiters:  # before completion every surviving waiter is still active
         if self.loads.get(checkpoint) is entry:
           del self.loads[checkpoint]
         entry.task.cancel()
@@ -166,8 +157,7 @@ class Sampler:
           await entry.task
       raise
     finally:
-      entry.active -= 1
-      if (entry.active == 0 or entry.task.done()) and self.loads.get(checkpoint) is entry:
+      if entry.task.done() and self.loads.get(checkpoint) is entry:
         del self.loads[checkpoint]
       if not cancelled:
         charge.started_ms = entry.cost.started_ms

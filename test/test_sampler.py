@@ -9,7 +9,7 @@ import httpx
 import numpy as np
 
 from test.execution import TestNode
-from test.helpers import BusTest, FakeEngine, tiny
+from test.helpers import BusTest, FakeEngine, sample_calls, tiny
 from tinyrl import wire
 from tinyrl.api.gateway import app
 from tinyrl.control.controller import Controller
@@ -18,7 +18,7 @@ from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Charge, Cmd, NodeSnapshot, Op, Role, Run
 from tinyrl.workers.accounting import Wave
-from tinyrl.workers.sampler import Out, Sampler, Seq, encode
+from tinyrl.workers.sampler import Out, Sampler, Seq, encode, encode_target_prompt
 
 JOB = {
   "prompt": [1, 2, 3],
@@ -86,6 +86,22 @@ class TestSampler(BusTest):
     self.assertEqual(np.frombuffer(stk.token_ids, np.int32).tolist(), [7])
     self.assertEqual(np.frombuffer(stk.logprobs, np.float32).tolist(), [-0.5])
     self.assertEqual(res.sequences[0].stop_reason, pb.STOP_REASON_LENGTH)
+
+  def test_dense_and_sparse_prompt_targets_use_the_same_token_scores(self):
+    rows = [None, {1: -1.0, 2: -2.0}, None, {3: -3.0}]
+    dense = {"shape": [4, 2], "data": [1, 9, -1, 2, 3, -1, 7, -1]}
+    got, shape, crow, col = encode_target_prompt(dense, rows)
+    np.testing.assert_equal(got, [-1.0, wire.MASK_LOGPROB, 0.0, wire.MASK_LOGPROB, -3.0, 0.0, wire.MASK_LOGPROB, 0.0])
+    self.assertEqual((shape, crow, col), ([4, 2], None, None))
+    sparse = {
+      "shape": [4, 2],
+      "data": [1, 2, 3, -1],
+      "sparse_crow_indices": [0, 1, 2, 4, 4],
+      "sparse_col_indices": [0, 1, 0, 1],
+    }
+    vals, shape, crow, col = encode_target_prompt(sparse, rows)
+    np.testing.assert_equal(vals, got[[0, 3, 4, 5]])
+    self.assertEqual((shape, crow, col), ([4, 2], sparse["sparse_crow_indices"], sparse["sparse_col_indices"]))
 
   async def test_api_samples_base_lora_and_full_finetunes(self):
     base = f"{tempfile.mkdtemp()}/tiny"
@@ -385,6 +401,16 @@ class TestSampler(BusTest):
     self.assertTrue((await asyncio.wait_for(t2, 2.0)).ok)
     self.assertEqual((wave.active, sampler.loads), (0, {}))
 
+    started.clear()
+    release.clear()
+    last = asyncio.create_task(sampler.load_shared(("/tmp/c", "v2"), wave, Charge()))
+    await started.wait()
+    last.cancel()
+    with self.assertRaises(asyncio.CancelledError):
+      await last
+    self.assertTrue(sampler.running.load_cancelled)
+    self.assertEqual((wave.active, sampler.loads), (0, {}))
+
 
 class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
   def test_stability_budget_evicts_oldest_and_keeps_one_oversized_record(self):
@@ -417,10 +443,10 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     worker.running = mock.AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
 
-    [t1] = ctrl.sync(NodeSnapshot("a", "b1", gpus=1)).sample
+    [t1] = sample_calls(ctrl.sync(NodeSnapshot("a", "b1", gpus=1)))
     early = await worker.execute(t1.cmd)
     ctrl.expire_node("a", "b1")
-    [t2] = ctrl.sync(NodeSnapshot("b", "b2", gpus=1)).sample
+    [t2] = sample_calls(ctrl.sync(NodeSnapshot("b", "b2", gpus=1)))
     winner = await worker.execute(t2.cmd)
     self.assertTrue(ctrl.finish_sample(rid, (t2.worker, "b", "b2"), winner, None, t2.attempt))
     self.assertFalse(ctrl.finish_sample(rid, (t1.worker, "a", "b1"), early, None, t1.attempt))
@@ -432,7 +458,7 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     sid = f"{rid}:0"
     ctrl.create_run(Run("train", "base", 8))
     req = ctrl.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ref, off, ln = ctrl.db.hydrate_command(req).cmd.stability[sid]
+    ref, off, ln = ctrl.db.get_command(req, hydrate=True).cmd.stability[sid]
     ids, _ = wire.unpack_stability(store.get_blob(ref)[off : off + ln])
     self.assertEqual(ids.tolist(), [[2]])
 

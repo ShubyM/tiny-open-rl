@@ -239,12 +239,7 @@ class Stress(BusTest):
       if action in ("cancel", "crash"):
         node = self.nodes[self.rng.choice(nodes)]
         if action == "cancel":
-          live = [
-            (wid, rid, tk)
-            for reg in (node.active_train, node.active_sample)
-            for rid, (wid, tk) in reg.items()
-            if not tk.done()
-          ]
+          live = [(call.worker, rid, tk) for rid, (call, tk) in node.active.items() if not tk.done()]
           if not live:
             continue
           wid, rid, tk = self.rng.choice(live)

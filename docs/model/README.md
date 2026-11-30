@@ -1,6 +1,6 @@
 # Paged Control-Plane Model (TLA+)
 
-These specifications model and exhaustively verify the `tinyrl` control plane across arbitrary split-brain plans, process crashes, stale-fencing races, multi-GPU gangs, stateless sampler replicas, and concurrent worker service updates.
+These specifications explore finite models of the `tinyrl` control-plane invariants under split-brain plans, process crashes, stale-fencing races, multi-GPU gangs, stateless sampler replicas, and concurrent service updates. They are abstractions, not a refinement proof of the Python implementation. Exact report acknowledgements, saved-report receipts, and acknowledgement barriers are exercised by the Python replay and node tests; the model does not encode their wire-level interleavings.
 
 ## Separation of Mechanism and Policy
 
@@ -21,7 +21,7 @@ Every safety and accounting rule has a boolean flag in the model; flipping any s
 | `ExactSnapOnly` | `commit_snapshot` records `snapshot` iff clean snapshot saved; mutation clears superseded `snapshot` | `MemoryMatchesPos` |
 | `ReapChecksLease` | `expire_node` clears `owner` only after lease expiry and records durable `fenced` boot IDs | `LiveOwnerKept` |
 | `SerializeRunOps` | Ownership checks and state mutations run atomically in `Controller` inside one SQLite `IMMEDIATE` transaction | `MemoryMatchesPos` |
-| `SampleSetNX` | Stateless sampler replicas complete and bill a sample once (`SamplePool.complete` checks `item.owner == owner` and `item.attempt == attempt`) | `SampleChargedOnce` |
+| `SampleSetNX` | Stateless sampler replicas complete and bill a sample once (`SamplePool.pending` checks `item.owner == owner` and `item.attempt == attempt` before durable billing and reply publication) | `SampleChargedOnce` |
 | `UseDelta` | Planner advances `lag` from `service[a] - seen[a]` (never overwriting `service`) | `ExactAccounting` |
 | `KeepNegLag` | Sleeping preserves negative debt (decaying only as active peers receive work) and zeros positive idle credit | `NoFlickerGain` |
 | `AmortizeCost` | Preemption requires `ran >= holder.cost` and `lag[waiter] - lag[holder] >= switch_cost` | `GoodputBounded` |

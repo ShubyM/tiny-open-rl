@@ -19,13 +19,14 @@ from tinyrl.types import (
   Role,
   Run,
   RunStatus,
+  SavedSnap,
   StabSlice,
   TrainCmd,
   TrainingRun,
   parse_uri,
 )
 
-SCHEMA_VERSION, MAX_FENCED = 3, 1024
+SCHEMA_VERSION, MAX_FENCED = 4, 1024
 CHECKPOINT_KINDS = {"weights": "training", "sampler_weights": "sampler", "external_weights": "external"}
 encode, decode = msgspec.msgpack.encode, msgspec.msgpack.decode
 
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS dedup (run_id TEXT, seq_id INT, req_id TEXT, expires 
 CREATE TABLE IF NOT EXISTS stability (seq_id TEXT PRIMARY KEY, ref TEXT NOT NULL, offset INT NOT NULL, length INT NOT NULL, expires REAL NOT NULL, start_byte INT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, service REAL NOT NULL DEFAULT 0, lag REAL NOT NULL DEFAULT 0, seen REAL NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS fenced (seq INTEGER PRIMARY KEY AUTOINCREMENT, boot_id TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS saved_reports (node_id TEXT NOT NULL, boot_id TEXT NOT NULL, report_id TEXT NOT NULL, PRIMARY KEY (boot_id, report_id));
 CREATE TABLE IF NOT EXISTS custom_losses (id TEXT PRIMARY KEY, session_id TEXT, data BLOB);
 CREATE INDEX IF NOT EXISTS idx_runs_session ON training_runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_owner ON training_runs(owner_node, owner_boot, owner_wid);
@@ -53,9 +55,22 @@ CREATE INDEX IF NOT EXISTS idx_stability_expires ON stability(expires);
 """
 
 _RUN_COLS = "id, session_id, account, base_model, rank, exclusive, gpus, lora, status, owner_wid, owner_node, owner_boot, snapshot, created, deleted_at, steps, failed, cmds, tokens, busy_ms, wait_ms"
-_CMD_COLS = (
-  "seq, id, run_id, op, cost, uri, stab, owner_wid, owner_node, owner_boot, claimed_at, gpus, snapshot, version"
-)
+_CMD_COLS = "id, run_id, op, cost, uri, owner_wid, owner_node, owner_boot, claimed_at, gpus, snapshot, version"
+_SESSION_COLS = "id, active, seen, created, project_id, display_name, finish_reason, meta, user_meta"
+
+
+def _user_metadata(meta: str, user_meta: str) -> dict | None:
+  return {str(k): str(v) for k, v in (json.loads(user_meta or "{}") or json.loads(meta or "{}")).items()} or None
+
+
+def _session_from_row(row: tuple) -> dict:
+  keys = "session_id active seen created project_id display_name finish_reason metadata user_metadata".split()
+  result = dict(zip(keys, row))
+  result["active"] = bool(result["active"])
+  result["project_id"] = result["project_id"] or "default"
+  result["user_metadata"] = _user_metadata(result["metadata"], result["user_metadata"])
+  result["metadata"] = json.loads(result["metadata"])
+  return result
 
 
 def _run_from_row(row: tuple) -> TrainingRun:
@@ -65,14 +80,13 @@ def _run_from_row(row: tuple) -> TrainingRun:
   return TrainingRun(run, created, RunStatus(status), owner, snap, del_at, dict(zip(COUNTERS, cnts)))
 
 
-def _cmd_from_row(row: tuple, body: bytes | None = None) -> TrainCmd:
-  seq, cid, rid, op, cost, uri, stab, ow, on, ob, at, gpus_s, snap, ver = row
-  stab_dict = decode(stab) if stab else None
-  s_vers = tuple(sorted({ref for ref, _, _ in stab_dict.values()})) if stab_dict else ()
-  cmd = Cmd(rid, cid.partition("/")[2], Op(op), body or b"", cost, stab_dict if body is not None else None)
+def _cmd_from_row(row: tuple) -> TrainCmd:
+  cid, rid, op, cost, uri, ow, on, ob, at, gpus_s, snap, ver, *payload = row
+  body, stab = payload if payload else (b"", None)
+  cmd = Cmd(rid, cid.partition("/")[2], Op(op), body, cost, decode(stab) if stab else None)
   owner = (ow, on, ob) if ow is not None else None
   gpus = tuple(int(x) for x in gpus_s.split(",") if x)
-  return TrainCmd(seq, cmd, uri, s_vers, owner, at, gpus, snap, ver)
+  return TrainCmd(cmd, uri, owner, at, gpus, snap, ver)
 
 
 def _ckpt_from_row(row: tuple) -> Checkpoint:
@@ -83,6 +97,13 @@ def _ckpt_from_row(row: tuple) -> Checkpoint:
   elif "public" in meta:
     meta["public"] = False
   return Checkpoint(uri, version, size, ts, expires_at, bool(owned), meta)
+
+
+def _owner_filter(node_id: str | None, boot_id: str | None, wid: str | None) -> tuple[str, tuple]:
+  if node_id is None:
+    return "owner_wid IS NOT NULL", ()
+  where, params = "owner_node=? AND owner_boot=?", (node_id, boot_id)
+  return (f"{where} AND owner_wid=?", (*params, wid)) if wid is not None else (where, params)
 
 
 class DB:
@@ -167,25 +188,8 @@ class DB:
     return {sid for (sid,) in self.execute("SELECT id FROM sessions")}
 
   def load_session(self, sid: str) -> dict | None:
-    row = self.one(
-      "SELECT active, seen, created, project_id, display_name, finish_reason, meta, user_meta FROM sessions WHERE id=?",
-      (sid,),
-    )
-    if row is None:
-      return None
-    active, seen, created, proj, dname, reason, meta_j, umeta_j = row
-    meta, umeta = json.loads(meta_j), json.loads(umeta_j)
-    return {
-      "session_id": sid,
-      "active": bool(active),
-      "seen": seen,
-      "created": created,
-      "project_id": proj or "default",
-      "display_name": dname,
-      "finish_reason": reason,
-      "metadata": meta,
-      "user_metadata": {str(k): str(v) for k, v in (umeta or meta).items()} or None,
-    }
+    row = self.one(f"SELECT {_SESSION_COLS} FROM sessions WHERE id=?", (sid,))
+    return _session_from_row(row) if row else None
 
   def list_sessions(self, limit: int = 20, offset: int = 0) -> list[str]:
     if limit <= 0:
@@ -198,14 +202,7 @@ class DB:
     ]
 
   def all_sessions(self) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    for sid, proj, meta_j, umeta_j in self.execute("SELECT id, project_id, meta, user_meta FROM sessions"):
-      meta, umeta = json.loads(meta_j), json.loads(umeta_j)
-      out[sid] = {
-        "project_id": proj or "default",
-        "user_metadata": {str(k): str(v) for k, v in (umeta or meta).items()} or None,
-      }
-    return out
+    return {row[0]: _session_from_row(row) for row in self.execute(f"SELECT {_SESSION_COLS} FROM sessions")}
 
   def search_sessions(
     self,
@@ -237,33 +234,21 @@ class DB:
       where.append(f"s.active IN ({','.join('?' * len(actives))})")
       params.extend(actives)
     if cursor is not None:
-      where.append("(s.created < ? OR (s.created = ? AND s.id < ?))")
-      params.extend((cursor[0], cursor[0], cursor[1]))
+      where.append("(s.created, s.id) < (?, ?)")
+      params.extend(cursor)
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     agg = "SELECT r.session_id AS sid, COUNT(*) AS cnt, COALESCE(SUM(c.size), 0) AS bytes FROM checkpoints c JOIN training_runs r ON c.run_id = r.id WHERE c.expires_at IS NULL OR c.expires_at > ? GROUP BY r.session_id"
-    sql = f"SELECT s.id, s.created, s.project_id, s.active, s.finish_reason, s.display_name, s.meta, s.user_meta, COALESCE(agg.cnt, 0), COALESCE(agg.bytes, 0) FROM sessions s LEFT JOIN ({agg}) agg ON agg.sid = s.id {clause} ORDER BY s.created DESC, s.id DESC"
+    cols = ", ".join(f"s.{col}" for col in _SESSION_COLS.split(", "))
+    sql = f"SELECT {cols}, COALESCE(agg.cnt, 0), COALESCE(agg.bytes, 0) FROM sessions s LEFT JOIN ({agg}) agg ON agg.sid = s.id {clause} ORDER BY s.created DESC, s.id DESC"
     if not user_metadata:
       sql += " LIMIT ?"
       params.append(limit + 1)
     matched: list[dict] = []
-    for sid, created, proj, active, reason, dname, meta_j, umeta_j, cnt, nbytes in self.execute(sql, tuple(params)):
-      meta, umeta = json.loads(meta_j), json.loads(umeta_j)
-      eff_umeta = {str(k): str(v) for k, v in (umeta or meta).items()} or None
-      if user_metadata and any((eff_umeta or {}).get(k) != v for k, v in user_metadata.items()):
+    for row in self.execute(sql, tuple(params)):
+      sess = _session_from_row(row[:9])
+      if user_metadata and any((sess["user_metadata"] or {}).get(k) != v for k, v in user_metadata.items()):
         continue
-      matched.append(
-        {
-          "session_id": sid,
-          "created": created,
-          "project_id": proj or "default",
-          "active": bool(active),
-          "finish_reason": reason,
-          "display_name": dname,
-          "user_metadata": eff_umeta,
-          "checkpoints_count": cnt,
-          "checkpoint_storage_bytes": nbytes,
-        }
-      )
+      matched.append(sess | {"checkpoints_count": row[9], "checkpoint_storage_bytes": row[10]})
       if len(matched) > limit:
         break
     page = matched[:limit]
@@ -280,7 +265,7 @@ class DB:
 
   # --- training runs (single source of truth) ---
 
-  def insert_run(self, tr: TrainingRun) -> None:
+  def save_run(self, tr: TrainingRun) -> None:
     r, ow = tr.run, tr.owner or (None, None, None)
     vals = (
       r.id,
@@ -300,7 +285,10 @@ class DB:
       tr.deleted_at,
       *(tr.counters.get(k, 0) for k in COUNTERS),
     )
-    self.execute(f"INSERT OR REPLACE INTO training_runs VALUES ({','.join('?' * 21)})", vals)
+    updates = ", ".join(f"{col}=excluded.{col}" for col in _RUN_COLS.split(", ")[1:])
+    self.execute(
+      f"INSERT INTO training_runs VALUES ({','.join('?' * len(vals))}) ON CONFLICT(id) DO UPDATE SET {updates}", vals
+    )
 
   def get_run(self, run_id: str) -> TrainingRun | None:
     row = self.one(f"SELECT {_RUN_COLS} FROM training_runs WHERE id=?", (run_id,))
@@ -320,36 +308,12 @@ class DB:
     ]
 
   def owned_runs(self, node_id: str, boot_id: str, wid: str | None = None) -> list[TrainingRun]:
-    if wid is None:
-      rows = self.execute(
-        f"SELECT {_RUN_COLS} FROM training_runs WHERE owner_node=? AND owner_boot=?", (node_id, boot_id)
-      )
-    else:
-      rows = self.execute(
-        f"SELECT {_RUN_COLS} FROM training_runs WHERE owner_node=? AND owner_boot=? AND owner_wid=?",
-        (node_id, boot_id, wid),
-      )
-    return [_run_from_row(r) for r in rows]
+    where, params = _owner_filter(node_id, boot_id, wid)
+    return [_run_from_row(r) for r in self.execute(f"SELECT {_RUN_COLS} FROM training_runs WHERE {where}", params)]
 
-  def live_owners(self) -> set[Owner]:
-    sql = "SELECT DISTINCT owner_wid, owner_node, owner_boot FROM training_runs WHERE status != 'deleted' AND owner_wid IS NOT NULL"
-    return {(w, n, b) for w, n, b in self.execute(sql)}
-
-  def update_run_state(
-    self,
-    run_id: str,
-    *,
-    status: RunStatus,
-    owner: Owner | None,
-    snapshot: str | None,
-    deleted_at: float,
-    counters: dict[str, int],
-  ) -> None:
-    ow = owner or (None, None, None)
-    sql = "UPDATE training_runs SET status=?, owner_wid=?, owner_node=?, owner_boot=?, snapshot=?, deleted_at=?, steps=?, failed=?, cmds=?, tokens=?, busy_ms=?, wait_ms=? WHERE id=?"
-    self.execute(
-      sql, (str(status), ow[0], ow[1], ow[2], snapshot, deleted_at, *(counters[k] for k in COUNTERS), run_id)
-    )
+  def live_boots(self) -> set[tuple[str, str]]:
+    sql = "SELECT owner_node, owner_boot FROM training_runs WHERE status != 'deleted' AND owner_wid IS NOT NULL UNION SELECT owner_node, owner_boot FROM commands WHERE owner_wid IS NOT NULL UNION SELECT node_id, boot_id FROM saved_reports"
+    return set(self.execute(sql))
 
   def clear_run_owner(self, run_id: str, *, lose: bool = True) -> None:
     sql = (
@@ -360,20 +324,22 @@ class DB:
     self.execute(sql, (run_id,))
 
   def clear_owners_on(self, node_id: str, boot_id: str, wid: str | None = None, *, lose: bool = True) -> None:
+    where, params = _owner_filter(node_id, boot_id, wid)
     st_expr = "CASE WHEN status='live' THEN 'lost' ELSE status END" if lose else "status"
-    if wid is None:
-      sql = f"UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status={st_expr} WHERE owner_node=? AND owner_boot=?"
-      self.execute(sql, (node_id, boot_id))
-    else:
-      sql = f"UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status={st_expr} WHERE owner_node=? AND owner_boot=? AND owner_wid=?"
-      self.execute(sql, (node_id, boot_id, wid))
+    sql = f"UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status={st_expr} WHERE {where}"
+    self.execute(sql, params)
 
-  def commit_snapshot(self, run_id: str, owner: Owner, version: str | None) -> bool:
-    if version:
+  def commit_snapshot(self, saved: SavedSnap, owner: Owner) -> bool:
+    # An owner may detach and reattach to the same worker. Its old save must never commit twice.
+    if not self.execute(
+      "INSERT OR IGNORE INTO saved_reports VALUES (?,?,?)", (owner[1], owner[2], saved.ack_id)
+    ).rowcount:
+      return False
+    if saved.version:
       sql = "UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, snapshot=?, status='saved' WHERE id=? AND owner_wid=? AND owner_node=? AND owner_boot=?"
-      return self.execute(sql, (version, run_id, *owner)).rowcount > 0
+      return self.execute(sql, (saved.version, saved.run_id, *owner)).rowcount > 0
     sql = "UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status=CASE WHEN status='live' THEN 'lost' ELSE status END WHERE id=? AND owner_wid=? AND owner_node=? AND owner_boot=?"
-    return self.execute(sql, (run_id, *owner)).rowcount > 0
+    return self.execute(sql, (saved.run_id, *owner)).rowcount > 0
 
   # --- commands ---
 
@@ -417,29 +383,17 @@ class DB:
     row = self.one(f"SELECT {_CMD_COLS} FROM commands WHERE run_id=? ORDER BY seq LIMIT 1", (run_id,))
     return _cmd_from_row(row) if row else None
 
-  def get_command(self, req_id: str) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS} FROM commands WHERE id=?", (req_id,))
+  def get_command(self, req_id: str, *, hydrate: bool = False) -> TrainCmd | None:
+    row = self.one(f"SELECT {_CMD_COLS}{', body, stab' if hydrate else ''} FROM commands WHERE id=?", (req_id,))
     return _cmd_from_row(row) if row else None
-
-  def hydrate_command(self, req_id: str) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS}, body FROM commands WHERE id=?", (req_id,))
-    return _cmd_from_row(row[:-1], bytes(row[-1])) if row else None
 
   def claimed_commands(
     self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None
   ) -> list[TrainCmd]:
-    if node_id is None:
-      rows = self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE owner_wid IS NOT NULL ORDER BY seq")
-    elif wid is None:
-      rows = self.execute(
-        f"SELECT {_CMD_COLS} FROM commands WHERE owner_node=? AND owner_boot=? ORDER BY seq", (node_id, boot_id)
-      )
-    else:
-      rows = self.execute(
-        f"SELECT {_CMD_COLS} FROM commands WHERE owner_node=? AND owner_boot=? AND owner_wid=? ORDER BY seq",
-        (node_id, boot_id, wid),
-      )
-    return [_cmd_from_row(r) for r in rows]
+    where, params = _owner_filter(node_id, boot_id, wid)
+    return [
+      _cmd_from_row(r) for r in self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE {where} ORDER BY seq", params)
+    ]
 
   def claim_command(
     self,
@@ -542,24 +496,13 @@ class DB:
     )
     self.execute("INSERT OR REPLACE INTO checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", vals)
 
-  def set_checkpoint_ttl(self, uri: str, expires_at: float | None, now: float) -> bool:
+  def update_checkpoint(self, uri: str, now: float, **changes) -> bool:
     parse_uri(uri)
-    return (
-      self.execute(
-        "UPDATE checkpoints SET expires_at=? WHERE uri=? AND (expires_at IS NULL OR expires_at>?)",
-        (expires_at, uri, now),
-      ).rowcount
-      > 0
-    )
-
-  def set_checkpoint_public(self, uri: str, public: bool, now: float) -> bool:
-    parse_uri(uri)
-    return (
-      self.execute(
-        "UPDATE checkpoints SET public=? WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (int(public), uri, now)
-      ).rowcount
-      > 0
-    )
+    if not changes or changes.keys() - {"expires_at", "public"}:
+      raise ValueError("only checkpoint expiry and publication can be changed")
+    fields = ", ".join(f"{key}=?" for key in changes)
+    sql = f"UPDATE checkpoints SET {fields} WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
+    return self.execute(sql, (*changes.values(), uri, now)).rowcount > 0
 
   def delete_checkpoint(self, uri: str, now: float) -> bool:
     parse_uri(uri)
@@ -613,8 +556,8 @@ class DB:
       )
       params.extend(project_ids)
     if cursor is not None:
-      where.append("(c.time < ? OR (c.time = ? AND c.uri < ?))")
-      params.extend((cursor[0], cursor[0], cursor[1]))
+      where.append("(c.time, c.uri) < (?, ?)")
+      params.extend(cursor)
     sql = f"SELECT c.uri, c.version, c.size, c.time, c.expires_at, c.owned, c.public, c.meta, s.meta, s.user_meta FROM checkpoints c LEFT JOIN training_runs r ON c.run_id = r.id LEFT JOIN sessions s ON r.session_id = s.id WHERE {' AND '.join(where)} ORDER BY c.time DESC, c.uri DESC"
     if not user_metadata:
       sql += " LIMIT ?"
@@ -623,8 +566,7 @@ class DB:
     for row in self.execute(sql, tuple(params)):
       ckpt = _ckpt_from_row(row[:8])
       if user_metadata:
-        s_meta, s_umeta = json.loads(row[8] or "{}"), json.loads(row[9] or "{}")
-        umeta = ckpt.meta.get("user_metadata") or {str(k): str(v) for k, v in (s_umeta or s_meta).items()}
+        umeta = ckpt.meta.get("user_metadata") or _user_metadata(row[8], row[9]) or {}
         if any(umeta.get(k) != v for k, v in user_metadata.items()):
           continue
       matched.append(ckpt)
@@ -635,6 +577,7 @@ class DB:
 
   def add_fenced(self, boot_id: str) -> None:
     self.execute("INSERT OR IGNORE INTO fenced (boot_id) VALUES (?)", (boot_id,))
+    self.execute("DELETE FROM saved_reports WHERE boot_id=?", (boot_id,))
     self.execute("DELETE FROM fenced WHERE seq <= (SELECT COALESCE(MAX(seq), 0) - ? FROM fenced)", (MAX_FENCED,))
 
   def is_fenced(self, boot_id: str) -> bool:

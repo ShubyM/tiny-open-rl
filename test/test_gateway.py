@@ -90,7 +90,7 @@ class TestGatewayDedupe(BusTest):
           self.bus.create_run(Run("r1", "base", 4))
           self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
           pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
-          self.assertEqual([t.cmd.run for t in pushed.train], ["r1"])
+          self.assertEqual([t.cmd.run for t in pushed.calls], ["r1"])
     finally:
       await runner.cleanup()
 
@@ -123,7 +123,7 @@ class TestGatewayDedupe(BusTest):
           self.bus.create_run(Run("r1", "base", 4))
           self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
           pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
-          self.assertEqual([t.cmd.run for t in pushed.train], ["r1"])
+          self.assertEqual([t.cmd.run for t in pushed.calls], ["r1"])
     finally:
       await runner.cleanup()
 

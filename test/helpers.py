@@ -8,7 +8,7 @@ import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from tinyrl.control.controller import Controller
-from tinyrl.types import Checkpoint
+from tinyrl.types import Checkpoint, Grant, NodePlan
 
 
 def tiny(name: str = "") -> LlamaForCausalLM:
@@ -124,3 +124,11 @@ class FakeEngine:
     top = [{t: -1.0, 0: -2.0} for t in tokens]
     seqs = [Seq(tokens, [-1.0] * len(tokens), top, False) for _ in range(job["num_samples"])]
     return Out(seqs, [None] + [{t: -1.0, 0: -2.0} for t in job["prompt"][1:]])
+
+
+def train_calls(plan: NodePlan) -> tuple[Grant, ...]:
+  return tuple(call for call in plan.calls if call.attempt is None)
+
+
+def sample_calls(plan: NodePlan) -> tuple[Grant, ...]:
+  return tuple(call for call in plan.calls if call.attempt is not None)
