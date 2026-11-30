@@ -38,7 +38,7 @@ CASES = [
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "apply_charge", "if charge.gpu_ms:", "if reply.ok and charge.gpu_ms:", BILLING),
   (CONTROLLER, "sync", "if self.db.is_fenced(snap.boot_id):", "if False:", CLAIM),
-  (SAMPLES, "complete", "item.owner != owner or item.attempt != attempt", "item.attempt != attempt", DEDUP),
+  (SAMPLES, "pending", "item.owner != owner or item.attempt != attempt", "item.attempt != attempt", DEDUP),
   (LEDGER, "finish_train", "if mutated:", "if reply.ok and mutated:", RECOVERY),
 ]
 

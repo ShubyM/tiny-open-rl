@@ -18,7 +18,7 @@ from test.test_process import require_unix
 from test.test_sampler import JOB
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Checkpoint, NodeSnapshot, Op, Reply, Role, Run, SampleDone, WorkerSpec, WorkerView
+from tinyrl.types import Checkpoint, NodeSnapshot, Op, Reply, Role, Run, RunStatus, SampleDone, WorkerSpec, WorkerView
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
 
@@ -190,6 +190,78 @@ class TestNodeDaemon(BusTest):
       release.set()
     for request in (first, second, other):
       await self.reply(request, node)
+
+  async def test_mixed_work_redelivery_and_sample_cancellation_preserve_training(self):
+    node = self.node(gpus=2)
+    tr, sp = new_id(), new_id()
+    self.bus.create_run(Run(tr, "tiny", 4, lora=LORA))
+    self.bus.create_run(Run(sp, "tiny", 4, role=Role.SAMPLER))
+    await self.create(tr, "tiny", node)
+    await self.reply(self.bus.submit_command(sp, Op.SAMPLE, json.dumps(JOB).encode()), node)
+    trainer = next(iter(node.processes.values()))
+    sampler = next(iter(node.samplers.values()))
+    train_call, sample_call = trainer.call, sampler.execute
+    entered, release = [], asyncio.Event()
+
+    async def hold_train(method, *args):
+      if method == "execute":
+        entered.append(args[0].request_id)
+        await release.wait()
+      return await train_call(method, *args)
+
+    async def hold_sample(cmd, *args, **kwargs):
+      entered.append(cmd.request_id)
+      await release.wait()
+      return await sample_call(cmd, *args, **kwargs)
+
+    trainer.call, sampler.execute = hold_train, hold_sample
+    training = self.bus.submit_command(tr, Op.OPTIM_STEP, b'{"adam_params":{}}')
+    cancelled, sampling = [self.bus.submit_command(sp, Op.SAMPLE, json.dumps(JOB).encode()) for _ in range(2)]
+    try:
+      await self.until(lambda: len(entered) == 3, node)
+      tasks = {rid: task for rid, (_, task) in node.active.items()}
+      node.apply(node.plan)
+      await asyncio.sleep(0)
+      self.assertEqual({rid: task for rid, (_, task) in node.active.items()}, tasks)
+      self.assertCountEqual(entered, (training, cancelled, sampling))
+      self.bus.cancel_request(cancelled)
+      await node.step_once()
+      await asyncio.gather(tasks[cancelled], return_exceptions=True)
+      self.assertTrue(tasks[cancelled].cancelled())
+      self.assertEqual(set(node.active), {training, sampling})
+      self.assertFalse(tasks[training].done() or tasks[sampling].done())
+    finally:
+      release.set()
+    await self.reply(training, node)
+    await self.reply(sampling, node)
+    self.assertFalse((await self.bus.wait_for_reply(cancelled, 0)).ok)
+    self.assertCountEqual(entered, (training, cancelled, sampling))
+
+  async def test_drain_commits_training_completion_before_saving_its_state(self):
+    node, run = self.node(), new_id()
+    self.bus.create_run(Run(run, "tiny", 4, lora=LORA))
+    request = self.bus.submit_command(
+      run, Op.CREATE_MODEL, json.dumps({"base_model": "tiny", "rank": 4, "lora": LORA}).encode()
+    )
+    await node.step_once()
+    node.begin_drain()
+    while node.tasks():
+      await asyncio.gather(*node.tasks())
+    snap = await node.build_snapshot()
+    self.assertTrue(snap.train_done[0].effect.mutated)
+    self.assertEqual(snap.saved, ())
+    node.apply(self.bus.sync(snap))
+    while node.tasks():
+      await asyncio.gather(*node.tasks())
+    saved = await node.build_snapshot()
+    self.assertEqual(len(saved.saved), 1)
+    node.apply(self.bus.sync(saved))
+    await self.until(lambda: not node.workers, node)
+    state = self.bus.db.get_run(run)
+    self.assertEqual((state.status, state.owner, state.snapshot), (RunStatus.SAVED, None, saved.saved[0].version))
+    self.assertTrue((await self.bus.wait_for_reply(request, 0)).ok)
+    replacement = self.node(store=Store(root=node.store.root))
+    await self.reply(self.bus.submit_command(run, Op.OPTIM_STEP, b'{"adam_params":{}}'), replacement)
 
   async def test_dead_trainer_cleanup_fails_only_the_command_it_claimed(self):
     node, run = self.node(), new_id()
@@ -503,14 +575,14 @@ class TestNodeDaemon(BusTest):
         plan = self.bus.sync(NodeSnapshot("n1", daemon.boot_id, gpus=1))
         big = b"x" * (5 * 2**20)
         for call in plan.sample:
-          daemon.sample_done[call.req_id] = SampleDone(
+          daemon.done[call.req_id] = SampleDone(
             call.req_id, call.worker, call.attempt, True, Reply(True, "application/octet-stream", big)
           )
         async with daemon.control.connect() as ws:
           serve_task = asyncio.create_task(daemon.serve_socket(ws, 0.05, None))
           try:
             async with asyncio.timeout(5):
-              while daemon.sample_done:
+              while daemon.done:
                 await asyncio.sleep(0.02)
           finally:
             serve_task.cancel()

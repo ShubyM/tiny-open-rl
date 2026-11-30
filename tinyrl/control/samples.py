@@ -163,13 +163,19 @@ class SamplePool:
   def worker_items(self, owner: Owner) -> list[tuple[SampleEndpoint, SampleItem]]:
     return [(ep, it) for ep in self.endpoints.values() if ep.live for it in ep.queue.values() if it.owner == owner]
 
-  def complete(
-    self, req_id: str, owner: Owner | None, reply: Reply, attempt: int, expires: float
-  ) -> tuple[SampleEndpoint, SampleItem, Reply] | None:
+  def pending(self, req_id: str, owner: Owner | None, attempt: int) -> tuple[SampleEndpoint, SampleItem] | None:
     ep = self.endpoints.get(req_id.partition("/")[0])
     item = ep.queue.get(req_id) if ep else None
     if ep is None or item is None or item.owner != owner or item.attempt != attempt:
       return None
+    return ep, item
+
+  def complete(
+    self, req_id: str, owner: Owner | None, reply: Reply, attempt: int, expires: float
+  ) -> tuple[SampleEndpoint, SampleItem, Reply] | None:
+    if (hit := self.pending(req_id, owner, attempt)) is None:
+      return None
+    ep, item = hit
     ep.queue.pop(req_id)
     self.q_bytes -= len(item.cmd.body)
     clean = replace(reply, stability=None)

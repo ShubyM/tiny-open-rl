@@ -65,8 +65,9 @@ def _run_from_row(row: tuple) -> TrainingRun:
   return TrainingRun(run, created, RunStatus(status), owner, snap, del_at, dict(zip(COUNTERS, cnts)))
 
 
-def _cmd_from_row(row: tuple, body: bytes | None = None) -> TrainCmd:
-  seq, cid, rid, op, cost, uri, stab, ow, on, ob, at, gpus_s, snap, ver = row
+def _cmd_from_row(row: tuple) -> TrainCmd:
+  seq, cid, rid, op, cost, uri, stab, ow, on, ob, at, gpus_s, snap, ver, *payload = row
+  body = payload[0] if payload else None
   stab_dict = decode(stab) if stab else None
   s_vers = tuple(sorted({ref for ref, _, _ in stab_dict.values()})) if stab_dict else ()
   cmd = Cmd(rid, cid.partition("/")[2], Op(op), body or b"", cost, stab_dict if body is not None else None)
@@ -83,6 +84,13 @@ def _ckpt_from_row(row: tuple) -> Checkpoint:
   elif "public" in meta:
     meta["public"] = False
   return Checkpoint(uri, version, size, ts, expires_at, bool(owned), meta)
+
+
+def _owner_filter(node_id: str | None, boot_id: str | None, wid: str | None) -> tuple[str, tuple]:
+  if node_id is None:
+    return "owner_wid IS NOT NULL", ()
+  where, params = "owner_node=? AND owner_boot=?", (node_id, boot_id)
+  return (f"{where} AND owner_wid=?", (*params, wid)) if wid is not None else (where, params)
 
 
 class DB:
@@ -320,16 +328,8 @@ class DB:
     ]
 
   def owned_runs(self, node_id: str, boot_id: str, wid: str | None = None) -> list[TrainingRun]:
-    if wid is None:
-      rows = self.execute(
-        f"SELECT {_RUN_COLS} FROM training_runs WHERE owner_node=? AND owner_boot=?", (node_id, boot_id)
-      )
-    else:
-      rows = self.execute(
-        f"SELECT {_RUN_COLS} FROM training_runs WHERE owner_node=? AND owner_boot=? AND owner_wid=?",
-        (node_id, boot_id, wid),
-      )
-    return [_run_from_row(r) for r in rows]
+    where, params = _owner_filter(node_id, boot_id, wid)
+    return [_run_from_row(r) for r in self.execute(f"SELECT {_RUN_COLS} FROM training_runs WHERE {where}", params)]
 
   def live_owners(self) -> set[Owner]:
     sql = "SELECT DISTINCT owner_wid, owner_node, owner_boot FROM training_runs WHERE status != 'deleted' AND owner_wid IS NOT NULL"
@@ -360,13 +360,10 @@ class DB:
     self.execute(sql, (run_id,))
 
   def clear_owners_on(self, node_id: str, boot_id: str, wid: str | None = None, *, lose: bool = True) -> None:
+    where, params = _owner_filter(node_id, boot_id, wid)
     st_expr = "CASE WHEN status='live' THEN 'lost' ELSE status END" if lose else "status"
-    if wid is None:
-      sql = f"UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status={st_expr} WHERE owner_node=? AND owner_boot=?"
-      self.execute(sql, (node_id, boot_id))
-    else:
-      sql = f"UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status={st_expr} WHERE owner_node=? AND owner_boot=? AND owner_wid=?"
-      self.execute(sql, (node_id, boot_id, wid))
+    sql = f"UPDATE training_runs SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, status={st_expr} WHERE {where}"
+    self.execute(sql, params)
 
   def commit_snapshot(self, run_id: str, owner: Owner, version: str | None) -> bool:
     if version:
@@ -417,29 +414,17 @@ class DB:
     row = self.one(f"SELECT {_CMD_COLS} FROM commands WHERE run_id=? ORDER BY seq LIMIT 1", (run_id,))
     return _cmd_from_row(row) if row else None
 
-  def get_command(self, req_id: str) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS} FROM commands WHERE id=?", (req_id,))
+  def get_command(self, req_id: str, *, hydrate: bool = False) -> TrainCmd | None:
+    row = self.one(f"SELECT {_CMD_COLS}{', body' if hydrate else ''} FROM commands WHERE id=?", (req_id,))
     return _cmd_from_row(row) if row else None
-
-  def hydrate_command(self, req_id: str) -> TrainCmd | None:
-    row = self.one(f"SELECT {_CMD_COLS}, body FROM commands WHERE id=?", (req_id,))
-    return _cmd_from_row(row[:-1], bytes(row[-1])) if row else None
 
   def claimed_commands(
     self, node_id: str | None = None, boot_id: str | None = None, wid: str | None = None
   ) -> list[TrainCmd]:
-    if node_id is None:
-      rows = self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE owner_wid IS NOT NULL ORDER BY seq")
-    elif wid is None:
-      rows = self.execute(
-        f"SELECT {_CMD_COLS} FROM commands WHERE owner_node=? AND owner_boot=? ORDER BY seq", (node_id, boot_id)
-      )
-    else:
-      rows = self.execute(
-        f"SELECT {_CMD_COLS} FROM commands WHERE owner_node=? AND owner_boot=? AND owner_wid=? ORDER BY seq",
-        (node_id, boot_id, wid),
-      )
-    return [_cmd_from_row(r) for r in rows]
+    where, params = _owner_filter(node_id, boot_id, wid)
+    return [
+      _cmd_from_row(r) for r in self.execute(f"SELECT {_CMD_COLS} FROM commands WHERE {where} ORDER BY seq", params)
+    ]
 
   def claim_command(
     self,

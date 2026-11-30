@@ -11,7 +11,7 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import msgspec
 
@@ -37,7 +37,9 @@ from tinyrl.types import (
   RunStatus,
   TrainCall,
   TrainCmd,
+  TrainDone,
   TrainingRun,
+  WorkerGoal,
   WorkerSpec,
   WorkerView,
   entry_sort_key,
@@ -63,11 +65,13 @@ class NodeConn:
   workers: dict[str, WorkerView] = field(default_factory=dict)
   staged: set[str] = field(default_factory=set)
   active: set[str] = field(default_factory=set)
-  evicting: set[str] = field(default_factory=set)
-  detaching: set[tuple[str, str]] = field(default_factory=set)
   plan: NodePlan = field(default_factory=NodePlan)
   last_pushed: bytes = b""
   push_ev: asyncio.Event = field(default_factory=asyncio.Event)
+
+  @property
+  def evicting(self) -> set[str]:
+    return self.workers.keys() - self.plan.workers.keys()
 
 
 class Controller:
@@ -542,17 +546,18 @@ class Controller:
 
   def finish_sample(self, req_id: str, owner: Owner | None, reply: Reply, charge: Charge | None, attempt: int) -> bool:
     now = time.time()
-    hit = self.samples.complete(req_id, owner, reply, attempt, now + REPLY_TTL)
-    if hit is None:
+    if (hit := self.samples.pending(req_id, owner, attempt)) is None:
       return False
-    ep, item, clean = hit
-    if (reply.ok and reply.stability) or (charge and charge.gpu_ms):
-      with self.db:
-        gpu_ms = self.apply_charge(item.cmd, clean, charge, ep.counters)
-        if reply.ok and reply.stability:
-          self.db.record_stability(reply.stability, now + STABILITY_TTL, STABILITY_BYTES)
-    else:
-      gpu_ms = self.apply_charge(item.cmd, clean, charge, ep.counters)
+    ep, item = hit
+    counters = dict(ep.counters)
+    writes = (reply.ok and reply.stability) or (charge and charge.gpu_ms)
+    with self.db if writes else contextlib.nullcontext():
+      gpu_ms = self.apply_charge(item.cmd, reply, charge, counters)
+      if reply.ok and reply.stability:
+        self.db.record_stability(reply.stability, now + STABILITY_TTL, STABILITY_BYTES)
+    # Publish only after the durable effects commit. A failed write leaves the claim retryable.
+    self.samples.complete(req_id, owner, reply, attempt, now + REPLY_TTL)
+    ep.counters = counters
     if gpu_ms and ep.fair_ms is not None:
       ep.fair_ms += gpu_ms
     self.notify(req_id)
@@ -592,7 +597,8 @@ class Controller:
   def detach_run(self, node: NodeConn, wid: str, run_id: str, tr: TrainingRun) -> None:
     w = node.workers.get(wid)
     if tr.status == RunStatus.LIVE and w is not None and run_id in w.loaded:
-      node.detaching.add((wid, run_id))
+      if (goal := node.plan.workers.get(wid)) is not None:
+        node.plan.workers[wid] = replace(goal, keep_runs=tuple(r for r in goal.keep_runs if r != run_id))
       return
     with self.db:
       self.db.clear_run_owner(run_id, lose=False)
@@ -606,15 +612,14 @@ class Controller:
           self.db.clear_run_owner(tr.run.id, lose=False)
         elif tr.run.id not in loaded:
           self.db.clear_run_owner(tr.run.id, lose=True)
-    if w is not None:
-      node.evicting.add(wid)
+    node.plan.workers.pop(wid, None)
 
   def _train_calls(self, node: NodeConn) -> tuple[TrainCall, ...]:
     calls = []
     for tc in self.db.claimed_commands(node.id, node.boot_id):
       if tc.cmd.request_id in node.active:
         continue
-      full = self.db.hydrate_command(tc.cmd.request_id)
+      full = self.db.get_command(tc.cmd.request_id, hydrate=True)
       tr = self.db.get_run(tc.cmd.run)
       if full is None or tr is None:
         continue
@@ -627,7 +632,7 @@ class Controller:
   def _build_plan(self, node: NodeConn, *, ack: tuple[str, ...] = (), sweep: tuple[str, ...] | None = None) -> NodePlan:
     train_calls = self._train_calls(node)
     sample_calls, want_samples = self.samples.calls_for_node(node.id, node.boot_id, node.active)
-    return NodePlan(node.plan.workers, train_calls, sample_calls, want_samples, node.plan.stage, sweep, ack)
+    return NodePlan(dict(node.plan.workers), train_calls, sample_calls, want_samples, node.plan.stage, sweep, ack)
 
   def _wake_node(self, node: NodeConn) -> None:
     if not node.gpus:
@@ -714,8 +719,7 @@ class Controller:
 
   def _drop_worker(self, node: NodeConn, wid: str, *, emit_event: bool = True) -> None:
     node.workers.pop(wid, None)
-    node.evicting.discard(wid)
-    node.detaching = {k for k in node.detaching if k[0] != wid}
+    node.plan.workers.pop(wid, None)
     owner = (wid, node.id, node.boot_id)
     for tc in self.db.claimed_commands(node.id, node.boot_id, wid):
       err = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {tc.cmd.op}"))
@@ -750,52 +754,49 @@ class Controller:
     node.until = now + LEASE_MS / 1000
     node.lag, node.draining = snap.lag, snap.draining
     node.workers, node.staged, node.active = rep_workers, rep_staged, set(snap.active)
+    if not was_up:
+      # Recover existing ownership before treating absence from a plan as eviction.
+      owned = self.db.owned_runs(node.id, node.boot_id)
+      node.plan = NodePlan(
+        workers={
+          wid: WorkerGoal(w.spec, w.gpus, tuple(tr.run.id for tr in owned if tr.owner[0] == wid))
+          for wid, w in rep_workers.items()
+        }
+      )
 
     ack: list[str] = []
     for s in snap.saved:
       with self.db:
         self.db.commit_snapshot(s.run_id, (s.worker, node.id, node.boot_id), s.version)
-      node.detaching.discard((s.worker, s.run_id))
       ack.append(f"save:{s.worker}:{s.run_id}")
 
     on_done_cb = getattr(self.scheduler, "on_done", None)
-    for d in snap.train_done:
+    for d in (*snap.train_done, *snap.sample_done):
       owner = (d.worker, node.id, node.boot_id)
-      eff, rep = d.effect or Effect(), d.reply or Reply.error(RuntimeError("train failed"))
-      failed = d.dead or not d.ok
-      self.finish_train(
-        d.req_id, owner, rep, d.charge, mutated=eff.mutated, checkpoint=eff.checkpoint, dead=failed, loaded=eff.loaded
-      )
-      if failed:
-        self._drop_worker(node, d.worker, emit_event=(d.worker in prev_workers or d.pid is not None))
-        prev_workers.discard(d.worker)
-      elif on_done_cb:
-        on_done_cb(
-          node.id,
-          d.worker,
-          is_train=True,
-          gpu_ms=d.charge.gpu_ms if d.charge else 0.0,
-          duration_s=d.duration_s,
-          now=now,
+      is_train = isinstance(d, TrainDone)
+      dead = d.dead or (is_train and not d.ok)
+      rep = d.reply or Reply.error(RuntimeError("train failed" if is_train else "sample failed"))
+      if is_train:
+        eff = d.effect or Effect()
+        accepted = self.finish_train(
+          d.req_id, owner, rep, d.charge, mutated=eff.mutated, checkpoint=eff.checkpoint, dead=dead, loaded=eff.loaded
         )
-      ack.append(d.req_id)
-
-    for d in snap.sample_done:
-      owner = (d.worker, node.id, node.boot_id)
-      failed = d.dead or not d.ok
-      if failed and d.reply is None:
-        self.samples.reclaim(lambda it, rid=d.req_id, ow=owner: it.cmd.request_id == rid and it.owner == ow)
+      elif (d.dead or not d.ok) and d.reply is None:
+        accepted = bool(
+          self.samples.reclaim(
+            lambda it, d=d, owner=owner: (it.cmd.request_id, it.owner, it.attempt) == (d.req_id, owner, d.attempt)
+          )
+        )
       else:
-        rep = d.reply or Reply.error(RuntimeError("sample failed"))
-        self.finish_sample(d.req_id, owner, rep, d.charge, d.attempt)
-      if d.dead:
+        accepted = self.finish_sample(d.req_id, owner, rep, d.charge, d.attempt)
+      if dead and (accepted or d.worker not in rep_workers):
         self._drop_worker(node, d.worker, emit_event=(d.worker in prev_workers or d.pid is not None))
         prev_workers.discard(d.worker)
-      elif on_done_cb:
+      elif accepted and on_done_cb:
         on_done_cb(
           node.id,
           d.worker,
-          is_train=False,
+          is_train=is_train,
           gpu_ms=d.charge.gpu_ms if d.charge else 0.0,
           duration_s=d.duration_s,
           now=now,
@@ -810,10 +811,6 @@ class Controller:
 
     for wid in sorted(prev_workers - rep_workers.keys()):
       self._drop_worker(node, wid, emit_event=True)
-
-    # Prune detaching markers for runs no longer loaded in their worker.
-    node.detaching = {(w, r) for w, r in node.detaching if w in rep_workers and r in rep_workers[w].loaded}
-    node.evicting &= rep_workers.keys()
 
     if not was_up or snap.draining or lost_stage:
       self.samples.reclaim(

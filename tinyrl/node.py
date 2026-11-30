@@ -121,11 +121,9 @@ class NodeDaemon:
     self.gpu_mib = gpu_memory_mib() if gpu_mib is None else gpu_mib
 
     self.workers: dict[str, WorkerHandle] = {}
-    self.active_train: dict[str, tuple[str, asyncio.Task]] = {}  # req_id -> (wid, task)
-    self.active_sample: dict[str, tuple[str, asyncio.Task]] = {}  # req_id -> (wid, task)
+    self.active: dict[str, tuple[TrainCall | SampleCall, asyncio.Task]] = {}
     self.maint_tasks: dict[str, asyncio.Task] = {}  # wid -> local park/save/drop/stop task
-    self.train_done: dict[str, TrainDone] = {}
-    self.sample_done: dict[str, SampleDone] = {}
+    self.done: dict[str, TrainDone | SampleDone] = {}
     self.pending_saves: dict[tuple[str, str], SavedSnap] = {}
     self.save_retry_at: dict[tuple[str, str], float] = {}
     self.parked: dict[str, float] = {}
@@ -147,19 +145,13 @@ class NodeDaemon:
     self.changed.set()
 
   def _worker_busy(self, wid: str) -> bool:
-    return (
-      wid in self.maint_tasks
-      or any(w == wid for w, _ in self.active_train.values())
-      or any(w == wid for w, _ in self.active_sample.values())
-    )
+    return wid in self.maint_tasks or any(call.worker == wid for call, _ in self.active.values())
 
   def busy(self) -> bool:
     return bool(
-      self.active_train
-      or self.active_sample
+      self.active
       or self.maint_tasks
-      or self.train_done
-      or self.sample_done
+      or self.done
       or self.pending_saves
       or self.parked
       or self.staging
@@ -171,15 +163,7 @@ class NodeDaemon:
 
   def _drained(self, deadline: float | None) -> bool:
     return deadline is not None and (
-      (
-        not self.workers
-        and not self.active_train
-        and not self.active_sample
-        and not self.maint_tasks
-        and not self.train_done
-        and not self.sample_done
-        and not self.pending_saves
-      )
+      (not self.workers and not self.active and not self.maint_tasks and not self.done and not self.pending_saves)
       or time.monotonic() >= deadline
     )
 
@@ -339,34 +323,25 @@ class NodeDaemon:
   def reconcile(self) -> None:
     """Level-triggered local reconciliation: save dirty runs, drop unwanted runs, park idle GPUs, stop evicted workers."""
     now = time.monotonic()
+    # Commit mutations before saving their state; reply frame limits can delay their acknowledgement.
+    uncommitted = {d.worker for d in self.done.values() if isinstance(d, TrainDone)}
     for wid, w in list(self.workers.items()):
-      if self._worker_busy(wid):
+      if self._worker_busy(wid) or wid in uncommitted:
         continue
       goal = None if self.draining else self.plan.workers.get(wid)
-      if goal is None:
-        dirty = sorted(w.dirty & w.loaded.keys())
-        ready_save = [
-          r for r in dirty if (wid, r) not in self.pending_saves and now >= self.save_retry_at.get((wid, r), 0.0)
-        ]
-        if ready_save:
-          self._bg(self.maint_tasks, wid, self._save_run(wid, w, ready_save[0]), on_finish=self.reconcile)
-        elif not dirty:
+      unwanted = sorted(w.loaded.keys() - set(goal.keep_runs) if goal else w.dirty & w.loaded.keys())
+      if not unwanted:
+        if goal is None:
           self._bg(self.maint_tasks, wid, self.drop_worker(wid, w), on_finish=self.reconcile)
+        elif w.resident and not goal.gpus:
+          self._bg(self.maint_tasks, wid, self._park_worker(wid, w), on_finish=self.reconcile)
         continue
-
-      unwanted = sorted(w.loaded.keys() - set(goal.keep_runs))
-      if unwanted:
-        clean = [r for r in unwanted if r not in w.dirty]
-        if clean:
-          self._bg(self.maint_tasks, wid, self._drop_run(wid, w, clean[0]), on_finish=self.reconcile)
-        else:
-          ready_save = [
-            r for r in unwanted if (wid, r) not in self.pending_saves and now >= self.save_retry_at.get((wid, r), 0.0)
-          ]
-          if ready_save:
-            self._bg(self.maint_tasks, wid, self._save_run(wid, w, ready_save[0]), on_finish=self.reconcile)
-      elif w.resident and not goal.gpus:
-        self._bg(self.maint_tasks, wid, self._park_worker(wid, w), on_finish=self.reconcile)
+      if clean := [r for r in unwanted if r not in w.dirty]:
+        self._bg(self.maint_tasks, wid, self._drop_run(wid, w, clean[0]), on_finish=self.reconcile)
+      elif ready_save := [
+        r for r in unwanted if (wid, r) not in self.pending_saves and now >= self.save_retry_at.get((wid, r), 0.0)
+      ]:
+        self._bg(self.maint_tasks, wid, self._save_run(wid, w, ready_save[0]), on_finish=self.reconcile)
 
   async def _prefetch(self, version: str) -> None:
     try:
@@ -395,21 +370,17 @@ class NodeDaemon:
     if want_sweep:
       self.swept = time.time()
 
-    td, sd, frame_bytes = [], [], 0
-    for item in self.train_done.values():
-      sz = (len(item.reply.body) if item.reply else 0) + 512
-      if (td or sd) and frame_bytes + sz > DONE_FRAME_BYTES:
-        self.changed.set()
-        break
-      td.append(item)
-      frame_bytes += sz
-    for item in self.sample_done.values():
-      sz = (len(item.reply.body) if item.reply else 0) + 512
-      if (td or sd) and frame_bytes + sz > DONE_FRAME_BYTES:
-        self.changed.set()
-        break
-      sd.append(item)
-      frame_bytes += sz
+    done, frame_bytes = [], 0
+    for kind in (TrainDone, SampleDone):
+      for item in self.done.values():
+        if not isinstance(item, kind):
+          continue
+        sz = (len(item.reply.body) if item.reply else 0) + 512
+        if done and frame_bytes + sz > DONE_FRAME_BYTES:
+          self.changed.set()
+          break
+        done.append(item)
+        frame_bytes += sz
 
     return NodeSnapshot(
       self.id,
@@ -421,9 +392,9 @@ class NodeDaemon:
       want_sweep,
       tuple(w.view() for w in self.workers.values()),
       tuple(self.staged),
-      tuple((*self.active_train, *self.active_sample)),
-      tuple(td),
-      tuple(sd),
+      tuple(self.active),
+      tuple(d for d in done if isinstance(d, TrainDone)),
+      tuple(d for d in done if isinstance(d, SampleDone)),
       tuple(self.pending_saves.values()),
       tuple(self.parked.items()),
     )
@@ -441,46 +412,29 @@ class NodeDaemon:
       elif key.startswith("park:"):
         self.parked.pop(key.removeprefix("park:"), None)
       else:
-        self.train_done.pop(key, None)
-        self.sample_done.pop(key, None)
+        self.done.pop(key, None)
 
     want_samples = set(plan.want_samples)
-    for rid in [r for r in self.active_sample if r not in want_samples]:
-      self.active_sample[rid][1].cancel()
+    for rid, (call, task) in self.active.items():
+      if isinstance(call, SampleCall) and rid not in want_samples:
+        task.cancel()
     for version in plan.stage:
       if version not in self.staged and version not in self.staging:
         self._bg(self.staging, version, self._prefetch(version))
     if plan.sweep is not None and self.sweep_task is None:
       self.sweep_task = asyncio.create_task(self._sweep(set(plan.sweep)))
 
-    for call in plan.train:
-      if (
-        call.req_id not in self.active_train
-        and call.req_id not in self.train_done
-        and call.worker not in self.maint_tasks
-      ):
+    for call in (*plan.train, *plan.sample):
+      if isinstance(call, SampleCall) and call.req_id not in want_samples:
+        continue
+      if call.req_id in self.active or call.req_id in self.done or call.worker in self.maint_tasks:
+        continue
 
-        async def run_tr(c: TrainCall = call) -> None:
-          self.train_done[c.req_id] = await self.execute_train(c)
+      async def run(c: TrainCall | SampleCall = call) -> None:
+        execute = self.execute_train if isinstance(c, TrainCall) else self.execute_sample
+        self.done[c.req_id] = await execute(c)
 
-        self._bg(
-          self.active_train, call.req_id, run_tr(), wrap=lambda bg, w=call.worker: (w, bg), on_finish=self.reconcile
-        )
-
-    for call in plan.sample:
-      if (
-        call.req_id in want_samples
-        and call.req_id not in self.active_sample
-        and call.req_id not in self.sample_done
-        and call.worker not in self.maint_tasks
-      ):
-
-        async def run_sp(c: SampleCall = call) -> None:
-          self.sample_done[c.req_id] = await self.execute_sample(c)
-
-        self._bg(
-          self.active_sample, call.req_id, run_sp(), wrap=lambda bg, w=call.worker: (w, bg), on_finish=self.reconcile
-        )
+      self._bg(self.active, call.req_id, run(), wrap=lambda bg, c=call: (c, bg), on_finish=self.reconcile)
 
     self.plan = plan
     self.reconcile()
@@ -595,18 +549,15 @@ class NodeDaemon:
 
   async def clear(self) -> None:
     tasks = (
-      [bg for _, bg in self.active_train.values()]
-      + [bg for _, bg in self.active_sample.values()]
+      [bg for _, bg in self.active.values()]
       + list(self.maint_tasks.values())
       + list(self.staging.values())
       + ([self.sweep_task] if self.sweep_task else [])
     )
     for d in (
-      self.active_train,
-      self.active_sample,
+      self.active,
       self.maint_tasks,
-      self.train_done,
-      self.sample_done,
+      self.done,
       self.pending_saves,
       self.save_retry_at,
       self.parked,

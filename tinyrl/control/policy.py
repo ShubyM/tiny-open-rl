@@ -44,7 +44,7 @@ class Placed:
   spec: WorkerSpec
   busy: bool = False
   lag: float = 0.0
-  runs: int = 0
+  keep_runs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -432,7 +432,7 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     sid = f"{rid}:0"
     ctrl.create_run(Run("train", "base", 8))
     req = ctrl.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ref, off, ln = ctrl.db.hydrate_command(req).cmd.stability[sid]
+    ref, off, ln = ctrl.db.get_command(req, hydrate=True).cmd.stability[sid]
     ids, _ = wire.unpack_stability(store.get_blob(ref)[off : off + ln])
     self.assertEqual(ids.tolist(), [[2]])
 

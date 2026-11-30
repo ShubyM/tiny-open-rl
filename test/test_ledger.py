@@ -10,6 +10,7 @@ from unittest import mock
 import msgspec
 
 from test.helpers import BusTest, new_id, serve_control
+from tinyrl.control import pager
 from tinyrl.control.controller import Controller
 from tinyrl.control.db import DB, SCHEMA_VERSION
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
@@ -453,8 +454,10 @@ class TestLedger(BusTest):
     req2 = self.bus.submit_command("r1", Op.OPTIM_STEP, b"{}")
     [tr_task] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).train
     wv = WorkerView(tr_task.worker, tr_task.spec, tr_task.gpus)
-    self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, workers=(wv,), active=(tr_task.req_id,)))
+    delivered = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1, workers=(wv,), active=(tr_task.req_id,)))
+    self.assertIn(tr_task.worker, delivered.workers)
     self.bus.delete_run("r1")
+    self.assertIn(tr_task.worker, delivered.workers)  # Already delivered plans are immutable snapshots of intent.
     self.assertIn(tr_task.worker, self.bus.nodes["n1"].evicting)
     self.assertFalse((await self.bus.wait_for_reply(req1, 0)).ok)
     self.assertFalse((await self.bus.wait_for_reply(req2, 0)).ok)
@@ -576,6 +579,47 @@ class TestLedger(BusTest):
 
 
 class TestControlRestart(unittest.IsolatedAsyncioTestCase):
+  async def test_cancelled_completion_after_restart_uses_reported_worker_liveness(self):
+    for present in (False, True):
+      with self.subTest(present=present), tempfile.TemporaryDirectory() as tmp:
+        path = f"{tmp}/tinyrl.db"
+        ctrl = Controller(path)
+        ctrl.create_run(Run("r", "base", 8))
+        ctrl.submit_command("r", Op.CREATE_MODEL, b"{}")
+        [call] = ctrl.sync(NodeSnapshot("n", "boot", gpus=1)).train
+        worker = WorkerView(call.worker, call.spec, call.gpus, call.gpus, {"r": False}, ("r",))
+        ctrl.sync(
+          NodeSnapshot(
+            "n",
+            "boot",
+            gpus=1,
+            workers=(worker,),
+            train_done=(TrainDone(call.req_id, call.worker, True, ok(), effect=Effect(mutated=True)),),
+          )
+        )
+        req = ctrl.submit_command("r", Op.OPTIM_STEP, b"{}")
+        await ctrl.aclose()
+
+        ctrl = Controller(path)
+        try:
+          self.assertTrue(ctrl.cancel_request(req))
+          result = TrainDone(req, call.worker, False, dead=True)
+          plan = ctrl.sync(
+            NodeSnapshot(
+              "n",
+              "boot",
+              gpus=1,
+              workers=(worker,) if present else (),
+              train_done=(result,),
+            )
+          )
+          self.assertIn(req, plan.ack)
+          tr = ctrl.db.get_run("r")
+          self.assertEqual(tr.status, RunStatus.LIVE if present else RunStatus.LOST)
+          self.assertEqual(tr.owner, (call.worker, "n", "boot") if present else None)
+        finally:
+          await ctrl.aclose()
+
   async def test_a_node_that_never_returns_after_a_restart_is_lost_once(self):
     with tempfile.TemporaryDirectory() as tmp:
       bus = Controller(f"{tmp}/tinyrl.db")
@@ -838,6 +882,73 @@ class TestClaimStorage(BusTest):
     self.assertEqual(self.bus.db.load_accounts()[0]["a"], 5)
     self.assertEqual(self.bus.get_run("r")["steps"], 1)
 
+  async def test_replayed_completion_does_not_repeat_scheduler_accounting(self):
+    for role in Role:
+      with self.subTest(role=role):
+        ctrl = Controller(":memory:")
+        try:
+          node = f"n-{role}"
+          ctrl.create_run(Run("r", "base", 8, role=role, account="a"))
+          op = Op.OPTIM_STEP if role == Role.TRAINER else Op.SAMPLE
+          req = ctrl.submit_command("r", op, b"{}")
+          ctrl.submit_command("r", op, b"{}")
+          plan = ctrl.sync(NodeSnapshot(node, "b", gpus=1))
+          call = (plan.train or plan.sample)[0]
+          worker = WorkerView(call.worker, call.spec, call.gpus, call.gpus, {"r": False})
+          result = (
+            {"train_done": (TrainDone(req, call.worker, True, ok(), Charge(gpu_ms=5), Effect(mutated=True)),)}
+            if role == Role.TRAINER
+            else {"sample_done": (SampleDone(req, call.worker, call.attempt, True, ok(), Charge(gpu_ms=5)),)}
+          )
+          snap = NodeSnapshot(node, "b", gpus=1, workers=(worker,), **result)
+          self.assertIn(req, ctrl.sync(snap).ack)
+          timing = pager.timing(node, call.worker)
+          first = (timing.gpu_ms, timing.hold_until, timing.idle_until)
+          self.assertEqual(first[0], 5)
+          self.assertIn(req, ctrl.sync(snap).ack)
+          self.assertEqual((timing.gpu_ms, timing.hold_until, timing.idle_until), first)
+          self.assertEqual(ctrl.db.load_accounts()[0]["a"], 5)
+        finally:
+          await ctrl.aclose()
+
+  async def test_failed_sample_finish_preserves_claim_reply_cursor_and_charge_for_retry(self):
+    run = new_id()
+    self.bus.create_run(Run(run, "base", 8, role=Role.SAMPLER, account="a"))
+    req = self.bus.submit_command(run, Op.SAMPLE, b"{}", cost=7)
+    [call] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).sample
+    item = self.bus.samples.endpoints[run].queue[req]
+    counters = dict(self.bus.samples.endpoints[run].counters)
+    claim = (item.owner, item.attempt)
+    reply = Reply(True, "application/json", b"{}", {"seq": ("version", 0, 8)})
+    done = SampleDone(req, call.worker, call.attempt, True, reply, Charge(busy_ms=3, gpu_ms=5))
+    snap = NodeSnapshot("n1", "b1", gpus=1, sample_done=(done,))
+    # Fail after billing has been written, so both durable effects must roll back.
+    self.bus.db.execute(
+      """CREATE TEMP TRIGGER fail_stability_write BEFORE INSERT ON stability
+         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"""
+    )
+    try:
+      with self.assertRaisesRegex(sqlite3.IntegrityError, "injected write failure"):
+        self.bus.sync(snap)
+    finally:
+      self.bus.db.execute("DROP TRIGGER fail_stability_write")
+
+    self.assertIsNone(await self.bus.wait_for_reply(req, 0))
+    self.assertEqual((item.owner, item.attempt), claim)
+    self.assertEqual(self.bus.samples.endpoints[run].counters, counters)
+    self.assertEqual(self.bus.samples.q_bytes, 2)
+    self.assertEqual(self.bus.samples.completion_cursor, 0)
+    self.assertEqual(self.bus.db.load_accounts()[0].get("a", 0), 0)
+    self.assertEqual(self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).sample, (call,))
+    self.assertEqual(self.bus.sync(snap).ack, (req,))
+    self.assertEqual(self.bus.sync(snap).ack, (req,))
+    self.assertEqual(await self.bus.wait_for_reply(req, 0), ok())
+    self.assertEqual(self.bus.samples.completion_cursor, 1)
+    self.assertEqual(self.bus.samples.q_bytes, 0)
+    self.assertEqual(self.bus.db.load_accounts()[0]["a"], 5)
+    self.assertEqual(self.bus.get_run(run)["tokens"], 7)
+    self.assertEqual(self.bus.db.read_stability({"seq"}, time.time()), reply.stability)
+
 
 class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
   async def asyncSetUp(self):
@@ -978,6 +1089,13 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     self.assertEqual((current.worker, current.version), (running.worker, version))
     self.assertLess(unseen.attempt, west_claim.attempt)
     self.assertLess(west_claim.attempt, current.attempt)
+    stale_failure = SampleDone(current.req_id, current.worker, unseen.attempt, False)
+    plan = ctrl.sync(
+      NodeSnapshot("east", "east", gpus=1, workers=(wi,), staged=(version,), sample_done=(stale_failure,))
+    )
+    item = ctrl.samples.endpoints["sample"].queue[current.req_id]
+    self.assertEqual((item.owner, item.attempt), ((current.worker, "east", "east"), current.attempt))
+    self.assertIn(current.req_id, plan.want_samples)
     self.assertFalse(ctrl.finish_sample(unseen.cmd.request_id, (current.worker, "east", "east"), ok(), None, 0))
     self.assertFalse(
       ctrl.finish_sample(unseen.cmd.request_id, (west_claim.worker, "west", "west"), ok(), None, west_claim.attempt)

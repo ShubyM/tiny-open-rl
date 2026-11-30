@@ -60,8 +60,7 @@ class TestNode(NodeDaemon):
 
   def tasks(self) -> list[asyncio.Task]:
     return [
-      *(tk for _, tk in self.active_train.values()),
-      *(tk for _, tk in self.active_sample.values()),
+      *(tk for _, tk in self.active.values()),
       *self.maint_tasks.values(),
       *self.staging.values(),
       *((self.sweep_task,) if self.sweep_task else ()),
@@ -81,7 +80,8 @@ class TestNode(NodeDaemon):
       else:
         tr = self.control.db.get_run(r)
         spec = tr.run.spec
-        ns.plan.workers.setdefault(proc, WorkerGoal(spec))
+        goal = ns.plan.workers.get(proc, WorkerGoal(spec))
+        ns.plan.workers[proc] = WorkerGoal(spec, goal.gpus, tuple(sorted(set(goal.keep_runs) | {r})))
         if tr.owner is None:
           with self.control.db:
             self.control.db.update_run_state(
@@ -99,7 +99,6 @@ class TestNode(NodeDaemon):
   def drop_local(self, proc: str):
     if ns := self.control.nodes.get(self.id):
       self.control.evict_worker(ns, proc)
-      ns.evicting.add(proc)
     self.control.schedule()
     self.notify()
 
