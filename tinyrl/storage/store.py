@@ -12,11 +12,11 @@ import functools
 import hashlib
 import http.server
 import json
+import math
 import os
 import shutil
 import socket
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -147,8 +147,9 @@ class Store:
 
   # ***** put *****
 
+  @staticmethod
   def write_safetensors(
-    self, path: str | Path, tensors: dict[str, torch.Tensor], meta: dict, dtype: torch.dtype | None = None
+    path: str | Path, tensors: dict[str, torch.Tensor], meta: dict, dtype: torch.dtype | None = None, rank=0
   ) -> None:
     """Stream a shard in bounded pieces. Each writer holds at most one host copy of one piece."""
     import torch
@@ -165,14 +166,30 @@ class Store:
       at += nbytes(value, dtype)
     h = json.dumps(head).encode()
     h += b" " * (-len(h) % 8)
-    with open(path, "wb") as f:
-      f.write(len(h).to_bytes(8, "little") + h)
-      for value in tensors.values():
+    from torch.distributed.tensor import DTensor
+
+    # Each rank owns its own descriptor. Creating a file must never truncate another rank's finished interval.
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o666), "r+b") as f:
+      f.truncate(8 + len(h) + at)
+      if rank == 0:
+        f.write(len(h).to_bytes(8, "little") + h)
+      for name, value in tensors.items():
+        start = head[name]["data_offsets"][0]
+        if isinstance(value, DTensor):
+          (chunk,) = value.__create_chunk_list__()
+          if chunk.sizes[1:] != value.shape[1:]:
+            raise ValueError("checkpoint writer requires row-sharded FSDP parameters")
+          start += chunk.offsets[0] * math.prod(value.shape[1:]) * (dtype or value.dtype).itemsize
+          value = value._local_tensor
+        elif rank:
+          continue  # replicated adapters and Adam step counters are written once
+        f.seek(8 + len(h) + start)
         flat = value.detach().contiguous().reshape(-1)
         for chunk in flat.split(64 * 1024**2 // flat.element_size()):
           f.write(chunk.to(dtype or flat.dtype).cpu().view(torch.uint8).numpy())
 
-  def write_checkpoint_files(self, folder: Path, tensors: dict[str, torch.Tensor], info: dict) -> None:
+  @classmethod
+  def write_checkpoint_files(cls, folder: Path, tensors: dict[str, torch.Tensor], info: dict, rank=0) -> int:
     """Write a checkpoint into folder."""
     import torch
 
@@ -187,16 +204,18 @@ class Store:
     shards = [s for s in shards if s] or [{}]
     n = len(shards)
     weights = [f"{stem}.safetensors"] if n == 1 else [f"{stem}-{i + 1:05d}-of-{n:05d}.safetensors" for i in range(n)]
-    if cfg:
+    if cfg and rank == 0:
       (folder / ("adapter_config.json" if lora else "config.json")).write_text(json.dumps(cfg))
       if n > 1:
         weight_map = {k: name for name, shard in zip(weights, shards) for k in shard}
         index = {"metadata": {"total_size": total}, "weight_map": weight_map}
         (folder / "model.safetensors.index.json").write_text(json.dumps(index))
     meta = {"meta": json.dumps(info)}
-    parallel(lambda name, shard: self.write_safetensors(folder / name, shard, meta, dtype), weights, shards)
+    parallel(lambda name, shard: cls.write_safetensors(folder / name, shard, meta, dtype, rank), weights, shards)
+    return total
 
-  def publish(self, version: str | None, write) -> str:
+  @contextlib.contextmanager
+  def writing(self, version: str | None):
     version = version or uuid.uuid4().hex
     if not object_id(version):
       raise ValueError(f"invalid checkpoint version {version!r}")
@@ -206,20 +225,14 @@ class Store:
     try:
       if (self.objects / version).exists():
         raise FileExistsError(f"version {version} already exists")
-      write(folder)
+      yield folder, f"{version}@{self.peer}" if self.remote and self.peer else version
       if self.remote:
         (self.objects / f"{version}.upload").write_bytes(json.dumps(sorted(os.listdir(folder))).encode())
       folder.rename(self.objects / version)
     finally:
       shutil.rmtree(folder, ignore_errors=True)
-    return f"{version}@{self.peer}" if self.remote and self.peer else version
 
-  def draft_folder(self) -> Path:
-    # Keep uncommitted uploads outside the peer HTTP root, on the checkpoint filesystem where possible.
-    self.objects.parent.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix="tinyrl-upload-", dir=self.objects.parent))
-
-  def publish_draft(self, version: str, source: Path) -> None:
+  def publish_draft(self, version: str, source: Path, names) -> None:
     """Draft writes replace files atomically. An immutable snapshot can share their inodes and retry its upload."""
 
     def copy_file(src, dst):
@@ -231,15 +244,20 @@ class Store:
     if not object_id(version):
       raise ValueError(f"invalid checkpoint version {version!r}")
     if self.cached_folder(version) is None:
-      self.publish(version, functools.partial(shutil.copytree, source, dirs_exist_ok=True, copy_function=copy_file))
+      with self.writing(version) as (folder, _):
+        for name in names:
+          copy_file(source / name, folder / name)
     self.upload_version(version)
 
   @span("store.put")
   def put(self, tensors: dict[str, torch.Tensor], meta: dict | None = None, *, version: str | None = None) -> str:
-    return self.publish(version, lambda folder: self.write_checkpoint_files(folder, tensors, meta or {}))
+    with self.writing(version) as (folder, ref):
+      self.write_checkpoint_files(folder, tensors, meta or {})
+    return ref
 
   def put_blob(self, data: bytes, *, version: str | None = None, durable: bool = False) -> str:
-    ref = self.publish(version, lambda folder: (folder / "blob.bin").write_bytes(data))
+    with self.writing(version) as (folder, ref):
+      (folder / "blob.bin").write_bytes(data)
     if durable and self.remote:
       self.upload_version(ref.partition("@")[0])
     return ref

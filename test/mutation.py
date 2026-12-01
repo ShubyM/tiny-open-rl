@@ -37,6 +37,13 @@ CASES = [
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "settle", "if gpu:", "if gpu and reply.ok:", BILLING),
   (LEDGER, "fence", "if denied:", "if False:", CLAIM),
+  (
+    "tinyrl/control/db.py",
+    "__enter__",
+    "if self.node_epoch and not self.one",
+    "if False and not self.one",
+    "test.test_pull_recovery.TestEpochFencing.test_remote_fence_wins_over_a_heartbeat_receipt_waiting_to_commit",
+  ),
   ("tinyrl/control/inbox.py", "consume", "(c.owner, c.attempt) == (owner, attempt)", "c.attempt == attempt", DEDUP),
   (
     LEDGER,

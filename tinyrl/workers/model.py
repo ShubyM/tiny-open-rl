@@ -17,7 +17,6 @@ import torch.distributed as dist
 import transformers
 from peft import LoraConfig, get_peft_model_state_dict
 from peft.helpers import disable_input_dtype_casting
-from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
@@ -26,7 +25,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 from tinyrl import wire
 from tinyrl.helpers import getenv
 from tinyrl.storage import models
-from tinyrl.storage.store import nbytes, read_checkpoint
+from tinyrl.storage.store import Store, nbytes, read_checkpoint
 from tinyrl.types import Residency, Run
 from tinyrl.workers.losses import LOSSES, custom_objective
 
@@ -169,8 +168,8 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
 
 
 @contextlib.contextmanager
-def agree_on_loss(world):
-  """A custom graph can reject one row. All ranks must hear the error before any starts backward."""
+def agree_on_result(world, error_type=ValueError):
+  """A rank-local operation must succeed everywhere before any rank advances."""
   try:
     yield
     error = None
@@ -181,7 +180,7 @@ def agree_on_loss(world):
   if world > 1:
     dist.all_gather_object(errors := [None] * world, error)
     if message := next((e for e in errors if e), None):
-      raise ValueError(message)
+      raise error_type(message)
 
 
 def target_logprobs(
@@ -230,18 +229,6 @@ def target_logprobs(
 
 def local_tensor(t: torch.Tensor) -> torch.Tensor:
   return t._local_tensor if isinstance(t, DTensor) else t
-
-
-def full_tensor(t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
-  if isinstance(t, DTensor) and t.device_mesh.device_type != t._local_tensor.device.type:
-    # Host-offloaded shards retain their original CUDA mesh. Rebind before any
-    # DTensor operation, including detach, so parked snapshots never touch CUDA.
-    mesh = DeviceMesh.from_group(t.device_mesh.get_group(), "cpu")
-    t = DTensor.from_local(t._local_tensor, mesh, t.placements, shape=t.shape, stride=t.stride())
-  t = t.detach()
-  if dtype:
-    t = t.to(dtype)
-  return t.full_tensor() if isinstance(t, DTensor) else t
 
 
 def restore_tensor(value: torch.Tensor, p: torch.Tensor, device, *, out=None) -> torch.Tensor:
@@ -296,6 +283,10 @@ def lora_targets(lm: PreTrainedModel, config: dict) -> list[str]:
     targets.append("lm_head")
   mods = ((n, getattr(m, "base_layer", m)) for n, m in lm.named_modules())
   return [n for n, m in mods if n.rsplit(".", 1)[-1] in targets and isinstance(m, torch.nn.Linear)]
+
+
+class CheckpointWriteError(RuntimeError):
+  """A rank failed to write its part of a checkpoint."""
 
 
 class GradientRecoveryError(RuntimeError):
@@ -449,7 +440,7 @@ class Model:
           if topk_ids is not None:
             lp, args["train_head_logp"] = lp
           if loss_fn == "custom":
-            with agree_on_loss(world):
+            with agree_on_result(world):
               values = []
               for row, i in enumerate(batch):
                 value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
@@ -526,16 +517,10 @@ class Model:
     lm, state = self.lm, self.runs[run]
     adapter = lm.peft_config[adapter_name(run)] if self.lora else None
     prefix = "base_model.model." if sampler and self.lora else ""
-    tensors = {}
-    writer = not dist.is_initialized() or dist.get_rank() == 0
-
-    for name, value in state.named_tensors(weights_only=sampler):
-      sharded = isinstance(value, DTensor)
-      if writer or sharded:
-        full = full_tensor(value, self.dtype if sampler and sharded else None)
-        if writer:
-          # Followers participate in gathers. The writer releases each full GPU gather after copying it.
-          tensors[prefix + name] = full.cpu() if sharded else full
+    tensors = {
+      prefix + name: value if isinstance(value, DTensor) else value.detach()
+      for name, value in state.named_tensors(weights_only=sampler)
+    }
     if sampler:
       config = {k: sorted(v) if isinstance(v, set) else v for k, v in (adapter or lm.config).to_dict().items()}
       info = {"lora": self.lora, "untouched": not self.lora and not state.updated, "config": config}
@@ -544,6 +529,14 @@ class Model:
       targets = sorted({n.rsplit(".", 1)[-1] for n in adapter.target_modules}) if adapter else []
       info = {"rank": adapter.r if adapter else 0, "targets": targets, "needs_recovery": state.needs_recovery}
     return tensors, {"base": self.base, "optimizer": not sampler, **info}
+
+  def write_checkpoint(self, run, folder, sampler):
+    """The ranks share the node's checkpoint directory. Each writes its own interval of the portable file."""
+    world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
+    with agree_on_result(world, CheckpointWriteError):
+      tensors, meta = self.state_dict(run, sampler)
+      size = Store.write_checkpoint_files(folder, tensors, meta, rank)
+    return size, meta
 
   def restore_checkpoint(self, target: Run | str, paths: list[Path], optimizer: bool, gradients: bool) -> None:
     # Validate the files before allocating a cold run. Each rank maps its own local slices.

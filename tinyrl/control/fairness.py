@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from heapq import heapify, heappop, heappush
+from itertools import accumulate
 
 from tinyrl import types
 from tinyrl.types import Cmd, entry_sort_key
@@ -11,18 +12,17 @@ from tinyrl.types import Cmd, entry_sort_key
 
 def waterfill(capacity: float, demand: dict[str, float], weights: dict[str, float] | None = None) -> dict[str, float]:
   """Weighted progressive max-min fair rates `r*[a] <= demand[a]` summing to `min(capacity, sum(demand))`."""
-  rates = {}
-  pending = {a: float(d) for a, d in demand.items() if d > 0}
-  weight = {a: max(1e-9, float((weights or {}).get(a, 1.0))) for a in pending}
-  while pending:
-    total_weight = sum(weight[a] for a in pending)
-    level = min(pending[a] / weight[a] for a in pending)
-    if level * total_weight >= capacity - 1e-9:
-      return rates | {a: capacity * weight[a] / total_weight for a in pending}
-    for a in [a for a in pending if pending[a] / weight[a] <= level + 1e-9]:
-      rates[a] = pending.pop(a)
-      capacity -= rates[a]
-  return rates
+  weights = weights or {}
+  active = [(a, float(d), max(1e-9, float(weights.get(a, 1)))) for a, d in demand.items() if d > 0]
+  active.sort(key=lambda t: t[1] / t[2])
+  remaining_weights = list(accumulate(w for _, _, w in reversed(active)))
+  rate = 0.0
+  for (_, cap, weight), remaining in zip(active, reversed(remaining_weights)):
+    rate = capacity / remaining
+    if rate * weight <= cap:
+      break
+    capacity -= cap
+  return {a: min(cap, rate * weight) for a, cap, weight in active}
 
 
 def update_lag(lag: dict, seen: dict, service: dict, cap: float, demand: dict, weights: dict | None = None):

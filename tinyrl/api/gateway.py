@@ -7,6 +7,7 @@ import contextlib
 import sys
 import time
 import uuid
+from functools import partial
 from typing import Any
 
 import msgspec
@@ -35,6 +36,25 @@ ERRORS = {
 }
 
 
+class NewTrainerReq(BaseModel):
+  session_id: str | None = None
+  model_seq_id: int | None = None
+  user_metadata: dict | None = None
+  base_model: str | None = None
+
+
+class CreateModelReq(NewTrainerReq):
+  base_model: str
+  lora_config: dict | None = None
+
+
+class LoadWeightsReq(NewTrainerReq):
+  path: str
+  model_id: str | None = None
+  seq_id: int | None = None
+  optimizer: bool = False
+
+
 class ModelReq(BaseModel):
   model_id: str
   seq_id: int | None = None
@@ -44,12 +64,6 @@ class SaveReq(ModelReq):
   path: str | None = None
   sampling_session_seq_id: int | None = None
   ttl_seconds: int | None = None
-
-  def checkpoint(self, kind: str, *, owned: bool = False) -> dict:
-    seq = self.sampling_session_seq_id if self.sampling_session_seq_id is not None else self.seq_id
-    name = self.path or f"step-{seq if seq is not None else time.time_ns()}"
-    ttl = self.ttl_seconds if (self.ttl_seconds is not None or owned) else (CKPT_TTL or None)
-    return {"uri": ckpt_uri(self.model_id, kind, name), "ttl_seconds": check_ttl(ttl)}
 
 
 class SamplingReq(BaseModel):
@@ -72,36 +86,30 @@ def required(value, detail):
   return value
 
 
-class Tinker:
-  """Public methods implement the named Tinker RPCs. FastAPI validates their annotated request bodies."""
+def install_methods(api: FastAPI, ledger: Ledger):
 
-  def __init__(self, ctrl):
-    self.ctrl = ctrl
+  def require_run(run_id):
+    return required(ledger.model(run_id) if run_id else None, f"no model {run_id}")
 
-  def _require_run(self, run_id):
-    return required(self.ctrl.model(run_id) if run_id else None, f"no model {run_id}")
-
-  def _submit(self, run, op, body, seq_id=None, cost=1, **options):
+  def submit(run, op, body, seq_id=None, cost=1, **options):
     run_id = run.id if isinstance(run, Run) else run
-    if (req_id := self.ctrl.submit_command(run, op, body, seq_id, cost, **options)) is None:
+    if (req_id := ledger.submit_command(run, op, body, seq_id, cost, **options)) is None:
       raise HTTPException(404, f"no model {run_id}")
     return {"request_id": req_id, "model_id": run_id}
 
-  async def _make_sampler(
-    self, base_model: str | None, model_path: str | None, session_id: str = "", *, producer: Run | None = None
+  async def make_sampler(
+    base_model: str | None, model_path: str | None, session_id: str = "", *, producer: Run | None = None
   ) -> Run:
     path = model_path or None
     train_run_id = parse_uri(path)[0] if path else None
-    source = producer or (self.ctrl.model(train_run_id) if train_run_id else None)
+    source = producer or (ledger.model(train_run_id) if train_run_id else None)
     base = (source.base if source else None) or base_model
     lora = source.rank > 0 if source else not path
-    if path and not producer and (checkpoint := self.ctrl.get_checkpoint(path)):
-      stored, rank, _ = checkpoint.definition(source)
-      base = stored or base
-      lora = checkpoint.meta.get("lora", bool(rank))
+    if path and not producer and (checkpoint := ledger.get_checkpoint(path)):
+      base, lora = checkpoint.sampling_model(base, lora)
     if not base:
       raise ValueError("could not resolve base_model" if path else "base_model required when model_path is None")
-    session_meta = self.ctrl.session_metadata(session_id) if session_id else {}
+    session_meta = ledger.session_metadata(session_id) if session_id else {}
     account = str((source.account if source else "") or session_meta.get("openrl.account") or "")
     gpus = await asyncio.to_thread(estimator.gpus, base, "vllm")
     return Run(
@@ -117,47 +125,42 @@ class Tinker:
       account=account,
     )
 
-  async def _make_trainer(self, run_id, base_model, session, lora, user_metadata, rank=None) -> Run:
+  async def make_trainer(run_id: str, req: NewTrainerReq, base_model: str, lora: dict, rank=None) -> Run:
+    session = req.session_id or ""
     if "/" in session:
       raise ValueError("session_id must not contain '/'")
-    meta = self.ctrl.session_metadata(session) | (user_metadata or {})
+    meta = ledger.session_metadata(session) | (req.user_metadata or {})
     if rank is None:
       rank = 0 if meta.get("openrl.fine_tuning_type") == "full" else int(lora.get("rank", 16))
-    raw_gpus = meta.get("openrl.gpus")
-    gpus = (
-      int(raw_gpus)
-      if raw_gpus is not None
-      else (1 if rank else await asyncio.to_thread(estimator.gpus, base_model, "full"))
-    )
+    width = meta.get("openrl.gpus")
+    if width is None:
+      width = 1 if rank else await asyncio.to_thread(estimator.gpus, base_model, "full")
+    gpus = int(width)
     if gpus < 1:
       raise ValueError(f"openrl.gpus must be at least 1, got {gpus}")
     exclusive, account = str(meta.get("openrl.exclusive")).lower() == "true", str(meta.get("openrl.account") or "")
     return Run(run_id, base_model, rank, session, None, lora, exclusive, gpus=gpus, account=account)
 
-  async def create_custom_loss(self, req: dict[str, Any] = Body()):
-    req_id, _ = self.ctrl.create_custom_loss(req["session_id"], int(req["custom_loss_seq_id"]), req)
+  @api.post("/api/v1/create_custom_loss")
+  async def create_custom_loss(req: dict[str, Any] = Body()):
+    req_id, _ = ledger.create_custom_loss(req["session_id"], int(req["custom_loss_seq_id"]), req)
     return {"request_id": req_id}
 
-  async def session_heartbeat(self, session_id: str = Body(embed=True)):
-    self.ctrl.heartbeat_session(session_id)
+  @api.post("/api/v1/session_heartbeat")
+  async def session_heartbeat(session_id: str = Body(embed=True)):
+    ledger.heartbeat_session(session_id)
     return {"type": "session_heartbeat"}
 
-  async def create_model(
-    self,
-    base_model: str = Body(),
-    session_id: str | None = Body(None),
-    lora_config: dict | None = Body(None),
-    user_metadata: dict | None = Body(None),
-    model_seq_id: int | None = Body(None),
-  ):
-    session = session_id or ""
-    run_id = f"{session}-{model_seq_id}" if session and model_seq_id is not None else str(uuid.uuid4())
-    run = await self._make_trainer(run_id, base_model, session, lora_config or {}, user_metadata)
-    dedup_seq = -1 if (session and model_seq_id is not None) else None
-    return self._submit(run, Op.CREATE_MODEL, {}, dedup_seq)
+  @api.post("/api/v1/create_model")
+  async def create_model(req: CreateModelReq):
+    numbered = req.session_id and req.model_seq_id is not None
+    run_id = f"{req.session_id}-{req.model_seq_id}" if numbered else str(uuid.uuid4())
+    run = await make_trainer(run_id, req, req.base_model, req.lora_config or {})
+    return submit(run, Op.CREATE_MODEL, {}, -1 if numbered else None)
 
-  async def get_info(self, req: ModelReq):
-    rec = self._require_run(req.model_id)
+  @api.post("/api/v1/get_info")
+  async def get_info(req: ModelReq):
+    rec = require_run(req.model_id)
     base = rec.base
     return {
       "type": "get_info",
@@ -168,82 +171,73 @@ class Tinker:
       "model_data": {"model_name": base, "tokenizer_id": base},
     }
 
-  async def forward_backward(self, request: Request):
+  @api.post("/api/v1/forward_backward")
+  async def forward_backward(request: Request):
     body = await request.body()
-    parsed = wire.parse(body)
-    refs = wire.referenced_sequences(parsed) if parsed.loss_fn == "stable_reinforce" else None
+    req = wire.parse(body)
+    refs = wire.referenced_sequences(req) if req.loss_fn == "stable_reinforce" else None
     loss_uri = None
-    if parsed.loss_fn == "custom":
-      loss_id = wire.loss_config(parsed).get("loss_id")
-      if not isinstance(loss_id, str) or (spec := self.ctrl.get_custom_loss(loss_id)) is None:
+    if req.loss_fn == "custom":
+      loss_id = wire.loss_config(req).get("loss_id")
+      if not isinstance(loss_id, str) or (spec := ledger.get_custom_loss(loss_id)) is None:
         raise ValueError(f"unknown custom loss_id {loss_id!r}")
-      rec = self._require_run(parsed.model_id)
+      rec = require_run(req.model_id)
       if rec.session and spec.get("session_id") and spec["session_id"] != rec.session:
         raise ValueError(f"custom loss {loss_id!r} belongs to another session")
       loss_uri = loss_id
-    return self._submit(
-      parsed.model_id,
-      Op.FORWARD_BACKWARD,
-      body,
-      parsed.seq_id or None,
-      wire.cost(parsed),
-      uri=loss_uri,
-      stability_refs=refs,
+    return submit(
+      req.model_id, Op.FORWARD_BACKWARD, body, req.seq_id or None, wire.cost(req), uri=loss_uri, stability_refs=refs
     )
 
-  async def optim_step(
-    self, model_id: str = Body(), seq_id: int | None = Body(None), adam_params: dict[str, Any] = Body({})
-  ):
-    return self._submit(model_id, Op.OPTIM_STEP, {"adam_params": adam_params}, seq_id)
+  @api.post("/api/v1/optim_step")
+  async def optim_step(model_id: str = Body(), seq_id: int | None = Body(None), adam_params: dict[str, Any] = Body({})):
+    return submit(model_id, Op.OPTIM_STEP, {"adam_params": adam_params}, seq_id)
 
-  async def save_weights(self, req: SaveReq):
-    return self._submit(req.model_id, Op.SAVE_WEIGHTS, req.checkpoint("weights"), req.seq_id)
-
-  async def save_weights_for_sampler(self, req: SaveReq):
-    if existing := self.ctrl.seen_request(req.model_id, req.seq_id):
+  async def save_weights(op: Op, kind: str, req: SaveReq):
+    if op == Op.SAVE_WEIGHTS_FOR_SAMPLER and (existing := ledger.seen_request(req.model_id, req.seq_id)):
       return {"request_id": existing, "model_id": req.model_id}
-    owned = req.path is None or req.sampling_session_seq_id is not None
-    args, sampler = req.checkpoint("sampler_weights", owned=owned), None
+    owned = op == Op.SAVE_WEIGHTS_FOR_SAMPLER and (req.path is None or req.sampling_session_seq_id is not None)
+    step = req.sampling_session_seq_id if req.sampling_session_seq_id is not None else req.seq_id
+    name = req.path or f"step-{step if step is not None else time.time_ns()}"
+    ttl = req.ttl_seconds if req.ttl_seconds is not None or owned else CKPT_TTL or None
+    args, sampler = {"uri": ckpt_uri(req.model_id, kind, name), "ttl_seconds": check_ttl(ttl)}, None
     if owned:
-      source = self._require_run(req.model_id)
-      sampler = await self._make_sampler(source.base, args["uri"], source.session, producer=source)
+      source = require_run(req.model_id)
+      sampler = await make_sampler(source.base, args["uri"], source.session, producer=source)
       args.update(sampling_session_id=sampler.id, owned=True)
-    return self._submit(req.model_id, Op.SAVE_WEIGHTS_FOR_SAMPLER, args, req.seq_id, sampler=sampler)
+    return submit(req.model_id, op, args, req.seq_id, sampler=sampler)
 
-  async def save_weights_external(self, req: SaveReq):
-    return self._submit(req.model_id, Op.SAVE_WEIGHTS_EXTERNAL, req.checkpoint("external_weights"), req.seq_id)
-
-  async def load_weights(
-    self,
-    path: str = Body(),
-    model_id: str | None = Body(None),
-    seq_id: int | None = Body(None),
-    optimizer: bool = Body(False),
-    session_id: str | None = Body(None),
-    model_seq_id: int | None = Body(None),
-    base_model: str | None = Body(None),
-    user_metadata: dict | None = Body(None),
+  for op, kind in (
+    (Op.SAVE_WEIGHTS, "weights"),
+    (Op.SAVE_WEIGHTS_FOR_SAMPLER, "sampler_weights"),
+    (Op.SAVE_WEIGHTS_EXTERNAL, "external_weights"),
   ):
+    api.post(f"/api/v1/{op}", name=op)(partial(save_weights, op, kind))
+
+  @api.post("/api/v1/load_weights")
+  async def load_weights(req: LoadWeightsReq):
+    model_id, seq_id = req.model_id, req.seq_id
     target = model_id
     if model_id is None:
-      if not session_id or model_seq_id is None:
+      if not req.session_id or req.model_seq_id is None:
         raise ValueError("load_weights requires model_id or session_id and model_seq_id")
-      model_id, seq_id = f"{session_id}:train:{model_seq_id}", -1
-      if existing := self.ctrl.seen_request(model_id, seq_id):
+      model_id, seq_id = f"{req.session_id}:train:{req.model_seq_id}", -1
+      if existing := ledger.seen_request(model_id, seq_id):
         return {"request_id": existing, "model_id": model_id}
-      if (ckpt := self.ctrl.get_checkpoint(path)) is None:
-        raise LookupError(f"no checkpoint at {path}")
-      source = self.ctrl.model(parse_uri(path)[0])
+      if (ckpt := ledger.get_checkpoint(req.path)) is None:
+        raise LookupError(f"no checkpoint at {req.path}")
+      source = ledger.model(parse_uri(req.path)[0])
       base, rank, lora = ckpt.definition(source)
-      base = base_model or base
+      base = req.base_model or base
       if not base or rank is None:
-        raise ValueError(f"checkpoint {path} does not identify its base model and rank")
-      target = await self._make_trainer(model_id, base, session_id, lora, user_metadata, rank)
-    uri = ckpt_uri(model_id, "weights", path)
-    return self._submit(target, Op.LOAD_WEIGHTS, {"uri": uri, "optimizer": optimizer}, seq_id, uri=uri)
+        raise ValueError(f"checkpoint {req.path} does not identify its base model and rank")
+      target = await make_trainer(model_id, req, base, lora, rank)
+    uri = ckpt_uri(model_id, "weights", req.path)
+    return submit(target, Op.LOAD_WEIGHTS, {"uri": uri, "optimizer": req.optimizer}, seq_id, uri=uri)
 
-  async def weights_info(self, tinker_path: str = Body(embed=True)):
-    meta = ckpt.meta if (ckpt := self.ctrl.get_checkpoint(tinker_path)) else {}
+  @api.post("/api/v1/weights_info")
+  async def weights_info(tinker_path: str = Body(embed=True)):
+    meta = ckpt.meta if (ckpt := ledger.get_checkpoint(tinker_path)) else {}
     if "base" not in meta:
       raise HTTPException(404, f"no checkpoint {tinker_path} that names its base model")
     rank = int(meta.get("rank") or 0)
@@ -251,25 +245,29 @@ class Tinker:
       meta.get("flags", {}) if rank else {}
     )
 
-  async def delete_model(self, req: ModelReq):
-    self._submit(req.model_id, Op.DELETE_MODEL, {}, req.seq_id)
+  @api.post("/api/v1/delete_model")
+  async def delete_model(req: ModelReq):
+    submit(req.model_id, Op.DELETE_MODEL, {}, req.seq_id)
     return {"status": "ok"}
 
-  async def retrieve_future(self, request_id: str = Body(embed=True)):
-    if (reply := await self.ctrl.wait_for_reply(request_id, WAIT)) is None:
-      return {"type": "try_again", "request_id": request_id, "queue_state": self.ctrl.queue_state(request_id)}
+  @api.post("/api/v1/retrieve_future")
+  async def retrieve_future(request_id: str = Body(embed=True)):
+    if (reply := await ledger.wait_for_reply(request_id, WAIT)) is None:
+      return {"type": "try_again", "request_id": request_id, "queue_state": ledger.queue_state(request_id)}
     return Response(reply.body, media_type=reply.content_type)
 
-  async def cancel_future(self, request_id: str = Body(embed=True)):
-    self.ctrl.cancel_request(request_id)
+  @api.post("/api/v1/cancel_future")
+  async def cancel_future(request_id: str = Body(embed=True)):
+    ledger.cancel_request(request_id)
     return {"status": "ok"}
 
-  async def retrieve_futures(self, req: dict[str, Any] = Body()):
+  @api.post("/api/v1/retrieve_futures")
+  async def retrieve_futures(req: dict[str, Any] = Body()):
     target = req.get("target") or {}
     if not (sid := target.get("sampling_session_id")):
       raise ValueError("target.sampling_session_id is required")
     timeout = WAIT if req.get("timeout") is None else float(req["timeout"])
-    items, cursor = await self.ctrl.retrieve_futures(
+    items, cursor = await ledger.retrieve_futures(
       sid,
       int(target.get("cloned_sampler_id") or 0),
       int(req.get("prev_cursor") or 0),
@@ -278,27 +276,28 @@ class Tinker:
     )
     return {"completions": items, "cursor": cursor}
 
-  async def create_sampling_session(self, req: SamplingReq):
+  @api.post("/api/v1/create_sampling_session")
+  async def create_sampling_session(req: SamplingReq):
     sampler_id = req.sampling_session_id
-    if not (sampler_id and self.ctrl.model(sampler_id)):
-      run = await self._make_sampler(req.base_model, req.model_path, req.session_id or "")
-      self.ctrl.create_run(run)
+    if not (sampler_id and ledger.model(sampler_id)):
+      run = await make_sampler(req.base_model, req.model_path, req.session_id or "")
+      ledger.create_run(run)
       sampler_id = run.id
     return {"type": "create_sampling_session", "sampling_session_id": sampler_id}
 
-  async def join_sampling_session(self, req: SamplingReq):
-    self._require_run(req.sampling_session_id)
-    return {"type": "join_sampling_session", "client_counter": self.ctrl.join_sampling_session(req.sampling_session_id)}
+  @api.post("/api/v1/join_sampling_session")
+  async def join_sampling_session(req: SamplingReq):
+    require_run(req.sampling_session_id)
+    return {"type": "join_sampling_session", "client_counter": ledger.join_sampling_session(req.sampling_session_id)}
 
-  async def asample(self, request: Request):
+  @api.post("/api/v1/asample")
+  async def asample(request: Request):
     body = await request.json()
     job = wire.sample_options(body)
-    sampler = body.get("sampling_session_id") or await self._make_sampler(
-      body.get("base_model"), body.get("model_path")
-    )
+    sampler = body.get("sampling_session_id") or await make_sampler(body.get("base_model"), body.get("model_path"))
     num_samples = job.num_samples
     cost = len(job.prompt) + num_samples * job.max_tokens
-    req_id = self._submit(sampler, Op.SAMPLE, msgspec.json.encode(job), body.get("seq_id"), cost)["request_id"]
+    req_id = submit(sampler, Op.SAMPLE, msgspec.json.encode(job), body.get("seq_id"), cost)["request_id"]
     return {"request_id": req_id, "sample_sequence_ids": [f"{req_id}:{i}" for i in range(num_samples)]}
 
 
@@ -311,7 +310,6 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
       while True:
         try:
           ledger.maintain()
-          resources.collect()
         except Exception as exc:
           print(f"ledger maintain failed: {exc!r}", file=sys.stderr, flush=True)
         await asyncio.sleep(TICK_MS / 1000)
@@ -327,11 +325,8 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
       await ledger.aclose()
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
-  resources = install_resources(api, ledger, store=store)
-  service = Tinker(ledger)
-  for name in vars(Tinker):
-    if not name.startswith("_"):
-      api.post(f"/api/v1/{name}")(getattr(service, name))
+  resources = api.state.resources = install_resources(api, ledger, store=store)
+  install_methods(api, ledger)
   for exc, code in ERRORS.items():
     api.add_exception_handler(exc, lambda _, err, c=code: JSONResponse({"error": f"{type(err).__name__}: {err}"}, c))
 
@@ -361,7 +356,7 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
 
   @api.get("/api/v1/samplers/{sampler_id}")
   async def get_sampler(sampler_id: str):
-    rec = service._require_run(sampler_id)
+    rec = required(ledger.model(sampler_id), f"no model {sampler_id}")
     return {"sampler_id": sampler_id, "base_model": rec.base, "model_path": rec.model_path}
 
   @api.get("/api/v1/runs/{run_id}")

@@ -316,7 +316,15 @@ class NodeDaemon:
     occupied = {g: w.id for w in self.workers.values() for g in w.block}
     for grant in plan.grants:
       wid, spec, block = grant.worker, grant.spec, grant.gpus
-      if block not in blocks(self.gpus, spec.gpus) or any(occupied.get(g, wid) != wid for g in block):
+      if block not in blocks(self.gpus, spec.gpus):
+        continue
+      blockers = {occupied[g] for g in block if g in occupied and occupied[g] != wid}
+      if blockers:
+        if not grant.work:
+          for other in blockers:
+            blocker = self.workers[other]
+            if not blocker.tasks and not blocker.spec.exclusive:
+              blocker.tasks[None] = asyncio.create_task(self.transition(blocker, "park"))
         continue
       work = [i for i in grant.work if spec.role != Role.SAMPLER or not i.version or i.version in ready]
       if not work:

@@ -3,7 +3,10 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,7 @@ from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.types import (
   Charge,
   Cmd,
+  Completion,
   DetachRun,
   FencedError,
   Grant,
@@ -482,6 +486,91 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
         self.bus.finish("node", "old", original.worker, req, Reply(True, "application/json", b"{}"))
     finally:
       await other.aclose()
+
+  @contextmanager
+  def peer_fences_after_validation(self, register=True):
+    barrier = threading.Barrier(2, timeout=3)
+    validate = self.bus.fence
+
+    def revoke():
+      peer = Ledger(self.path)
+      try:
+        barrier.wait()
+        peer.expire_node("node", "old")
+      finally:
+        peer.db.close()
+
+    with ThreadPoolExecutor(1) as threads:
+      revoked = threads.submit(revoke)
+
+      def interleave(node, boot, **kwargs):
+        previous = validate(node, boot, **kwargs)
+        if kwargs.get("register", False) == register:
+          barrier.wait()
+          revoked.result(timeout=3)
+        return previous
+
+      with patch.object(self.bus, "fence", side_effect=interleave):
+        yield
+      revoked.result(timeout=3)
+
+  async def test_remote_fence_wins_over_a_heartbeat_receipt_waiting_to_commit(self):
+    self.bus.create_run(Run("s", "tiny", 8, role=Role.SAMPLER, account="team"))
+    req = self.bus.submit_command("s", Op.SAMPLE, b"{}")
+    [grant] = (await self.bus.take("node", "old", NodeStatus(1))).grants
+    result = Completion(Reply(True, "application/json", b"{}"), Charge(busy_ms=8, gpu_ms=8))
+    with self.peer_fences_after_validation(), self.assertRaises(FencedError):
+      await self.bus.take("node", "old", NodeStatus(1, completed=((grant.worker, req, result),)))
+    self.assertEqual(self.bus.get_run("s")["cmds"], 0)
+    self.assertNotIn("team", self.bus.service)
+    [retry] = (await self.bus.take("node", "new", NodeStatus(1))).grants
+    self.assertEqual((retry.work[0].request_id, retry.work[0].attempt), (req, 1))
+
+  async def test_remote_fence_prevents_a_stale_drain_from_reclaiming_local_requests(self):
+    req = self.bus.submit_command(Run("s", "tiny", 8, role=Role.SAMPLER), Op.SAMPLE, b"{}")
+    [grant] = (await self.bus.take("node", "old", NodeStatus(1))).grants
+    with self.peer_fences_after_validation(), self.assertRaises(FencedError):
+      await self.bus.take("node", "old", NodeStatus(0, draining=True))
+    sample = self.bus.inbox.get(req)
+    self.assertEqual((sample.owner, sample.attempt), ((grant.worker, "node", "old"), 0))
+    self.assertFalse(self.bus.nodes["node"].status.draining)
+
+  async def test_wake_from_long_poll_rechecks_the_epoch_when_it_can_issue_a_grant(self):
+    await self.bus.take("node", "old", NodeStatus(1))
+    waiting = asyncio.create_task(self.bus.take("node", "old", NodeStatus(1), wait_ms=1000))
+    while None not in self.bus.waiters:
+      await asyncio.sleep(0)
+    with self.peer_fences_after_validation(register=False), self.assertRaises(FencedError):
+      req = self.bus.submit_command(Run("run", "tiny", 8), Op.OPTIM_STEP, {})
+      await asyncio.wait_for(waiting, 4)
+    self.assertIsNone(self.bus.inbox.get(req).owner)
+
+  async def test_failed_sampler_receipt_commit_keeps_its_claim_and_prior_committed_receipt(self):
+    self.bus.create_run(Run("s", "tiny", 8, role=Role.SAMPLER, account="team"))
+    requests = [self.bus.submit_command("s", Op.SAMPLE, b"{}") for _ in range(2)]
+    [grant] = (await self.bus.take("node", "old", NodeStatus(1))).grants
+    self.bus.db.executescript("""
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE valid(k PRIMARY KEY);
+      CREATE TABLE blocked(k REFERENCES valid(k) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TEMP TRIGGER delay_failure AFTER UPDATE OF service ON accounts WHEN new.service>8
+        BEGIN INSERT INTO blocked VALUES(1); END;
+    """)
+    reply = Reply(True, "application/json", b"{}")
+    receipt = Completion(reply, Charge(busy_ms=8, gpu_ms=8))
+    report = NodeStatus(1, completed=tuple((grant.worker, req, receipt) for req in requests))
+    with self.assertRaises(sqlite3.IntegrityError):
+      await self.bus.take("node", "old", report)
+    self.assertEqual(self.bus.service["team"], 8)
+    self.assertEqual(self.bus.get_run("s")["cmds"], 1)
+    self.assertEqual(await self.bus.wait_for_reply(requests[0], 0), reply)
+    self.assertIsNone(await self.bus.wait_for_reply(requests[1], 0))
+    self.assertIsNotNone(self.bus.inbox.get(requests[1]).owner)
+    self.bus.sql("DROP TRIGGER delay_failure")
+    await self.bus.take("node", "old", report)
+    self.assertEqual(self.bus.service["team"], 16)
+    self.assertEqual(self.bus.get_run("s")["cmds"], 2)
+    self.assertEqual(await self.bus.wait_for_reply(requests[1], 0), reply)
 
   async def test_fence_and_trainer_cleanup_rollback_together(self):
     self.bus.create_run(Run("r", "tiny", 8))

@@ -1,15 +1,18 @@
 """PR139 SQLite tables are the controller's state. Sampler requests live in their owning process."""
 
 import json
+import shutil
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
 import msgspec
+from filelock import FileLock, Timeout
 
 from tinyrl.control import upgrade
 from tinyrl.control.catalog import index_catalog
-from tinyrl.types import Checkpoint, Reply, Run
+from tinyrl.types import Checkpoint, FencedError, Reply, Run
 
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
 SCHEMA = """
@@ -100,11 +103,15 @@ class DB(sqlite3.Connection):
   def __init__(self, path):
     if path != ":memory:":
       Path(path).absolute().parent.mkdir(parents=True, exist_ok=True)
+    self.drafts = (
+      Path(tempfile.gettempdir()) if path == ":memory:" else Path(path).resolve().parent
+    ) / ".tinyrl-uploads"
     super().__init__(path, isolation_level=None)
-    self.row_factory, self.depth = Record, 0
+    self.row_factory, self.depth, self.node_epoch = Record, 0, None
     try:
       upgrade.schema_version(self)
       index_catalog(self)
+      self.create_function("writing_draft", 1, self.writing_draft)
       self.sql("PRAGMA busy_timeout=5000")
       limit = time.monotonic() + 5
       while True:
@@ -151,6 +158,12 @@ class DB(sqlite3.Connection):
   def __enter__(self):
     if not self.depth:
       self.sql("BEGIN IMMEDIATE")
+      try:
+        if self.node_epoch and not self.one("SELECT 1 FROM live_nodes WHERE id=? AND boot=?", self.node_epoch):
+          raise FencedError(f"superseded boot {'/'.join(self.node_epoch)}")
+      except BaseException:
+        self.rollback()
+        raise
       self.failed = (None, None, None)
     self.depth += 1
     return self
@@ -163,6 +176,27 @@ class DB(sqlite3.Connection):
       super().__exit__(*self.failed)
       if err is None and self.failed[1] is not None:
         raise self.failed[1]
+
+  def writing_draft(self, token):
+    folder = self.drafts / token
+    if folder.is_dir():
+      try:
+        with FileLock(folder / "lock", timeout=0):
+          pass
+      except Timeout:
+        return True
+    return False
+
+  def expire_transfers(self, now):
+    # SQLite's file is shared by all gateways. Its private draft directory has the same visibility.
+    rows = self.sql(
+      """DELETE FROM transfers WHERE expires<=? AND NOT
+      iif(json_type(files)='object',writing_draft(token),0) RETURNING token,json_type(files)""",
+      (now,),
+    )
+    for token, kind in rows:
+      if kind == "object":
+        shutil.rmtree(self.drafts / token, ignore_errors=True)
 
   def pin_transfer(self, token, version, expires, files=None):
     if expires:

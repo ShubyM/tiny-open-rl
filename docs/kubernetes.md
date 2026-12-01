@@ -2,13 +2,13 @@
 
 ## Deployment topology
 
-One `gateway` StatefulSet pod hosts the Tinker HTTP API, the SQLite WAL ledger (`TINYRL_DB=/data/tinyrl.db`), and the fleet controller over the node RPC routes under `/internal/`. One `node-daemon` DaemonSet pod runs per GPU node (`tinyrl-gpu=true`), holding all GPUs on that node and managing isolated trainer and vLLM sampler subprocesses.
+One `gateway` StatefulSet pod hosts the Tinker HTTP API, the SQLite WAL ledger (`TINYRL_DB=/data/tinyrl.db`), and the fleet controller at `POST /internal/take`. One `node-daemon` DaemonSet pod runs per GPU node (`tinyrl-gpu=true`), holding all GPUs on that node and managing isolated trainer and vLLM sampler subprocesses.
 
 ```mermaid
 flowchart LR
   SDK["Tinker SDK"] --> GW["gateway (StatefulSet, 1 replica)"]
   GW <-->|"SQLite WAL"| DB[("PVC /data/tinyrl.db")]
-  ND["node-daemon (DaemonSet, 1/GPU node)"] <-->|"take / finish / detach (msgpack)"| GW
+  ND["node-daemon (DaemonSet, 1/GPU node)"] <-->|"POST /internal/take (msgpack)"| GW
   ND -->|"Unix IPC"| TR["trainer / torchrun ranks"]
   ND -->|"HTTP / UDS"| V["vLLM (optional CRIU snapshots)"]
   TR & V <-->|"safetensors + stability blobs"| ST[("Store: /dev/shm cache, peer HTTP, GCS/S3")]
@@ -34,7 +34,9 @@ flowchart LR
 
 ## Control plane & storage
 
-GPU nodes call `take` to report their workers, GPU occupancy, active requests and staged weights. The ledger reserves a physical GPU block for each training call or compatible sampling batch. The daemon reports the result and GPU time with `finish`. A moving trainer publishes a snapshot with `detach` before another trainer resumes it. [Ledger](../tinyrl/control/ledger.py)
+Each node reports its GPU inventory, staged weights, completed calls and saved trainer revisions in one `/internal/take` request. The response acknowledges received results and grants work on specific GPU blocks. A node retries unacknowledged results on its next pull. A trainer moving between hosts resumes from the snapshot accepted for its last revision. [Ledger](../tinyrl/control/ledger.py)
+
+External adapter uploads use a private `.tinyrl-uploads` directory beside `TINYRL_DB`. The gateway volume must have room for unfinished uploads. Clients can resume an unexpired upload after a gateway restart. [Upload routes](../tinyrl/api/resources.py)
 
 Training weights, pending gradients and AdamW state live in immutable safetensors bundles. A node can read them from its local cache, a peer, or the configured bucket. Uploading the manifest last lets readers distinguish a complete bundle. [Checkpoint store](../tinyrl/storage/store.py)
 
@@ -48,7 +50,7 @@ Nodes stop their subprocesses on lease loss. On SIGTERM a node stops accepting g
 |---|---|---|
 | Trainer process dies mid-step | Node daemon reaps process group and reports the failed request; controller fails in-flight command and marks run `lost` | Client calls `load_state` from last checkpoint |
 | Gateway restarts | PVC retains SQLite WAL; nodes report their current inventory and retry unacknowledged completions and saves | Continues seamlessly; unacknowledged trainer claims replay |
-| Node drained (`SIGTERM` / taint) | Node sets `draining=True`; controller stops granting work. The node publishes its dirty runs through `detach`, stops workers, and flushes uploads | Runs resume transparently on healthy nodes from saved snapshots |
+| Node drained (`SIGTERM` / taint) | Node sets `draining=True`; controller stops granting work. The node reports saved revisions on its next pull, stops workers, and flushes uploads | Runs resume transparently on healthy nodes from saved snapshots |
 | Node dies suddenly | Lease expires after `LEASE_MS` (10 s); `boot_id` is fenced; samples fail over automatically, dirty trainers marked `lost` | Samplers retry automatically; trainers recover via `load_state` |
 
 ## Verification

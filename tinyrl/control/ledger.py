@@ -228,6 +228,8 @@ class Ledger:
         session = row or SamplingSession(model, time.time())
         path = session.model.model_path
         checkpoint = self.get_checkpoint(path) if path else None
+        expected = session.model.base, session.model.spec.lora
+        incompatible = checkpoint and checkpoint.sampling_model(*expected) != expected
         value = Sample(
           rid, entry, payload, cost, checkpoint.version if checkpoint else None, max(0, seq_id or 0) // 1_000_000_000
         )
@@ -240,6 +242,9 @@ class Ledger:
           session.seen[seq_id] = (req, expires)
         if path and not checkpoint:
           self.settle(req, None, Completion(Reply.error(ValueError(f"no checkpoint at {path}"))))
+        elif incompatible:
+          error = ValueError(f"checkpoint {path} changed base model or adapter type. Create a new sampling session.")
+          self.settle(req, None, Completion(Reply.error(error)))
       else:
         if not row:
           self.insert_model(model)
@@ -350,7 +355,7 @@ class Ledger:
           """
         SELECT version FROM checkpoints UNION ALL SELECT snapshot FROM training_runs WHERE status='saved'
         UNION ALL SELECT version FROM commands UNION ALL SELECT snapshot FROM commands
-        UNION ALL SELECT version FROM transfers WHERE expires>:now
+        UNION ALL SELECT version FROM transfers WHERE expires>:now OR (json_type(files)='object' AND writing_draft(token))
         UNION ALL SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>:now
       """,
           {"now": time.time()},
@@ -539,8 +544,7 @@ class Ledger:
       self.set_source("lost", "status='live' AND " + where, args)
 
   def detach(self, node, boot, wid, rid, snapshot=None, *, revision=None):
-    self.fence(node, boot)
-    with self.db:
+    with self.node_command(node, boot), self.db:
       if not (r := self.record(rid)):
         return False
       if self.one(
@@ -676,9 +680,8 @@ class Ledger:
     plan = self.schedule(self, node)
     return replace(plan, cancel=cancel) if cancel else plan
 
-  async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
+  def observe(self, node, boot_id, st, previous):
     now = time.monotonic()
-    previous = self.fence(node, boot_id, register=True)
     if st.completed:
       for wid, rid, result in st.completed:
         self.settle(rid, (wid, node, boot_id), result)
@@ -688,47 +691,59 @@ class Ledger:
       for wid, rid, image in st.detaching
       if self.detach(node, boot_id, wid, rid, image.snapshot, revision=image.revision) is None
     )
-    # A first delivery can be retried without a reported process. A vanished
-    # trainer or its last dirty revision cannot be recreated from initial weights.
-    expected = set(previous.status.workers) if previous else set()
-    expected.update(
-      w
-      for (w,) in self.sql(
-        "SELECT owner_wid FROM training_runs WHERE status='live' AND owner_node=? AND owner_boot=?", (node, boot_id)
+    with self.db:
+      # A first delivery can be retried without a reported process. A vanished
+      # trainer or its last dirty revision cannot be recreated from initial weights.
+      expected = set(previous.status.workers) if previous else set()
+      expected.update(
+        w
+        for (w,) in self.sql(
+          "SELECT owner_wid FROM training_runs WHERE status='live' AND owner_node=? AND owner_boot=?", (node, boot_id)
+        )
       )
-    )
-    if missing := expected - st.workers.keys():
-      self.lose_trainers(node, boot_id, missing)
-      for wid in sorted(missing):
-        self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.emptied"})
-    self.nodes[node] = Node(boot_id, now + LEASE_MS / 1000, st)
-    if not previous or not previous.status.gpus:
-      self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
-    elif (st.gpus, st.draining) != (previous.status.gpus, previous.status.draining):
-      self.plan_due = 0.0
-    if now >= self.plan_due:
-      self.reconcile()
-    plan = self.dispatch(node, boot_id, st)
-    if retry:
-      plan = replace(plan, retry_detach=retry)
-    if st.want_sweep and now >= self.sweep_due:
-      self.sweep_due = now + SWEEP_S
-      return replace(plan, sweep=self.live_versions())
+      if missing := expected - st.workers.keys():
+        self.lose_trainers(node, boot_id, missing)
+        for wid in sorted(missing):
+          self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.emptied"})
+      self.nodes[node] = Node(boot_id, now + LEASE_MS / 1000, st)
+      if not previous or not previous.status.gpus:
+        self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
+      elif (st.gpus, st.draining) != (previous.status.gpus, previous.status.draining):
+        self.plan_due = 0.0
+      if now >= self.plan_due:
+        self.reconcile()
+      plan = self.dispatch(node, boot_id, st)
+      if retry:
+        plan = replace(plan, retry_detach=retry)
+      if st.want_sweep and now >= self.sweep_due:
+        self.sweep_due = now + SWEEP_S
+        plan = replace(plan, sweep=self.live_versions())
+      return plan
+
+  async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
+    with self.node_command(node, boot_id, register=True) as previous:
+      plan = self.observe(node, boot_id, st, previous)
     if wait_ms > 0 and not (
-      st.detaching or st.draining or set(plan.stage).difference(st.staged) or plan.release or plan.grants or plan.cancel
+      plan.sweep is not None
+      or st.detaching
+      or st.draining
+      or set(plan.stage).difference(st.staged)
+      or plan.release
+      or plan.grants
+      or plan.cancel
     ):
       delay = wait_ms / 1000 if plan.wake_after is None else min(wait_ms / 1000, plan.wake_after)
       with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(self.waiters.setdefault(None, asyncio.Event()).wait(), delay)
-      current = self.fence(node, boot_id)
-      if time.monotonic() >= self.plan_due:
-        self.reconcile()
-      return self.dispatch(node, boot_id, current.status)
+      with self.node_command(node, boot_id) as current, self.db:
+        if time.monotonic() >= self.plan_due:
+          self.reconcile()
+        return self.dispatch(node, boot_id, current.status)
     return plan
 
   def finish(self, node, boot, wid, rid, rep, ch=None, *, revision=None, **effects):
-    self.fence(node, boot)
-    return self.settle(rid, (wid, node, boot), Completion(rep, ch, residency=Residency(revision=revision), **effects))
+    with self.node_command(node, boot):
+      return self.settle(rid, (wid, node, boot), Completion(rep, ch, residency=Residency(revision=revision), **effects))
 
   def edit_checkpoint(self, uri, sql, values=()):
     parse_uri(uri)
@@ -752,6 +767,18 @@ class Ledger:
 
   def delete_checkpoint(self, uri):
     return self.edit_checkpoint(uri, "DELETE FROM checkpoints")
+
+  @contextlib.contextmanager
+  def node_command(self, node, boot, *, register=False):
+    # A heartbeat can acknowledge several independently committed calls. Every writer it opens
+    # must still belong to this epoch. The scope ends before the asynchronous long poll.
+    prior = self.db.node_epoch
+    current = self.nodes.get(node) if prior == (node, boot) else self.fence(node, boot, register=register)
+    self.db.node_epoch = node, boot
+    try:
+      yield current
+    finally:
+      self.db.node_epoch = prior
 
   def fence(self, node, boot, *, register=False):
     self.expire_nodes()
@@ -809,8 +836,9 @@ class Ledger:
           "DELETE FROM replies WHERE expires<=? AND NOT EXISTS(SELECT 1 FROM commands WHERE commands.id=replies.id)",
           (now,),
         )
-        for table in ("dedup", "stability", "transfers"):
+        for table in ("dedup", "stability"):
           self.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
+        self.db.expire_transfers(now)
         cutoff = now - SESSION_TTL
         self.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
         self.sql(

@@ -100,6 +100,18 @@ class TestMultiNodeFairness(unittest.TestCase):
     self.assertEqual(waterfill(4, {"a": 4, "b": 4}, {"a": 3.0, "b": 1.0}), {"a": 3.0, "b": 1.0})
     self.assertEqual(waterfill(8, {"a": 1, "b": 2}), {"a": 1.0, "b": 2.0})
 
+  def test_capped_accounts_leave_their_unused_capacity_to_the_weighted_tail(self):
+    # Once the heavy account reaches its cap, even a tiny remaining weight must still receive the rest.
+    self.assertEqual(waterfill(3, {"heavy": 1, "small": 6}, {"heavy": 1e20, "small": 1}), {"heavy": 1, "small": 2})
+    demand = {str(n): 1 + n % 131 for n in range(1200)}
+    weight = {a: 1 + int(a) % 17 for a in demand}
+    capacity = sum(demand.values()) / 3
+    rates = waterfill(capacity, demand, weight)
+    self.assertAlmostEqual(sum(rates.values()), capacity)
+    unit = max(rates[a] / weight[a] for a in rates)
+    for a in demand:
+      self.assertAlmostEqual(rates[a], min(demand[a], weight[a] * unit))
+
   def test_update_lag_conserves_service_blocks_flicker_and_handles_async_deltas(self):
     lag, seen = update_lag({}, {}, {"a": 300.0, "b": 0.0}, 1.0, {"a": 1.0, "b": 1.0})
     self.assertAlmostEqual(lag["a"], -150.0)

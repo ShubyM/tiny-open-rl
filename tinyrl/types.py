@@ -136,6 +136,10 @@ class Checkpoint:
       config = config | {"rank": rank}
     return base, rank, config
 
+  def sampling_model(self, base, lora):
+    """The physical worker configuration named by this version. Older checkpoints can omit either field."""
+    return self.meta.get("base") or base, self.meta.get("lora", bool(int(self.meta.get("rank", lora) or 0)))
+
   @staticmethod
   def model_info(meta: dict) -> dict:
     info = {k: meta[k] for k in ("base", "rank", "lora") if k in meta}

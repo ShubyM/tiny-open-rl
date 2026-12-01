@@ -15,7 +15,7 @@ import httpx
 from tinyrl.api.gateway import app
 from tinyrl.control.ledger import Ledger
 from tinyrl.storage.store import Store
-from tinyrl.types import Checkpoint, Completion, Ev, Role, Run
+from tinyrl.types import Checkpoint, Completion, Ev, NodeStatus, Role, Run
 
 
 class TestResources(unittest.IsolatedAsyncioTestCase):
@@ -91,6 +91,42 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     candidates = [s.model for s in self.db.inbox.sessions.values() if s.model.id != sampler.id]
     [pending] = candidates
     self.assertEqual((pending.base, pending.spec.lora), ("other-base", False))
+
+  async def test_named_sampler_checks_each_immutable_version_before_gpu_admission(self):
+    producer = Run("trainer", "first-base", 4)
+    uri = "tinker://trainer/sampler_weights/latest"
+    self.db.create_run(producer)
+
+    def publish(version, run):
+      self.db.put_checkpoint(Checkpoint(uri, version, 8).for_run(run))
+
+    async def open_sampler():
+      reply = await self.http.post("create_sampling_session", json={"model_path": uri})
+      return reply.json()["sampling_session_id"]
+
+    async def sample(sid):
+      body = {"sampling_session_id": sid, "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1]}]}}
+      return (await self.http.post("asample", json=body)).json()["request_id"]
+
+    publish("first", producer)
+    first = await open_sampler()
+    for other in (replace(producer, base="second-base"), replace(producer, rank=0)):
+      publish("wrong-config", other)
+      request = await sample(first)
+      reply = (await self.http.post("retrieve_future", json={"request_id": request})).json()
+      self.assertIn("changed base model or adapter type", reply["error"])
+      plan = await self.db.take("node", "boot", NodeStatus(1, staged=("wrong-config",)))
+      self.assertFalse(any(g.work for g in plan.grants))
+    # Same base/engine can load a new adapter version even if that adapter has a different rank.
+    publish("compatible", replace(producer, rank=8))
+    valid = await sample(first)
+    publish("new-full", Run("other", "second-base", 0))
+    second = await open_sampler()
+    newer = await sample(second)
+    first_grants = await self.db.take("node", "boot", NodeStatus(2, staged=("compatible", "new-full")))
+    assigned = {w.request_id: (g.spec.base, g.spec.lora, w.version) for g in first_grants.grants for w in g.work}
+    self.assertEqual(assigned[valid], ("first-base", True, "compatible"))
+    self.assertEqual(assigned[newer], ("second-base", False, "new-full"))
 
   async def test_latest_weights_respects_namespace_and_same_timestamp_insertion(self):
     self.db.create_run(Run("r", "m", 1))
@@ -224,6 +260,12 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         result.result(5)
     self.assertIsNone(self.db.model("dest-7"))
 
+  def upload_row(self, token):
+    return self.db.one("SELECT * FROM transfers WHERE token=?", (token,))
+
+  def put_expiry(self, token, expires):
+    self.db.sql("UPDATE transfers SET expires=? WHERE token=?", (expires, token))
+
   async def test_another_gateway_cannot_collect_external_weights_during_publication(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
     for name, url in links["urls"].items():
@@ -241,18 +283,16 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         raise TimeoutError("collector did not run")
       return original(path, data)
 
-    transfer = self.resources.uploads[uid]
-    transfer.expires = time.time() + 0.08
+    self.put_expiry(uid, time.time() + 0.08)
     with (
       patch.object(self.store.fs, "pipe_file", side_effect=hold_manifest),
-      patch("tinyrl.api.resources.PIN_RENEWAL_S", 0.05),
     ):
       finish = asyncio.create_task(self.http.post("external_weights_upload_finish", json={"upload_id": uid}))
       try:
         self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-        version = transfer.version
+        version = self.upload_row(uid).version
         await asyncio.sleep(0.15)  # A finish already accepted may outlive its URL.
-        self.assertGreater(time.time(), transfer.expires)
+        self.assertGreater(time.time(), self.upload_row(uid).expires)
         self.assertIn(version, peer.live_versions())
         reader.sweep(reader.versions() - set(peer.live_versions()), 0)
       finally:
@@ -261,12 +301,11 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     root = Path(reader.local_folder(version)[0])
     self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, {f: f.encode() for f in links["urls"]})
 
-  async def test_an_upload_republishes_if_a_gateway_loses_its_pin_between_renewals(self):
+  async def test_an_active_writer_keeps_its_immutable_version_across_clock_jumps(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
     for name, url in links["urls"].items():
       await self.http.put(url, content=name.encode())
     uid = links["upload_id"]
-    transfer = self.resources.uploads[uid]
     peer = Ledger(str(self.path / "ledger.db"))
     self.addAsyncCleanup(peer.aclose)
     reader = Store(self.store.root, str(self.path / "reader"))
@@ -281,45 +320,65 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       return publish(path, data)
 
     wall, zero, jump = time.time(), time.monotonic(), 0
-    transfer.expires = wall + 1.0
+    self.put_expiry(uid, wall + 1.0)
     with (
       patch("time.time", lambda: wall + time.monotonic() - zero + jump),
-      patch("tinyrl.api.resources.PIN_RENEWAL_S", 0.05),
       patch.object(self.store.fs, "pipe_file", side_effect=hold_first_manifest),
     ):
       finish = asyncio.create_task(self.http.post("external_weights_upload_finish", json={"upload_id": uid}))
       try:
         self.assertTrue(await asyncio.to_thread(entered.wait, 5))
-        old = transfer.version
+        old = self.upload_row(uid).version
         jump = 3
-        self.assertNotIn(old, peer.live_versions())
+        self.assertIn(old, peer.live_versions())
         reader.sweep(reader.versions() - set(peer.live_versions()), 0)
-        async with asyncio.timeout(3):
-          while old not in peer.live_versions():
-            await asyncio.sleep(0.005)
+        peer.gc_due = 0
+        peer.maintain()
+        self.assertIn(old, peer.live_versions())
       finally:
         proceed.set()
       self.assertEqual((await finish).status_code, 200)
-    self.assertNotEqual(transfer.version, old)
-    root = Path(reader.local_folder(transfer.version)[0])
+    self.assertEqual(self.upload_row(uid).version, "")
+    root = Path(reader.local_folder(old)[0])
     self.assertEqual((root / "adapter_model.safetensors").read_bytes(), b"adapter_model.safetensors")
+
+  async def test_other_gateway_writes_and_finishes_an_existing_upload(self):
+    links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
+    peer = Ledger(str(self.path / "ledger.db"))
+    self.addAsyncCleanup(peer.aclose)
+    reader = Store(self.store.root, str(self.path / "other-cache"))
+    second = app(peer, store=reader)
+    self.addAsyncCleanup(second.state.resources.close)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=second), base_url="http://test/api/v1/") as other:
+      for name, url in links["urls"].items():
+        self.assertEqual((await other.put(url, content=name.encode())).status_code, 200)
+      args = {"upload_id": links["upload_id"]}
+      a, b = await asyncio.gather(
+        self.http.post("external_weights_upload_finish", json=args),
+        other.post("external_weights_upload_finish", json=args),
+      )
+      self.assertEqual((a.status_code, b.status_code), (200, 200))
+      self.assertEqual(a.json(), b.json())
+      self.assertEqual(peer.one("SELECT count(*) FROM checkpoints")[0], 1)
+      version = peer.get_checkpoint(a.json()["tinker_path"]).version
+      folder = Path(self.store.local_folder(version)[0])
+      self.assertEqual((folder / "adapter_model.safetensors").read_bytes(), b"adapter_model.safetensors")
 
   async def test_failed_and_abandoned_transfers_expire_across_gateways(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
     for name, url in links["urls"].items():
       await self.http.put(url, content=name.encode())
     uid = links["upload_id"]
-    transfer = self.resources.uploads[uid]
     peer = Ledger(str(self.path / "ledger.db"))
     self.addAsyncCleanup(peer.aclose)
-    transfer.expires = time.time() + 0.15
+    self.put_expiry(uid, time.time() + 0.15)
     with patch.object(self.store, "upload_version", side_effect=OSError("bucket offline")):
       with self.assertRaisesRegex(OSError, "bucket offline"):
         await self.http.post("external_weights_upload_finish", json={"upload_id": uid})
-    old = transfer.version
+    old = self.upload_row(uid).version
     self.assertIn(old, peer.live_versions())
     # The other gateway can expire reservations after a crashed uploader's last renewal, with no owner cleanup.
-    self.db.db.pin_transfer("abandoned", "a" * 32, transfer.expires)
+    self.db.db.pin_transfer("abandoned", "a" * 32, self.upload_row(uid).expires)
     self.assertIn("a" * 32, peer.live_versions())
     await asyncio.sleep(0.16)
     self.assertNotIn(old, peer.live_versions())
@@ -334,23 +393,23 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     files = links["urls"]
     for name, url in files.items():
       await self.http.put(url, content=name.encode())
-    transfer = self.resources.uploads[uid]
-    self.assertNotIn(self.store.objects, transfer.folder.parents)
+    self.assertNotIn(self.store.objects, (self.db.db.drafts / uid).parents)
     with patch.object(self.store, "upload_version", side_effect=OSError("bucket offline")):
       with self.assertRaises(OSError):
         await self.http.post("external_weights_upload_finish", json={"upload_id": uid})
     name = "adapter_model.safetensors"
-    old = transfer.version
+    old = self.upload_row(uid).version
     original = self.store.objects / old / name
-    self.assertTrue(original.samefile(transfer.folder / name))
+    self.assertTrue(original.samefile((self.db.db.drafts / uid) / name))
     self.assertEqual((await self.http.put(files[name], content=b"replacement")).status_code, 200)
     self.assertEqual(original.read_bytes(), name.encode())
     self.assertNotIn(old, self.db.live_versions())
     with patch("tinyrl.storage.store.os.link", side_effect=OSError("hard links unavailable")):
       result = await self.http.post("external_weights_upload_finish", json={"upload_id": uid})
     self.assertEqual(result.status_code, 200, result.text)
-    self.assertNotEqual(transfer.version, old)
-    self.assertEqual((self.store.objects / transfer.version / name).read_bytes(), b"replacement")
+    landed = self.db.get_checkpoint(result.json()["tinker_path"]).version
+    self.assertNotEqual(landed, old)
+    self.assertEqual((self.store.objects / landed / name).read_bytes(), b"replacement")
 
   async def test_upload_publish_retry_survives_cancellation_sweep_and_cache_eviction(self):
     upload = (
@@ -358,7 +417,6 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     ).json()
     uid = upload["upload_id"]
     finish = {"upload_id": uid}
-    transfer = self.resources.uploads[uid]
     self.assertEqual((await self.http.post("external_weights_upload_finish", json=finish)).status_code, 400)
     for name, url in upload["urls"].items():
       self.assertEqual((await self.http.put(url, content=name.encode())).status_code, 200)
@@ -371,7 +429,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     with patch.object(self.store, "upload_version", side_effect=OSError("bucket offline")):
       with self.assertRaisesRegex(OSError, "bucket offline"):
         await self.http.post("external_weights_upload_finish", json=finish)
-    version = transfer.version
+    version = self.upload_row(uid).version
     self.assertEqual(set(self.db.live_versions()), {version})
     reader = Store(self.store.root, str(self.path / "reader"))
     entered, proceed = threading.Event(), threading.Event()
@@ -397,7 +455,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         proceed.set()
       result = (await second).json()
     self.assertEqual(result, (await self.http.post("external_weights_upload_finish", json=finish)).json())
-    self.assertFalse(transfer.folder.exists())
+    self.assertFalse(any((self.db.db.drafts / uid).glob("*.safetensors")))
     self.assertEqual(self.db.one("SELECT count(*) FROM checkpoints")[0], 1)
     checkpoint = self.db.get_checkpoint(result["tinker_path"])
     self.assertEqual(checkpoint.size, sum(map(len, upload["urls"])))
@@ -419,7 +477,8 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     data = await self.http.get(download, headers={"range": "bytes=0-3"})
     self.assertEqual((data.status_code, data.content), (206, b"adap"))
     self.assertEqual((await self.http.get(download.rsplit("/", 1)[0] + "/unknown")).status_code, 404)
-    self.resources.collect(float("inf"))
+    self.put_expiry(uid, 0)
+    self.db.db.expire_transfers(time.time())
     async with httpx.AsyncClient(
       transport=httpx.ASGITransport(app=app(peer, store=reader)), base_url="http://test/api/v1/"
     ) as other:

@@ -61,6 +61,12 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
             del obs[wid]
             progress = True
         for grant in plan.grants:
+          if not grant.work:
+            for wid, physical in tuple(obs.items()):
+              if wid != grant.worker and set(grant.gpus).intersection(physical.current):
+                assert (n, wid) not in running and not physical.spec.exclusive
+                obs[wid] = replace(physical, current=(), resident_s=None)
+                progress = True
           for item in grant.work:
             if item.request_id in settled:
               continue

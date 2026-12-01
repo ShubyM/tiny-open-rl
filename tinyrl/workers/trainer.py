@@ -16,11 +16,11 @@ import torch.distributed as dist
 
 from tinyrl import wire
 from tinyrl.helpers import span
-from tinyrl.storage.store import Store, nbytes
+from tinyrl.storage.store import Store
 from tinyrl.types import Checkpoint, Cmd, Completion, Op, Reply, Run
-from tinyrl.workers.model import GradientRecoveryError, Model
+from tinyrl.workers.model import CheckpointWriteError, GradientRecoveryError, Model
 
-RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError)
+RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError, CheckpointWriteError)
 
 
 def ok(body: dict) -> Reply:
@@ -52,10 +52,14 @@ class Trainer:
         os._exit(1)
       raise
 
+  def checkpoint(self, run, version, sampler=False):
+    with self.store.writing(version) as (folder, ref):
+      size, meta = self.call_model("write_checkpoint", run, folder, sampler)
+    return ref, size, meta
+
   def save(self, run: str, uri: str, sampler: bool = False, ttl_seconds=None, owned=False, version=None) -> Checkpoint:
-    tensors, meta = self.call_model("state_dict", run, sampler)
-    size = sum(nbytes(t, self.model.dtype if sampler else None) for t in tensors.values())
-    ver, now = self.store.put(tensors, meta, version=version), time.time()
+    ver, size, meta = self.checkpoint(run, version, sampler)
+    now = time.time()
     info = Checkpoint.model_info(meta)
     return Checkpoint(uri, ver, size, now, now + ttl_seconds if ttl_seconds else None, bool(owned), info)
 
@@ -124,7 +128,7 @@ class Trainer:
 
   def save_run(self, run: str, version: str) -> str | None:
     if state := self.model.runs.get(run):
-      ref = self.store.put(*self.call_model("state_dict", run), version=version)
+      ref, _, _ = self.checkpoint(run, version)
       state.observe(snapshot=ref)
       return ref
     return None

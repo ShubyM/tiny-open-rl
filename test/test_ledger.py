@@ -224,6 +224,12 @@ class TestLedger(BusTest):
     self.assertEqual(self.bus.checkpoint_version(uri), "new")
     self.assertIsNone(self.bus.get_checkpoint(uri).expires_at)
 
+    await self.bus.take("n1", "replacement", NodeStatus(1))
+    with self.assertRaises(FencedError):
+      await self.bus.take("n1", "b1", NodeStatus(1))
+    self.assertEqual(self.bus.live_nodes().get("n1"), 1)
+    await self.bus.take("n1", "replacement", NodeStatus(1))
+
   async def test_detach_saves_parked_snapshot_and_mutating_step_clears_it(self):
     run_id = self.new_run()
     req1 = self.bus.submit_command(run_id, Op.OPTIM_STEP, b"{}")
