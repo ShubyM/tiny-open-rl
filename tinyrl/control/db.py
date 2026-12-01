@@ -386,19 +386,27 @@ class DB(sqlite3.Connection):
   def live_versions(self, sampler_versions):
     with self:
       roots = {v for v in sampler_versions if v}
-      roots.update(
-        v
-        for (v,) in self.sql(
-          """
-        SELECT version FROM checkpoints UNION ALL SELECT snapshot FROM training_runs WHERE status='saved'
-        UNION ALL SELECT version FROM commands UNION ALL SELECT snapshot FROM commands
-        UNION ALL SELECT version FROM transfers WHERE expires>:now OR (json_type(files)='object' AND writing_draft(token))
-        UNION ALL SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>:now
-      """,
-          {"now": time.time()},
-        )
-        if v
+      now = time.time()
+
+      def include_versions(query, *params):
+        roots.update(version for (version,) in self.sql(query, params) if version)
+
+      include_versions("SELECT version FROM checkpoints")
+      include_versions("SELECT snapshot FROM training_runs WHERE status='saved'")
+      include_versions("SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>?", now)
+      include_versions(
+        "SELECT version FROM transfers WHERE expires>? OR (json_type(files)='object' AND writing_draft(token))", now
       )
-      for (raw,) in self.sql("SELECT stab FROM commands WHERE stab IS NOT NULL"):
-        roots.update(ref[0] for ref in msgspec.msgpack.decode(raw).values() if not isinstance(ref, bytes))
+
+      commands = self.sql(
+        """SELECT version, snapshot, stab FROM commands
+           WHERE version IS NOT NULL OR snapshot IS NOT NULL OR stab IS NOT NULL"""
+      )
+      for version, snapshot, pins in commands:
+        if version:
+          roots.add(version)
+        if snapshot:
+          roots.add(snapshot)
+        if pins is not None:
+          roots.update(ref[0] for ref in msgspec.msgpack.decode(pins).values() if not isinstance(ref, bytes))
       return sorted({v.partition("@")[0] for v in roots})

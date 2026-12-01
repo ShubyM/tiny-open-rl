@@ -222,6 +222,76 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       self.assertTrue(second[resource][0][key].endswith("a"))
       self.assertIsNone(second["next_cursor"])
 
+  async def test_session_search_counts_checkpoints_in_the_same_snapshot_as_the_session(self):
+    db = self.controller.db
+    db.heartbeat_session("s", display_name="before")
+    self.controller.create_run(Run("trainer", "model", 8, "s"))
+    db.put_checkpoint(Checkpoint("tinker://trainer/weights/first", "v1", 7))
+    other = Controller(str(self.path / "tinyrl.db"))
+    self.addAsyncCleanup(other.aclose)
+    row_factory = db.row_factory
+    wrote = False
+
+    def write_after_reading_session(cursor, values):
+      nonlocal wrote
+      row = row_factory(cursor, values)
+      if not wrote and "display_name" in row.keys():
+        with other.db:
+          other.db.heartbeat_session("s", display_name="after")
+          other.db.put_checkpoint(Checkpoint("tinker://trainer/weights/second", "v2", 13))
+        wrote = True
+      return row
+
+    async def session_and_counts():
+      response = await self.http.post("sessions/search", json={"session_id": "s"})
+      self.assertEqual(response.status_code, 200, response.text)
+      [session] = response.json()["sessions"]
+      return session["display_name"], session["checkpoints_count"], session["checkpoint_storage_bytes"]
+
+    db.row_factory = write_after_reading_session
+    try:
+      before = await session_and_counts()
+    finally:
+      db.row_factory = row_factory
+    self.assertTrue(wrote)
+    self.assertEqual(before, ("before", 1, 7))
+    self.assertEqual(await session_and_counts(), ("after", 2, 20))
+
+  async def test_checkpoint_search_uses_checkpoint_metadata_or_falls_back_to_the_session(self):
+    db = self.controller.db
+    db.heartbeat_session("s", user_metadata={"team": "session"})
+    self.controller.create_run(Run("r", "model", 8, "s"))
+    for path, meta in [
+      ("r/weights/inherited", {}),
+      ("r/weights/empty", {"user_metadata": {}}),
+      ("r/sampler_weights/null", {"user_metadata": None}),
+      ("r/weights/overridden", {"user_metadata": {"team": "checkpoint"}}),
+      ("r/weights/null-value", {"user_metadata": {"team": None}}),
+      ("r/weights/missing-key", {"user_metadata": {"other": "value"}}),
+      ("orphan/weights/orphan", {}),
+      ("r/external_weights/excluded", {"user_metadata": {"team": "checkpoint"}}),
+    ]:
+      db.put_checkpoint(Checkpoint(f"tinker://{path}", "version", 1, meta=meta))
+
+    for team, expected in [
+      ("session", {"weights/inherited", "weights/empty", "sampler_weights/null"}),
+      ("checkpoint", {"weights/overridden"}),
+      (None, {"weights/null-value", "weights/missing-key", "weights/orphan"}),
+    ]:
+      with self.subTest(team=team):
+        filters = {"user_metadata": {"team": team}, "checkpoint_type": ["training", "sampler"]}
+        response = await self.http.post("checkpoints/search", json=filters)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual({c["checkpoint_id"] for c in response.json()["checkpoints"]}, expected)
+
+  async def test_checkpoint_search_distinguishes_an_empty_project_id_from_no_project_filter(self):
+    self.controller.db.put_checkpoint(Checkpoint("tinker://r/weights/saved", "v", 1))
+    for project_ids, expected in [([], ["weights/saved"]), ("", [])]:
+      with self.subTest(project_ids=project_ids):
+        response = await self.http.post("checkpoints/search", json={"project_ids": project_ids})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([c["checkpoint_id"] for c in response.json()["checkpoints"]], expected)
+
   async def test_legacy_session_search_and_equal_timestamp_cursors(self):
     with self.controller.db:
       for sid in ("z", "a"):

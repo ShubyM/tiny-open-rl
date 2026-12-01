@@ -3,7 +3,7 @@
 import datetime
 import json
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 
 import msgspec
 
@@ -37,36 +37,59 @@ def checkpoint_doc(row, now):
   }
 
 
-def session_doc(row):
-  doc = dict(row)
-  reason = doc.pop("finish_reason")
-  reason = reason if reason in ("interrupted", "errored") else "success"
-  doc["status"] = (
-    {"type": "active"} if doc.pop("active") else {"type": "client_finished", "detail": None, "reason": {"type": reason}}
+def session_doc(db, row, now):
+  count, size = db.one(
+    f"""SELECT count(*), coalesce(sum(c.size), 0)
+        FROM training_runs r JOIN checkpoints c ON c.run_id=r.id
+        WHERE r.session_id=:session AND {VISIBLE_CHECKPOINT}""",
+    {"session": row.id, "now": now},
   )
-  doc["created_at"] = iso(round(doc["created_at"], 6))
-  doc["user_metadata"] = stored_metadata(doc.pop("user_meta"), doc.pop("meta"))
-  return doc
+  status = {"type": "active"}
+  if not row.active:
+    reason = row.finish_reason if row.finish_reason in ("interrupted", "errored") else "success"
+    status = {"type": "client_finished", "detail": None, "reason": {"type": reason}}
+  return {
+    "session_id": row.id,
+    "created_at": iso(row.page_time),
+    "owner": "local",
+    "display_name": row.display_name,
+    "status": status,
+    "project_id": row.project_id or "default",
+    "user_metadata": stored_metadata(row.user_meta, row.meta),
+    "checkpoints_count": count,
+    "checkpoint_storage_bytes": size,
+  }
 
 
 def register_search_functions(conn):
-  conn.create_function("micros", 1, lambda x: round(x, 6), deterministic=True)
-
   def matches(actual, wanted):
     return all((actual or {}).get(k) == v for k, v in msgspec.json.decode(wanted).items())
 
-  conn.create_function("matches", 2, lambda raw, wanted: matches(msgspec.json.decode(raw), wanted))
-  conn.create_function("session_matches", 3, lambda user, tags, wanted: matches(stored_metadata(user, tags), wanted))
+  def session_matches(user, tags, wanted):
+    return matches(stored_metadata(user, tags), wanted)
+
+  def checkpoint_matches(meta, wanted, has_session):
+    metadata = msgspec.json.decode(meta).get("user_metadata")
+    if has_session and (metadata is None or metadata == {}):
+      return None  # This checkpoint inherits its session's metadata.
+    return matches(metadata, wanted)
+
+  conn.create_function("micros", 1, lambda x: round(x, 6), deterministic=True)
+  conn.create_function("session_matches", 3, session_matches)
+  conn.create_function("checkpoint_matches", 3, checkpoint_matches)
 
 
 @contextmanager
 def read_snapshot(db):
   """All parts of an SDK resource see the same SQLite commit."""
-  with ExitStack() as cleanup:
-    if not db.in_transaction:
-      db.execute("BEGIN")
-      cleanup.callback(db.rollback)
+  if db.in_transaction:
     yield
+    return
+  db.execute("BEGIN")
+  try:
+    yield
+  finally:
+    db.rollback()
 
 
 @contextmanager
@@ -134,65 +157,69 @@ def checkpoints(db, run=None, limit=100, offset=0):
     return {"checkpoints": [checkpoint_doc(r, params["now"]) for r in rows], "cursor": cursor}
 
 
-def search(db, kind, q):
-  sessions = kind == "sessions"
-  cursor_id_key = "last_session_id" if sessions else "last_checkpoint_uuid"
-  args = {"now": time.time(), "limit": max(1, int(q.get("limit") or 50)) + 1}
-  if sessions:
-    source, id_column, time_column = "sessions s INDEXED BY sdk_session_page", "s.id", "micros(s.created)"
-    session_checkpoints = (
-      f"FROM training_runs r JOIN checkpoints c ON c.run_id=r.id WHERE r.session_id=s.id AND {VISIBLE_CHECKPOINT}"
-    )
-    columns = f"""s.id AS session_id,s.created AS created_at,'local' AS owner,s.display_name,s.active,s.finish_reason,
-      coalesce(nullif(s.project_id,''),'default') AS project_id,s.user_meta,s.meta,(SELECT count(*) {session_checkpoints}) AS checkpoints_count,(SELECT coalesce(sum(c.size),0) {session_checkpoints}) AS checkpoint_storage_bytes"""
-    where = ["1"]
-    fields = {
-      "s.id": q.get("session_id") or None,
-      "s.display_name": q.get("display_name"),
-      "CASE s.active WHEN 1 THEN 'active' ELSE 'client_finished' END": [
-        v.get("type") for v in q.get("statuses") or () if isinstance(v, dict)
-      ],
-    }
-    project = "s.project_id"
-  else:
-    id_column, time_column, columns = "c.uri", "micros(c.time)", "c.*"
+def search_page(db, sql, params, filters, request, cursor_key):
+  """The query supplies page_time and page_id in the order of its SQLite index."""
+  for i, (column, values) in enumerate(filters.items()):
+    if values is None or values == []:
+      continue
+    param = f"filter{i}"
+    params[param] = json.dumps(values if isinstance(values, list) else [values])
+    sql += f" AND {column} IN (SELECT value FROM json_each(:{param}))"
 
-    source = "checkpoints c INDEXED BY sdk_checkpoint_page LEFT JOIN training_runs r ON r.id=c.run_id LEFT JOIN sessions s ON s.id=r.session_id"
-    fields = {"c.kind": q.get("checkpoint_type") or None, "c.base_model": q.get("base_models")}
-    project = "coalesce(nullif(c.project_id,''),s.project_id,'default')"
-    where = [VISIBLE_CHECKPOINT]
-  fields[project] = q.get("project_ids")
-  for i, (key, val) in enumerate(fields.items()):
-    if val is not None and val != []:
-      args[f"p{i}"] = json.dumps(val if isinstance(val, list) else [val])
-      where.append(f"{key} IN (SELECT value FROM json_each(:p{i}))")
-  if wanted := q.get("user_metadata"):
-    args["meta"] = msgspec.json.encode(wanted)
-    if sessions:
-      where.append("session_matches(s.user_meta,s.meta,:meta)")
-    else:
-      where.append("""CASE WHEN coalesce(c.meta->'user_metadata','null') NOT IN ('null','{}') THEN matches(c.meta->'user_metadata',:meta)
-        ELSE r.session_id IN (SELECT id FROM sessions WHERE session_matches(user_meta,meta,:meta)) OR (s.id IS NULL AND matches('{}',:meta)) END""")
-  if cursor := q.get("cursor"):
-    where.append(f"({time_column},{id_column})<(:before,:last)")
-    args.update(
-      before=round(datetime.datetime.fromisoformat(cursor["last_created_at"]).timestamp(), 6),
-      last=cursor[cursor_id_key],
-    )
-  sql = (
-    f"SELECT {columns} FROM {source} WHERE "
-    + " AND ".join(where)
-    + f" ORDER BY {time_column} DESC,{id_column} DESC LIMIT :limit"
-  )
-  rows = db.execute(sql, args).fetchall()
-  more = None
-  if len(rows) == args["limit"]:
-    rows.pop()
-    last = rows[-1]
-    timestamp = round(last.created_at if sessions else last.time, 6)
-    more = {
-      cursor_id_key: last.session_id if sessions else last.uri,
-      "last_created_at": datetime.datetime.fromtimestamp(timestamp, datetime.UTC).isoformat(),
-    }
-  documents = [session_doc(r) for r in rows] if sessions else [checkpoint_doc(r, args["now"]) for r in rows]
-  return {kind: documents, "next_cursor": more}
+  if cursor := request.get("cursor"):
+    params["before"] = round(datetime.datetime.fromisoformat(cursor["last_created_at"]).timestamp(), 6)
+    params["last_id"] = cursor[cursor_key]
+    sql += " AND (page_time, page_id) < (:before, :last_id)"
+
+  limit = max(1, int(request.get("limit") or 50))
+  params["count"] = limit + 1
+  rows = db.execute(sql + " ORDER BY page_time DESC, page_id DESC LIMIT :count", params).fetchall()
+  if len(rows) <= limit:
+    return rows, None
+  rows.pop()
+  last = rows[-1]
+  return rows, {
+    "last_created_at": datetime.datetime.fromtimestamp(last.page_time, datetime.UTC).isoformat(),
+    cursor_key: last.page_id,
+  }
+
+
+def search_sessions(db, request):
+  sql = "SELECT s.*, micros(s.created) AS page_time, s.id AS page_id FROM sessions s WHERE 1"
+  params = {}
+  if metadata := request.get("user_metadata"):
+    sql += " AND session_matches(s.user_meta, s.meta, :metadata)"
+    params["metadata"] = msgspec.json.encode(metadata)
+  active = {"active": 1, "client_finished": 0}
+  statuses = [active.get(str(s.get("type"))) for s in request.get("statuses") or () if isinstance(s, dict)]
+  filters = {
+    "s.id": request.get("session_id") or None,
+    "s.display_name": request.get("display_name"),
+    "s.project_id": request.get("project_ids"),
+    "(s.active = 1)": statuses,
+  }
+  now = time.time()
+  with read_snapshot(db):
+    rows, cursor = search_page(db, sql, params, filters, request, "last_session_id")
+    return {"sessions": [session_doc(db, row, now) for row in rows], "next_cursor": cursor}
+
+
+def search_checkpoints(db, request):
+  sql = "SELECT c.*, micros(c.time) AS page_time, c.uri AS page_id FROM checkpoints c"
+  filters = {"c.kind": request.get("checkpoint_type") or None, "c.base_model": request.get("base_models")}
+  projects, metadata = request.get("project_ids"), request.get("user_metadata")
+  if (projects is not None and projects != []) or metadata:
+    sql += " LEFT JOIN training_runs r ON r.id=c.run_id LEFT JOIN sessions s ON s.id=r.session_id"
+    filters["coalesce(nullif(c.project_id,''),s.project_id,'default')"] = projects
+  sql += f" WHERE {VISIBLE_CHECKPOINT}"
+  now = time.time()
+  params = {"now": now}
+  if metadata:
+    # SQLite computes the matching session IDs once, on the first checkpoint that inherits metadata.
+    sql += """ AND coalesce(
+      checkpoint_matches(c.meta, :metadata, s.id IS NOT NULL),
+      s.id IN (SELECT id FROM sessions WHERE session_matches(user_meta, meta, :metadata))
+    )"""
+    params["metadata"] = msgspec.json.encode(metadata)
+  rows, cursor = search_page(db, sql, params, filters, request, "last_checkpoint_uuid")
+  return {"checkpoints": [checkpoint_doc(row, now) for row in rows], "next_cursor": cursor}

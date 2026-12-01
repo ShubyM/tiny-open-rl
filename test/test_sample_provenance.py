@@ -26,6 +26,18 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       db.record_stability({"large": b"xxxxxx"}, now + 60, 5)
       self.assertEqual(db.read_stability({"b", "c", "large"}, now), {"large": b"xxxxxx"})
 
+  async def test_queued_training_command_keeps_its_stability_blob_after_expiry(self):
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    controller.create_run(Run("train", "base", 0))
+    expires = time.time() + 60
+    controller.db.record_stability({"tokens": ("blob", 0, 8), "legacy": b"inline"}, expires, 1024)
+    req = controller.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={"tokens", "legacy"})
+    with patch("time.time", return_value=expires + 1):
+      self.assertEqual(controller.live_versions(), ["blob"])
+      self.assertTrue(controller.cancel_request(req))
+      self.assertEqual(controller.live_versions(), [])
+
   async def test_sampler_slices_share_a_single_fetch_and_mix_with_legacy_inline_records(self):
     with tempfile.TemporaryDirectory() as folder:
       store = Store(folder)

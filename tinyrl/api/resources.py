@@ -184,10 +184,13 @@ def install_resources(api: FastAPI, controller, *, store=None):
   async def all_checkpoints(limit: int = 100, offset: int = 0):
     return queries.checkpoints(db, limit=limit, offset=offset)
 
-  @api.post("/api/v1/sessions/search")
-  @api.post("/api/v1/checkpoints/search")
-  async def search(request: Request, req: dict[str, Any] = Body({})):
-    return queries.search(db, request.url.path.rsplit("/", 2)[-2], req)
+  @api.post("/api/v1/checkpoints/search", name="search")
+  async def search_checkpoints(req: dict[str, Any] = Body({})):
+    return queries.search_checkpoints(db, req)
+
+  @api.post("/api/v1/sessions/search", name="search")
+  async def search_sessions(req: dict[str, Any] = Body({})):
+    return queries.search_sessions(db, req)
 
   @api.post("/api/v1/copy_weights")
   async def copy_weights(req: dict[str, Any] = Body()):
