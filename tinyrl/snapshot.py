@@ -1,4 +1,4 @@
-"""Snapshots of an asleep vLLM server, so a sampler starts in seconds instead of booting vLLM. The first start of a configuration boots vLLM, puts it to sleep at level 2 (weights and KV cache dropped), and saves its processes with CRIU and cuda-checkpoint. Later starts restore that image onto their own GPU, in their own pid, network and mount namespaces, and reload the weights."""
+"""CRIU + cuda-checkpoint snapshots for asleep vLLM servers in isolated pid/net/mount namespaces."""
 
 from __future__ import annotations
 
@@ -19,20 +19,16 @@ import sys
 import time
 import uuid
 
-from tinyrl.control.process import launch, reap, target_pid
+from tinyrl.process import launch, reap, target_pid
 
-RUN = "/run/tinyrl-vllm"  # each server's socket and log, private to every restored copy
-# CRIU can't save an io_uring, and uvloop's bundled libuv opens one for every loop: run vLLM's server on asyncio instead
+RUN = "/run/tinyrl-vllm"
 SITECUSTOMIZE = "import asyncio, uvloop\nuvloop.run, uvloop.new_event_loop, uvloop.install = asyncio.run, asyncio.new_event_loop, lambda: None\n"
-ENV = {"VLLM_HOST_IP": "127.0.0.1", "GLOO_SOCKET_IFNAME": "lo"}  # a restored copy has only loopback
-# --shell-job: permit a server's process group to be restored into its namespaces
+ENV = {"VLLM_HOST_IP": "127.0.0.1", "GLOO_SOCKET_IFNAME": "lo"}
 CRIU = ["--shell-job", "--file-locks", "--link-remap", "--tcp-established", "-W", "/tmp", "-v1"]
-# a restored copy's own pids, network and mounts, all ended by a kill of unshare
 UNSHARE = ["unshare", "--kill-child", "--pid", "--net", "--mount", "--mount-proc", "--propagation", "private"]
 
 
 def site() -> str:
-  """A folder to put first on a vLLM server's PYTHONPATH."""
   os.makedirs(f"{RUN}/site", exist_ok=True)
   with open(f"{RUN}/site/sitecustomize.py", "w") as f:
     f.write(SITECUSTOMIZE)
@@ -40,39 +36,32 @@ def site() -> str:
 
 
 def run(*args: str, log: str = "") -> None:
-  """Run a command; a failure carries the end of its log, which is where CRIU writes its errors."""
   if subprocess.run(args, stdout=subprocess.DEVNULL).returncode:
-    tail = open(log, errors="replace").readlines()[-6:] if os.path.exists(log) else []
+    tail = []
+    if log and os.path.exists(log):
+      with open(log, errors="replace") as f:
+        tail = f.readlines()[-6:]
     raise RuntimeError(f"{args[0]} {args[1]} failed: {''.join(tail).strip()}")
 
 
 @functools.cache
 def gpus() -> tuple[str, ...]:
-  out = subprocess.run(
-    ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"], check=True, capture_output=True, text=True
-  )
-  return tuple(out.stdout.split())
+  cmd = ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"]
+  return tuple(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.split())
 
 
 def gpu(visible: str) -> str:
-  """The engine's GPU, passed from its CUDA_VISIBLE_DEVICES as an index or a UUID."""
   return visible if visible.startswith("GPU-") else gpus()[int(visible)]
 
 
 def key(args: list[str], visible: str) -> str:
-  """What a snapshot depends on: the server's command line, vLLM's version, the driver and the GPU model."""
-  smi = subprocess.run(
-    ["nvidia-smi", "--query-gpu=driver_version,name", "--format=csv,noheader", "-i", visible],
-    capture_output=True,
-    text=True,
-  )
-  return hashlib.sha256(
-    json.dumps([args, importlib.metadata.version("vllm"), smi.stdout.strip()]).encode()
-  ).hexdigest()[:16]
+  cmd = ["nvidia-smi", "--query-gpu=driver_version,name", "--format=csv,noheader", "-i", visible]
+  smi = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
+  raw = json.dumps([args, importlib.metadata.version("vllm"), smi]).encode()
+  return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def cuda_pids(pid: int) -> list[int]:
-  """The process and its descendants that hold a GPU."""
   tree, i = [pid], 0
   while i < len(tree):
     with open(f"/proc/{tree[i]}/task/{tree[i]}/children") as f:
@@ -105,17 +94,14 @@ def check_cuda(lib: ctypes.CDLL, name: str, code: int) -> None:
 
 
 def open_cuda() -> ctypes.CDLL:
-  """Initialize libcuda once per dump/restore instead of paying multi-second `cuInit` per subprocess."""
   lib = ctypes.CDLL("libcuda.so.1")
   lib.cuInit.argtypes, lib.cuInit.restype = [ctypes.c_uint], ctypes.c_int
-  lib.cuGetErrorString.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
-  lib.cuGetErrorString.restype = ctypes.c_int
-  for fn in (
-    lib.cuCheckpointProcessLock,
-    lib.cuCheckpointProcessCheckpoint,
-    lib.cuCheckpointProcessRestore,
-    lib.cuCheckpointProcessUnlock,
-  ):
+  lib.cuGetErrorString.argtypes, lib.cuGetErrorString.restype = (
+    [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)],
+    ctypes.c_int,
+  )
+  for name in ("Lock", "Checkpoint", "Restore", "Unlock"):
+    fn = getattr(lib, f"cuCheckpointProcess{name}")
     fn.argtypes, fn.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_int
   check_cuda(lib, "cuInit", lib.cuInit(0))
   return lib
@@ -126,48 +112,39 @@ def uuid_bytes(gpu_uuid: str) -> tuple[int, ...]:
 
 
 def lock_and_checkpoint(pids: list[int]) -> None:
-  lib = open_cuda()
-  lock_args = LockArgs(timeout_ms=10_000)
-  for p in pids:
-    check_cuda(lib, "cuCheckpointProcessLock", lib.cuCheckpointProcessLock(p, ctypes.byref(lock_args)))
-  for p in pids:
-    check_cuda(lib, "cuCheckpointProcessCheckpoint", lib.cuCheckpointProcessCheckpoint(p, None))
+  lib, lock_args = open_cuda(), LockArgs(timeout_ms=10_000)
+  for step, arg in (("Lock", ctypes.byref(lock_args)), ("Checkpoint", None)):
+    for p in pids:
+      check_cuda(lib, f"cuCheckpointProcess{step}", getattr(lib, f"cuCheckpointProcess{step}")(p, arg))
 
 
 def save(pid: int, folder: str, name: str, visible: str) -> None:
-  """Save the asleep server whose root process is `pid`, and whose socket and log are `name`.sock and `name`.log, to `folder`. This ends the server."""
-  pids = cuda_pids(pid)
-  if pids:
-    res = subprocess.run(
-      [sys.executable, "-m", __name__, "--lock-checkpoint", *map(str, pids)], capture_output=True, text=True
-    )
-    if res.returncode:
+  if pids := cuda_pids(pid):
+    cmd = [sys.executable, "-m", __name__, "--lock-checkpoint", *map(str, pids)]
+    if (res := subprocess.run(cmd, capture_output=True, text=True)).returncode:
       raise RuntimeError(f"cuda checkpoint failed: {(res.stderr or res.stdout).strip()}")
   tmp = f"{folder}.{pid}"
   try:
     os.makedirs(f"{tmp}/keep")
     log = f"/tmp/criu-dump-{pid}.log"
-    # One dump at a time, through publication: remap files and concurrent saves of the same configuration cannot collide.
     with open(f"{os.path.dirname(folder)}/.lock", "w") as lock:
       fcntl.flock(lock, fcntl.LOCK_EX)
       before = set(glob.glob("/dev/shm/link_remap.*"))
       run("criu", "dump", "-t", str(pid), "-D", tmp, *CRIU, "--log-file", log, log=log)
-      # files the image refers to that a restore consumes or checks: vLLM's unlinked semaphores, which CRIU links back as link_remap.N (moved, since the next dump reuses those names), and the server's log
       for f in set(glob.glob("/dev/shm/link_remap.*")) - before:
         shutil.move(f, f"{tmp}/keep/")
       shutil.copy2(f"{name}.log", f"{tmp}/keep/")
       for f in glob.glob(f"{tmp}/pages-*.img"):
-        run("fallocate", "--dig-holes", f)  # about a third of the image is zero pages
+        run("fallocate", "--dig-holes", f)
       with open(f"{tmp}/meta.json", "w") as f:
         json.dump({"pids": pids, "gpu": gpu(visible), "sock": f"{os.path.basename(name)}.sock"}, f)
-      if not os.path.isdir(folder):  # another sampler on this node may have saved the same configuration first
+      if not os.path.isdir(folder):
         os.rename(tmp, folder)
   finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def restore(folder: str, visible: str, env: dict[str, str]) -> tuple[subprocess.Popen, str]:
-  """Restore onto the engine's GPU. The node owns the namespace process even while waiting for it to start."""
   all_gpus = await asyncio.to_thread(gpus)
   target = visible if visible.startswith("GPU-") else all_gpus[int(visible)]
   cmd = [*UNSHARE, sys.executable, "-m", __name__, folder, target, *all_gpus]
@@ -179,7 +156,8 @@ async def restore(folder: str, visible: str, env: dict[str, str]) -> tuple[subpr
     with open(f"/proc/{root}/task/{root}/children") as f:
       init = int(f.read().split()[0])
     with open(f"{folder}/meta.json") as f:
-      return ns, f"/proc/{init}/root{RUN}/{json.load(f)['sock']}"
+      sock = json.load(f)["sock"]
+    return ns, f"/proc/{init}/root{RUN}/{sock}"
   except BaseException:
     reap(ns)
     await asyncio.to_thread(ns.wait)
@@ -189,9 +167,7 @@ async def restore(folder: str, visible: str, env: dict[str, str]) -> tuple[subpr
 
 
 def restore_here(folder: str, target: str, all_gpus: tuple[str, ...]) -> None:
-  """Runs as the init of fresh namespaces: give the copy its own loopback and private /tmp, /dev/shm and RUN, restore, move it onto `target`, then reap."""
   run("ip", "link", "set", "lo", "up")
-  # private /tmp and /dev/shm, so copies don't collide on the files the snapshot recreates there, with the node's folders bound back in: the snapshot, checkpoints and models live there
   for d in ("/tmp", "/dev/shm"):
     os.makedirs(f"/mnt/tinyrl{d}", exist_ok=True)
     run("mount", "--bind", d, f"/mnt/tinyrl{d}")
@@ -212,20 +188,15 @@ def restore_here(folder: str, target: str, all_gpus: tuple[str, ...]) -> None:
     shutil.copy2(f, "/dev/shm" if os.path.basename(f).startswith("link_remap.") else RUN)
   with open(f"{folder}/meta.json") as f:
     meta = json.load(f)
-  # Overlap multi-second cuInit (UVM registration across all GPUs) with CRIU page restore, after /tmp and /dev/shm mounts are settled.
-  pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-  try:
-    cuda_fut = pool.submit(open_cuda)
-    log = "/tmp/criu-restore.log"
+  with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+    cuda_fut, log = pool.submit(open_cuda), "/tmp/criu-restore.log"
     run("criu", "restore", "-D", folder, *CRIU, "--tcp-close", "-d", "--log-file", log, log=log)
     lib = cuda_fut.result()
-  finally:
-    pool.shutdown(wait=False)
   swap = {meta["gpu"]: target, target: meta["gpu"]}
   pairs = (GpuPair * len(all_gpus))(*(GpuPair(uuid_bytes(u), uuid_bytes(swap.get(u, u))) for u in all_gpus))
-  restore_args = RestoreArgs(pairs=ctypes.cast(pairs, ctypes.POINTER(GpuPair)), count=len(all_gpus))
+  args = RestoreArgs(pairs=ctypes.cast(pairs, ctypes.POINTER(GpuPair)), count=len(all_gpus))
   for p in meta["pids"]:
-    check_cuda(lib, "cuCheckpointProcessRestore", lib.cuCheckpointProcessRestore(p, ctypes.byref(restore_args)))
+    check_cuda(lib, "cuCheckpointProcessRestore", lib.cuCheckpointProcessRestore(p, ctypes.byref(args)))
     check_cuda(lib, "cuCheckpointProcessUnlock", lib.cuCheckpointProcessUnlock(p, None))
   print("restored", flush=True)
   while True:
@@ -239,4 +210,4 @@ if __name__ == "__main__":
   if sys.argv[1:2] == ["--lock-checkpoint"]:
     lock_and_checkpoint([int(p) for p in sys.argv[2:]])
   else:
-    restore_here(sys.argv[1], sys.argv[2], tuple(sys.argv[3:]) or gpus())
+    restore_here(sys.argv[1], sys.argv[2], tuple(sys.argv[3:]))

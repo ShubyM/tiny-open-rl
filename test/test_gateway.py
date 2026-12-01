@@ -11,10 +11,10 @@ import httpx
 import msgspec
 
 from test.helpers import BusTest, serve_control
-from tinyrl.api import gateway
-from tinyrl.control import estimator
-from tinyrl.control.node_daemon import ControlClient
-from tinyrl.types import ControlMsg, NodeMsg, Op, Role, Run
+from tinyrl import control as estimator
+from tinyrl import gateway
+from tinyrl.node import ControlClient
+from tinyrl.types import NodePlan, NodeSnapshot, Op, Run
 
 
 class TestGatewayDedupe(BusTest):
@@ -35,7 +35,7 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(r2.status_code, 200)
     self.assertEqual(r1.json()["model_id"], r2.json()["model_id"])
 
-    runs = {r for r, rs in self.bus.runs.items() if rs.live}
+    runs = {tr.run.id for tr in self.bus.list_training_runs() if tr.live}
     self.assertEqual(len(runs), 1)
 
   async def test_b2_save_weights_for_sampler_dedupes(self):
@@ -51,8 +51,7 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(s2.status_code, 200)
     self.assertEqual(s1.json()["request_id"], s2.json()["request_id"])
 
-    runs = {r for r, rs in self.bus.runs.items() if rs.live}
-    samplers = [r for r in runs if r.startswith("samp-")]
+    samplers = [r for r, ep in self.bus.samples.endpoints.items() if ep.live and r.startswith("samp-")]
     self.assertEqual(len(samplers), 1)
 
   async def test_rejects_invalid_gpus(self):
@@ -71,27 +70,27 @@ class TestGatewayDedupe(BusTest):
       self.bus.delete_run("r1")
       return await orig_to_thread(fn, *args, **kwargs)
 
-    with patch("tinyrl.api.gateway.asyncio.to_thread", side_effect=delete_during_estimate):
+    with patch("tinyrl.gateway.asyncio.to_thread", side_effect=delete_during_estimate):
       res = await self.http.post(
         "/api/v1/save_weights_for_sampler", json={"model_id": "r1", "sampling_session_seq_id": 0}
       )
     self.assertEqual(res.status_code, 404)
-    self.assertEqual([r for r, s in self.bus.runs.items() if s.run.role == Role.SAMPLER], [])
+    self.assertEqual(list(self.bus.samples.endpoints), [])
 
   async def test_reconnect_same_boot_id_supersedes_stale_ws_pusher(self):
     runner, url = await serve_control(self.bus, host="127.0.0.1", port=0)
     client = ControlClient(url)
     try:
       async with client.connect() as ws1:
-        await ws1.send_bytes(msgspec.msgpack.encode(NodeMsg("hello", "n1", "b1", gpus=1)))
-        msgspec.msgpack.decode(await ws1.receive_bytes(), type=ControlMsg)
+        await ws1.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
+        msgspec.msgpack.decode(await ws1.receive_bytes(), type=NodePlan)
         async with client.connect() as ws2:
-          await ws2.send_bytes(msgspec.msgpack.encode(NodeMsg("hello", "n1", "b1", gpus=1)))
-          msgspec.msgpack.decode(await ws2.receive_bytes(), type=ControlMsg)
+          await ws2.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
+          msgspec.msgpack.decode(await ws2.receive_bytes(), type=NodePlan)
           self.bus.create_run(Run("r1", "base", 4))
           self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
-          pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=ControlMsg)
-          self.assertEqual([t.cmd.run for t in pushed.tasks], ["r1"])
+          pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
+          self.assertEqual([t.cmd.run for t in pushed.train], ["r1"])
     finally:
       await runner.cleanup()
 
@@ -115,16 +114,16 @@ class TestGatewayDedupe(BusTest):
     try:
       with patch.object(WebSocket, "send_bytes", slow_first_send):
         async with client.connect() as ws1, client.connect() as ws2:
-          await ws1.send_bytes(msgspec.msgpack.encode(NodeMsg("hello", "n1", "b1", gpus=1)))
+          await ws1.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
           await asyncio.wait_for(paused.wait(), 2.0)
-          await ws2.send_bytes(msgspec.msgpack.encode(NodeMsg("hello", "n1", "b1", gpus=1)))
-          msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=ControlMsg)
+          await ws2.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
+          msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
           release.set()
           await asyncio.sleep(0.05)
           self.bus.create_run(Run("r1", "base", 4))
           self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
-          pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=ControlMsg)
-          self.assertEqual([t.cmd.run for t in pushed.tasks], ["r1"])
+          pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
+          self.assertEqual([t.cmd.run for t in pushed.train], ["r1"])
     finally:
       await runner.cleanup()
 
@@ -145,7 +144,7 @@ class TestEstimator(unittest.TestCase):
     self.assertEqual(vllm_gpus, 1)
     self.assertGreater(vllm_bytes, 16_000_000_000)
 
-    check = "import sys, tinyrl.api.gateway, tinyrl.control.node_daemon; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
+    check = "import sys, tinyrl.gateway, tinyrl.node; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
     res = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True)
     self.assertEqual(res.returncode, 0, res.stderr)
 

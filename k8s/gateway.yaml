@@ -13,8 +13,9 @@ spec:
     spec:
       containers:
       - name: gateway
+        # Can also use the slim CPU image built with `docker build --target gateway .`
         image: tinyrl
-        command: ["python3", "-m", "tinyrl.api.gateway"]
+        command: ["python3", "-m", "tinyrl.gateway"]
         envFrom:
         - configMapRef: {name: tinyrl}
         env:

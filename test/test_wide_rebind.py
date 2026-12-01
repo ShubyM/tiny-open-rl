@@ -9,8 +9,8 @@ import torch
 from test.execution import TestNode
 from test.helpers import BusTest, new_id
 from test.test_api import proto_body
-from tinyrl.control.policy import Worker, plan_gpus
-from tinyrl.storage.store import Store
+from tinyrl.policy import Worker, plan_gpus
+from tinyrl.store import Store
 from tinyrl.types import Op, Run
 
 

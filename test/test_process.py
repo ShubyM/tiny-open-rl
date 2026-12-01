@@ -12,11 +12,11 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from tinyrl.control.process import Process, launch, reap, target_pid
+from tinyrl.process import Process, launch, reap, target_pid
 
 SERVER = """
 import os, sys, time
-from tinyrl.control.process import serve
+from tinyrl.process import serve
 
 def handle(method, *args):
   if method == 'echo': return args
@@ -153,7 +153,7 @@ import os, time
 if {delayed!r}:
   print('rank',os.getpid(),flush=True)
   time.sleep(0.3)
-from tinyrl.control.process import die_with_parent
+from tinyrl.process import die_with_parent
 die_with_parent()
 if not {delayed!r}: print('rank',os.getpid(),flush=True)
 time.sleep(60)
@@ -166,7 +166,7 @@ time.sleep(60)
 """
         owner_code = f"""
 import os, sys, time
-from tinyrl.control.process import launch
+from tinyrl.process import launch
 proc = launch([sys.executable,'-c',{target_code!r}], dict(os.environ), checkpointable={checkpointable!r})
 print('owner',proc.pid,flush=True)
 time.sleep(60)

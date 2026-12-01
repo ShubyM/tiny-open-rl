@@ -10,15 +10,14 @@ import numpy as np
 
 from test.execution import TestNode
 from test.helpers import BusTest, FakeEngine, tiny
-from tinyrl.api import wire
-from tinyrl.api.gateway import app
-from tinyrl.api.proto import tinker_public_pb2 as pb
-from tinyrl.control.accounting import Charge, Wave
-from tinyrl.control.controller import Controller
-from tinyrl.control.db import DB
-from tinyrl.storage.store import Store
-from tinyrl.types import Cmd, NodeMsg, Op, Role, Run, TaskKind
-from tinyrl.workers.sampler import Out, Sampler, Seq, encode
+from tinyrl import wire
+from tinyrl.control import Controller
+from tinyrl.db import DB
+from tinyrl.gateway import app
+from tinyrl.proto import tinker_public_pb2 as pb
+from tinyrl.sampler import Out, Sampler, Seq, encode
+from tinyrl.store import Store
+from tinyrl.types import Charge, Cmd, NodeSnapshot, Op, Role, Run, Wave
 
 JOB = {
   "prompt": [1, 2, 3],
@@ -294,7 +293,7 @@ class TestSampler(BusTest):
 
     node = self.node(Store(tempfile.mkdtemp()), gpus=1, engine=Recording)
     with (
-      mock.patch("tinyrl.control.policy.QUANTUM_MS", 15),
+      mock.patch("tinyrl.policy.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 1),
     ):
       first = self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode(), cost=10)
@@ -339,7 +338,8 @@ class TestSampler(BusTest):
         order.append(job["prompt"][0])
         return await super().sample(job, name)
 
-    self.bus.service["bob"] = 1000.0
+    with self.bus.db:
+      self.bus.db.add_service("bob", 1000.0)
     req_low = self.bus.submit_command("low", Op.SAMPLE, json.dumps(JOB | {"prompt": [1]}).encode())
     req_high = self.bus.submit_command("high", Op.SAMPLE, json.dumps(JOB | {"prompt": [2]}).encode())
     node = self.node(gpus=1, engine=OrderEngine)
@@ -416,10 +416,10 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     worker.running = mock.AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
 
-    [t1] = [t for t in ctrl.handle(NodeMsg("hello", "a", "b1", gpus=1)).tasks if t.kind == TaskKind.SAMPLE]
+    [t1] = ctrl.sync(NodeSnapshot("a", "b1", gpus=1)).sample
     early = await worker.execute(t1.cmd)
     ctrl.expire_node("a", "b1")
-    [t2] = [t for t in ctrl.handle(NodeMsg("hello", "b", "b2", gpus=1)).tasks if t.kind == TaskKind.SAMPLE]
+    [t2] = ctrl.sync(NodeSnapshot("b", "b2", gpus=1)).sample
     winner = await worker.execute(t2.cmd)
     self.assertTrue(ctrl.finish_sample(rid, (t2.worker, "b", "b2"), winner, None, t2.attempt))
     self.assertFalse(ctrl.finish_sample(rid, (t1.worker, "a", "b1"), early, None, t1.attempt))
@@ -431,7 +431,7 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     sid = f"{rid}:0"
     ctrl.create_run(Run("train", "base", 8))
     req = ctrl.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ref, off, ln = ctrl.hydrate_cmd(req).stability[sid]
+    ref, off, ln = ctrl.db.hydrate_command(req).cmd.stability[sid]
     ids, _ = wire.unpack_stability(store.get_blob(ref)[off : off + ln])
     self.assertEqual(ids.tolist(), [[2]])
 

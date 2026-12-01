@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
+import msgspec
 import torch
 
 from test.execution import InlineProcess, TestNode
@@ -15,12 +16,10 @@ from test.helpers import BusTest, FakeEngine, new_id, tiny
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
-from tinyrl.api.proto import tinker_public_pb2 as pb
-from tinyrl.control import policy
-from tinyrl.control.accounting import Charge
-from tinyrl.control.controller import Controller
-from tinyrl.control.node_daemon import NodeDaemon, WorkerHandle
-from tinyrl.control.policy import (
+from tinyrl import pager, policy
+from tinyrl.control import Controller
+from tinyrl.node import NodeDaemon, WorkerHandle
+from tinyrl.policy import (
   QUANTUM_MS,
   REBALANCE_MS,
   Demand,
@@ -40,22 +39,26 @@ from tinyrl.control.policy import (
   update_lag,
   waterfill,
 )
-from tinyrl.storage.store import Store
+from tinyrl.proto import tinker_public_pb2 as pb
+from tinyrl.store import Store
+from tinyrl.trainer import Model
 from tinyrl.types import (
   MAX_SEQS,
+  Charge,
   Cmd,
-  Done,
   Effect,
-  NodeMsg,
+  NodePlan,
+  NodeSnapshot,
   Op,
   Reply,
   Role,
   Run,
-  TaskKind,
-  WorkerInfo,
+  RunStatus,
+  SavedSnap,
+  TrainDone,
   WorkerSpec,
+  WorkerView,
 )
-from tinyrl.workers.model import Model
 
 GIB = 2**30
 
@@ -64,26 +67,26 @@ class FleetSim:
   """Drives the real `Controller.schedule()` loop with instant fake nodes to test fleet paging deterministically."""
 
   def __init__(self):
-    from tinyrl.control.controller import Controller
-
     self.ctrl = Controller(":memory:")
     self.boots: dict[str, str] = {}
-    self.pinned_owners: set[str] = set()
+    self.fake_workers: dict[str, dict[str, WorkerView]] = {}
 
   def close(self) -> None:
     self.ctrl.db.close()
 
   def node(self, name: str, gpus: int) -> None:
     bid = self.boots.setdefault(name, f"b-{name}")
+    self.fake_workers.setdefault(name, {})
     n = self.ctrl.nodes.get(name)
     if n is not None:
       n.gpus = gpus
       self.settle()
       return
-    self.ctrl.handle(NodeMsg("hello", name, bid, gpus=gpus))
+    self.ctrl.sync(NodeSnapshot(name, bid, gpus=gpus))
     self.settle()
 
   def lose(self, name: str) -> None:
+    self.fake_workers.pop(name, None)
     if bid := self.boots.pop(name, None):
       self.ctrl.expire_node(name, bid)
     self.settle()
@@ -103,18 +106,21 @@ class FleetSim:
     return ws[0] if ws else None
 
   def queue(self, run: str, n: int) -> None:
-    rs = self.ctrl.runs[run]
-    if rs.run.role == Role.TRAINER:
+    if (ep := self.ctrl.samples.endpoints.get(run)) is not None:
+      for it in ep.queue.values():
+        self.ctrl.samples.q_bytes -= len(it.cmd.body)
+      ep.queue.clear()
+      op = Op.SAMPLE
+    else:
       with self.ctrl.db:
         self.ctrl.db.execute("DELETE FROM commands WHERE run_id=?", (run,))
-    rs.queue.clear()
-    op = Op.SAMPLE if rs.run.role == Role.SAMPLER else Op.OPTIM_STEP
+      op = Op.OPTIM_STEP
     for _ in range(n):
       self.ctrl.submit_command(run, op, b"{}")
 
   def serve(self, run: str, gpu_ms: float) -> None:
-    acct = self.ctrl.account(run)
-    self.ctrl.service[acct] = self.ctrl.service.get(acct, 0.0) + gpu_ms
+    with self.ctrl.db:
+      self.ctrl.db.add_service(self.ctrl.account(run), gpu_ms)
     self.ctrl.advance_lag()
 
   def delete(self, run: str) -> None:
@@ -126,68 +132,119 @@ class FleetSim:
 
   def node_of(self, wid: str) -> str | None:
     for nid, n in self.ctrl.nodes.items():
-      if wid in n.workers and not n.workers[wid].stopping:
+      if wid in n.plan.workers and wid not in n.evicting:
         return nid
     return None
 
   def home(self, run: str) -> str | None:
-    rs = self.ctrl.runs.get(run)
-    if not rs or not rs.live:
+    tr = self.ctrl.db.get_run(run)
+    if not tr or not tr.live:
       return None
-    if rs.owner:
-      return rs.owner[0]
-    for _nid, n in sorted(self.ctrl.nodes.items()):
-      for t in n.tasks.values():
-        if t.kind == TaskKind.TRAIN and t.run_id == run:
-          return t.worker
-    return None
+    return tr.owner[0] if tr.owner else None
+
+  def live_runs(self) -> list[str]:
+    return [tr.run.id for tr in self.ctrl.db.list_runs(live_only=True)] + [
+      r for r, ep in self.ctrl.samples.endpoints.items() if ep.live
+    ]
+
+  def is_live(self, name: str) -> bool:
+    if (ep := self.ctrl.samples.endpoints.get(name)) is not None:
+      return ep.live
+    tr = self.ctrl.db.get_run(name)
+    return bool(tr and tr.live)
 
   def _step(self, run_one_create: str | None = None) -> None:
     for _ in range(12):
-      for n in self.ctrl.nodes.values():
-        for w in n.workers.values():
-          w.hold_until = w.idle_until = 0.0
+      for nid, n in self.ctrl.nodes.items():
+        for wid in n.workers.keys() | n.plan.workers.keys():
+          wt = pager.timing(nid, wid)
+          wt.hold_until = wt.idle_until = 0.0
       self.ctrl.lag_due = 0.0
       self.ctrl.schedule()
       progressed = False
       for nid, n in list(self.ctrl.nodes.items()):
-        dones: list[Done] = []
-        for tid, t in list(n.tasks.items()):
-          if t.kind in (TaskKind.SAVE, TaskKind.DROP, TaskKind.STOP, TaskKind.PARK):
-            if t.run_id in self.pinned_owners and t.kind in (TaskKind.SAVE, TaskKind.DROP):
-              continue
-            dones.append(Done(tid, saved=t.kind == TaskKind.SAVE, dead=t.kind == TaskKind.STOP))
-          elif t.kind == TaskKind.TRAIN and t.run_id == run_one_create and t.cmd and t.cmd.op == Op.CREATE_MODEL:
-            dones.append(
-              Done(tid, reply=Reply(True, "application/json", b"{}"), effect=Effect(loaded=True, mutated=True))
+        fw = self.fake_workers.setdefault(nid, {})
+        plan = self.ctrl._build_plan(n)
+        saved: list[SavedSnap] = []
+        train_done: list[TrainDone] = []
+        for wid, wv in list(fw.items()):
+          goal = plan.workers.get(wid)
+          if goal is None:
+            for r in wv.dirty:
+              saved.append(SavedSnap(wid, r, f"snap-{r}"))
+            fw.pop(wid, None)
+            progressed = True
+            continue
+          unwanted = sorted(wv.loaded.keys() - set(goal.keep_runs))
+          loaded, dirty = dict(wv.loaded), set(wv.dirty)
+          for r in unwanted:
+            if r in dirty:
+              saved.append(SavedSnap(wid, r, f"snap-{r}"))
+            loaded.pop(r, None)
+            dirty.discard(r)
+            progressed = True
+          if wv.gpus != goal.gpus or unwanted:
+            fw[wid] = replace(wv, gpus=goal.gpus, loaded=loaded, dirty=tuple(sorted(dirty)))
+            progressed = True
+        for call in plan.train:
+          wv = fw.get(call.worker) or WorkerView(
+            call.worker, call.spec, call.gpus, () if call.spec.movable else call.gpus
+          )
+          loaded = {**wv.loaded, call.cmd.run: False}
+          dirty = tuple(sorted(set(wv.dirty) | {call.cmd.run}))
+          fw[call.worker] = replace(wv, gpus=call.gpus, loaded=loaded, dirty=dirty)
+          if call.cmd.run == run_one_create and call.cmd.op == Op.CREATE_MODEL:
+            train_done.append(
+              TrainDone(
+                call.req_id,
+                call.worker,
+                True,
+                Reply(True, "application/json", b"{}"),
+                effect=Effect(loaded=True, mutated=True),
+              )
             )
-          elif t.kind == TaskKind.TRAIN and (rs := self.ctrl.runs.get(t.run_id or "")):
-            w = n.workers[t.worker]
-            w.started = True
-            if rs.owner is None:
-              w.loaded[t.run_id] = False
-              rs.owner = (t.worker, nid, n.boot_id)
-              progressed = True
-            elif any(
-              o.live and o.run.role == Role.TRAINER and o.owner is None and o.queue for o in self.ctrl.runs.values()
+            progressed = True
+          else:
+            tr = self.ctrl.db.get_run(call.cmd.run)
+            with self.ctrl.db:
+              self.ctrl.db.execute(
+                "UPDATE commands SET owner_wid=NULL, owner_node=NULL, owner_boot=NULL, claimed_at=0 WHERE id=?",
+                (call.req_id,),
+              )
+              if tr and tr.status != RunStatus.LIVE:
+                self.ctrl.db.update_run_state(
+                  call.cmd.run,
+                  status=RunStatus.LIVE,
+                  owner=(call.worker, nid, n.boot_id),
+                  snapshot=None,
+                  deleted_at=0.0,
+                  counters=tr.counters,
+                )
+            self.ctrl.fair_ms[call.cmd.run] = self.ctrl.fair_ms.get(call.cmd.run, 0.0) + 1.0
+            pager.timing(nid, call.worker).gpu_ms += 1.0
+            if any(
+              o.owner is None and self.ctrl.db.head_command(o.run.id) is not None
+              for o in self.ctrl.db.list_runs(live_only=True)
             ):
               progressed = True
-            rs.fair_ms = (rs.fair_ms or 0.0) + 1.0
-            w.gpu_ms += 1.0
-            if it := rs.queue.get(t.cmd.request_id):
-              it.owner = None
-            n.tasks.pop(tid, None)
-            n.new_tasks = [x for x in n.new_tasks if x.id != tid]
-          elif t.kind == TaskKind.SAMPLE:
-            w = n.workers[t.worker]
-            w.started = True
-            if it := self.ctrl.runs[t.cmd.run].queue.get(t.cmd.request_id):
-              it.owner = None
-            n.tasks.pop(tid, None)
-            n.new_tasks = [x for x in n.new_tasks if x.id != tid]
-            progressed = True
-        if dones:
-          self.ctrl.handle(NodeMsg("events", nid, n.boot_id, done=tuple(dones)))
+        for call in plan.sample:
+          wv = fw.get(call.worker) or WorkerView(
+            call.worker, call.spec, call.gpus, () if call.spec.movable else call.gpus
+          )
+          fw[call.worker] = replace(wv, gpus=call.gpus)
+          if it := self.ctrl.samples.endpoints[call.cmd.run].queue.get(call.req_id):
+            it.owner, it.gpus = None, ()
+        if saved or train_done or fw != n.workers:
+          self.ctrl.sync(
+            NodeSnapshot(
+              nid,
+              n.boot_id,
+              gpus=n.gpus,
+              workers=tuple(fw.values()),
+              train_done=tuple(train_done),
+              saved=tuple(saved),
+            )
+          )
           progressed = True
       if not progressed:
         break
@@ -214,16 +271,16 @@ def apply_gpus(
 
 def check_fleet_invariants(test: unittest.TestCase, f: FleetSim) -> None:
   for n in f.ctrl.nodes.values():
-    live = [w for w in n.workers.values() if not w.stopping]
-    test.assertLessEqual(sum(w.spec.gpus for w in live if w.spec.exclusive), n.gpus)
-    for w in live:
-      test.assertLessEqual(w.spec.gpus, n.gpus)
-  for _r, rs in f.ctrl.runs.items():
-    if rs.live and rs.owner:
-      wid, nid, _ = rs.owner
-      test.assertEqual(rs.run.role, Role.TRAINER)
+    live = list(n.plan.workers.values())
+    test.assertLessEqual(sum(g.spec.gpus for g in live if g.spec.exclusive), n.gpus)
+    for g in live:
+      test.assertLessEqual(g.spec.gpus, n.gpus)
+  for tr in f.ctrl.db.list_runs(live_only=True):
+    if tr.owner:
+      wid, nid, _ = tr.owner
+      test.assertEqual(tr.run.role, Role.TRAINER)
       test.assertIn(nid, f.ctrl.nodes)
-      test.assertIn(wid, f.ctrl.nodes[nid].workers)
+      test.assertIn(wid, f.ctrl.nodes[nid].workers.keys() | f.ctrl.nodes[nid].plan.workers.keys())
 
 
 def check_gpu_invariants(test: unittest.TestCase, keep: dict, workers: dict[str, Worker], total: int) -> None:
@@ -280,8 +337,19 @@ class TestCluster(unittest.TestCase):
     y = f.run("y", rank=4, exclusive=True)
     self.assertEqual(f.node_of(y), "b")
     # Fill remaining slot on `a` with an exclusive worker so `x`'s exclusive sampler must spill to `b`.
+    f.fake_workers["a"][y] = f.fake_workers["b"].pop(y)
     f.ctrl.nodes["a"].workers[y] = f.ctrl.nodes["b"].workers.pop(y)
-    f.ctrl.runs["y"].owner = (y, "a", f.boots["a"])
+    f.ctrl.nodes["a"].plan.workers[y] = f.ctrl.nodes["b"].plan.workers.pop(y)
+    tr_y = f.ctrl.db.get_run("y")
+    with f.ctrl.db:
+      f.ctrl.db.update_run_state(
+        "y",
+        status=tr_y.status,
+        owner=(y, "a", f.boots["a"]),
+        snapshot=tr_y.snapshot,
+        deleted_at=0.0,
+        counters=tr_y.counters,
+      )
     sampler = f.run("sample", role="sampler", train_run="x", exclusive=True)
     self.assertEqual(f.node_of(sampler), "b")
 
@@ -317,8 +385,11 @@ class TestCluster(unittest.TestCase):
     self.assertIsNotNone(p)
     self.assertEqual(f.node_of(p), "b")
     f.node("c", 2)
-    f.ctrl.runs["wide"].status = "saved"  # type: ignore[assignment]
-    f.ctrl.runs["wide"].snapshot = "snap"
+    tr_w = f.ctrl.db.get_run("wide")
+    with f.ctrl.db:
+      f.ctrl.db.update_run_state(
+        "wide", status=RunStatus.SAVED, owner=tr_w.owner, snapshot="snap", deleted_at=0.0, counters=tr_w.counters
+      )
     f.lose("b")
     p2 = f.home("wide")
     self.assertIsNotNone(p2)
@@ -512,7 +583,10 @@ class TestCluster(unittest.TestCase):
     x_node = f.node_of(x)
     other = "b" if x_node == "a" else "a"
     self.assertEqual((f.node_of(f.home("ra")), f.node_of(f.home("rb"))), (other, other))
-    f.ctrl.lag["ra"] = f.ctrl.lag["rb"] = 100 * REBALANCE_MS
+    svc, lg, sn, wt = f.ctrl.db.load_accounts()
+    lg["ra"] = lg["rb"] = 100 * REBALANCE_MS
+    with f.ctrl.db:
+      f.ctrl.db.save_accounts(svc, lg, sn, wt)
     f.settle()
     self.assertEqual((f.node_of(f.home("ra")), f.node_of(f.home("rb"))), (other, other))
     y = f.run("y", exclusive=True, backlog=1)
@@ -531,7 +605,7 @@ class TestCluster(unittest.TestCase):
             f.node(name, rng.choice([1, 2, 4]))
           elif roll < 0.23:
             f.lose(name)
-          elif roll < 0.65 and (name not in f.ctrl.runs or not f.ctrl.runs[name].live):
+          elif roll < 0.65 and not f.is_live(name):
             role = rng.choice(["trainer", "trainer", "sampler"])
             excl = rng.random() < 0.15 and role == "trainer"
             f.run(
@@ -544,13 +618,13 @@ class TestCluster(unittest.TestCase):
               backlog=rng.choice([0, 1, 2, 8]),
             )
           elif roll < 0.82:
-            live = [r for r, rs in f.ctrl.runs.items() if rs.live]
+            live = f.live_runs()
             if live:
               r = rng.choice(live)
               f.queue(r, rng.choice([0, 1, 8]))
               if rng.random() < 0.5:
                 f.serve(r, rng.choice([500.0, 2000.0, 25_000.0]))
-          elif name in f.ctrl.runs and f.ctrl.runs[name].live:
+          elif f.is_live(name):
             f.delete(name)
           f.settle()
           check_fleet_invariants(self, f)
@@ -973,26 +1047,26 @@ class TestMultiNodeExecution(BusTest):
     raise AssertionError(f"no live owner found for {run}")
 
   async def test_idle_maintain_writes_zero_sql_and_accounts_flush_only_when_dirty(self):
-    self.bus.handle(NodeMsg("hello", "n", "bn", gpus=1, workers=(WorkerInfo("w", WorkerSpec(Role.TRAINER, "tiny")),)))
+    self.bus.sync(NodeSnapshot("n", "bn", gpus=1, workers=(WorkerView("w", WorkerSpec(Role.TRAINER, "tiny")),)))
     self.bus.maintain()
-    flushes, orig = 0, self.bus.flush_sql
+    saves, orig = 0, self.bus.db.save_accounts
 
-    def count():
-      nonlocal flushes
-      flushes += 1
-      orig()
+    def count(*args):
+      nonlocal saves
+      saves += 1
+      orig(*args)
 
-    with mock.patch.object(self.bus, "flush_sql", count):
+    with mock.patch.object(self.bus.db, "save_accounts", count):
       self.bus.maintain()
       self.bus.maintain()
-      self.assertEqual(flushes, 0)
-      self.bus.service["acct"] = 5.0
+      self.assertEqual(saves, 0)
+      with self.bus.db:
+        self.bus.db.add_service("acct", 5.0)
       self.bus.maintain()  # records delta
-      self.bus.maintain()  # clears zero-demand entry
-      self.assertEqual(flushes, 2)
+      self.assertEqual(saves, 1)
       self.bus.maintain()  # steady-state idle: zero further SQL writes
       self.bus.maintain()
-      self.assertEqual(flushes, 2)
+      self.assertEqual(saves, 1)
 
   async def test_new_node_rebalances_mid_accumulation_with_exact_model_parameters(self):
     opt = json.dumps({"adam_params": {"learning_rate": 1e-2}}).encode()
@@ -1042,7 +1116,7 @@ class TestMultiNodeExecution(BusTest):
         return await super().sample(job, name)
 
     with (
-      mock.patch("tinyrl.control.policy.QUANTUM_MS", 15),
+      mock.patch("tinyrl.policy.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 2),
     ):
       await self.add_node("shared", gpus=1, engine=BusySampler)
@@ -1171,7 +1245,7 @@ class TestMultiNodeExecution(BusTest):
         self.assertEqual(len(pb.SampleResponse.FromString(reply.body).sequences), 1)
 
     self.assertEqual((self.bus.get_run(sid))["tokens"], total_cmds * 50)
-    svc_before = self.bus.service["team-s"]
+    svc_before = self.bus.db.load_accounts()[0]["team-s"]
     self.assertGreaterEqual(svc_before, total_cmds * 20.0)
 
     async def scaled_in() -> bool:
@@ -1185,7 +1259,7 @@ class TestMultiNodeExecution(BusTest):
     self.bus.nodes[active_node].until = 0.0
     self.assertTrue((await self.bus.wait_for_reply(req, 5)).ok)
     self.assertEqual((self.bus.get_run(sid))["tokens"], (total_cmds + 1) * 50)
-    self.assertGreater(self.bus.service["team-s"], svc_before)
+    self.assertGreater(self.bus.db.load_accounts()[0]["team-s"], svc_before)
 
   async def test_controller_enforces_gpu_exclusivity_oversized_rejection_and_single_writer(self):
     node_a = await self.add_node("node-a", gpus=1)
@@ -1229,11 +1303,11 @@ class TestMultiNodeExecution(BusTest):
     await self.create(a, account="alice")
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))
     pa = self.bus.snapshot_scheduling()["state"]["home"][a]
-    cw_a = self.bus.nodes["node-a"].workers[pa]
-    self.assertGreaterEqual(cw_a.hold_until, before)
-    cw_a.hold_until = expired = time.monotonic() - 1.0
+    wt_a = pager.timing("node-a", pa)
+    self.assertGreaterEqual(wt_a.hold_until, before)
+    wt_a.hold_until = expired = time.monotonic() - 1.0
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))
-    self.assertEqual(cw_a.hold_until, expired)
+    self.assertEqual(wt_a.hold_until, expired)
     await self.create(b, account="bob")
     t0 = time.monotonic()
     fa = [await self.submit(a, Op.FORWARD_BACKWARD, proto_body(a, 6)) for _ in range(2)]
@@ -1242,8 +1316,9 @@ class TestMultiNodeExecution(BusTest):
     self.assertLess(time.monotonic() - t0, 1.5)
     for req in fa:
       self.assertTrue((await self.bus.wait_for_reply(req, 5)).ok)
-    self.assertGreater(self.bus.service["alice"], 0.0)
-    self.assertGreater(self.bus.service["bob"], 0.0)
+    svc = self.bus.db.load_accounts()[0]
+    self.assertGreater(svc["alice"], 0.0)
+    self.assertGreater(svc["bob"], 0.0)
 
 
 class TestFleetGrants(unittest.TestCase):
@@ -1278,27 +1353,32 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     self.ctrl.create_run(Run("a", "base", 8, role=Role.SAMPLER))
     for _ in range(MAX_SEQS * 2):
       self.ctrl.submit_command("a", Op.SAMPLE, b"{}")
-    east = [t for t in self.ctrl.handle(NodeMsg("hello", "east", "boot", gpus=1)).tasks if t.kind == TaskKind.SAMPLE]
+    east = self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)).sample
     self.ctrl.create_run(Run("b", "base", 8, role=Role.SAMPLER))
     for _ in range(MAX_SEQS):
       self.ctrl.submit_command("b", Op.SAMPLE, b"{}")
-    west = [t for t in self.ctrl.handle(NodeMsg("hello", "west", "boot", gpus=1)).tasks if t.kind == TaskKind.SAMPLE]
+    west = self.ctrl.sync(NodeSnapshot("west", "boot", gpus=1)).sample
     for wave, run in ((east, "a"), (west, "b")):
       self.assertEqual(wave[0].gpus, (0,))
       self.assertEqual([t.cmd.run for t in wave], [run] * MAX_SEQS)
-    replay = [t for t in self.ctrl.handle(NodeMsg("hello", "east", "boot", gpus=1)).tasks if t.kind == TaskKind.SAMPLE]
+    replay = self.ctrl.sync(NodeSnapshot("east", "boot", gpus=1)).sample
     self.assertEqual(replay, east)
 
   async def test_cold_start_while_peers_are_idle_does_not_delay_the_next_burst(self):
     for run in ("cold", "warm"):
       self.ctrl.create_run(Run(run, "base", 8, account="team"))
-    self.ctrl.handle(NodeMsg("hello", "node", "boot", gpus=1))
+    self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1))
     ok = Reply(True, "application/json", b"{}")
 
     def serve(ms):
-      [t] = [t for t in self.ctrl.nodes["node"].tasks.values() if t.kind == TaskKind.TRAIN]
-      self.ctrl.handle(
-        NodeMsg("events", "node", "boot", done=(Done(t.id, True, ok, Charge(gpu_ms=ms), Effect(True, True)),))
+      [t] = self.ctrl._build_plan(self.ctrl.nodes["node"]).train
+      self.ctrl.sync(
+        NodeSnapshot(
+          "node",
+          "boot",
+          gpus=1,
+          train_done=(TrainDone(t.req_id, t.worker, True, ok, Charge(gpu_ms=ms), Effect(True, True)),),
+        )
       )
       return t.cmd.run
 
@@ -1308,7 +1388,7 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
       for _ in range(5):
         self.ctrl.submit_command(run, Op.OPTIM_STEP, b"{}")
     self.assertEqual([serve(1) for _ in range(4)], ["cold", "warm", "cold", "warm"])
-    self.assertEqual(self.ctrl.service["team"], 60_004)
+    self.assertEqual(self.ctrl.db.load_accounts()[0]["team"], 60_004)
 
   async def test_two_gpu_node_reconsiders_account_priority_after_its_first_grant(self):
     self.ctrl.create_run(Run("first", "model1", 0, account="B"))
@@ -1316,22 +1396,26 @@ class TestNodeGrants(unittest.IsolatedAsyncioTestCase):
     self.ctrl.create_run(Run("third", "model3", 0, account="A"))
     for run in ("first", "second", "third"):
       self.ctrl.submit_command(run, Op.CREATE_MODEL, b"{}")
-    tasks = [t for t in self.ctrl.handle(NodeMsg("hello", "node", "boot", gpus=2)).tasks if t.kind == TaskKind.TRAIN]
+    tasks = self.ctrl.sync(NodeSnapshot("node", "boot", gpus=2)).train
     self.assertEqual({t.gpus for t in tasks}, {(0,), (1,)})
     self.assertEqual({self.ctrl.account(t.cmd.run) for t in tasks}, {"A", "B"})
 
   async def test_busy_sampler_tops_up_for_its_account_and_drains_for_a_waiting_trainer(self):
     self.ctrl.create_run(Run("rollout", "base", 8, account="A", role=Role.SAMPLER))
     first = self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
-    [t1] = [t for t in self.ctrl.handle(NodeMsg("hello", "node", "boot", gpus=1)).tasks if t.kind == TaskKind.SAMPLE]
+    [t1] = self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1)).sample
     self.assertEqual(t1.cmd.request_id, first)
+    wv = WorkerView(t1.worker, t1.spec, (0,))
+    self.ctrl.sync(NodeSnapshot("node", "boot", gpus=1, workers=(wv,), active=(first,)))
     second = self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
-    [t2] = self.ctrl.nodes["node"].drain_push().tasks
+    raw = self.ctrl.poll_push("node", "boot")
+    [t2] = msgspec.msgpack.decode(raw, type=NodePlan).sample
     self.assertEqual(t2.cmd.request_id, second)
     self.ctrl.create_run(Run("train", "base", 8, account="B"))
     self.ctrl.submit_command("train", Op.OPTIM_STEP, b"{}")
     self.ctrl.submit_command("rollout", Op.SAMPLE, b"{}")
-    self.assertEqual(self.ctrl.nodes["node"].drain_push().tasks, ())
+    raw2 = self.ctrl.poll_push("node", "boot")
+    self.assertEqual(msgspec.msgpack.decode(raw2, type=NodePlan).sample if raw2 else (), (t2,))
 
 
 if __name__ == "__main__":

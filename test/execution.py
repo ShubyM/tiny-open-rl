@@ -3,11 +3,9 @@
 import asyncio
 
 from test.helpers import FakeEngine, tiny
-from tinyrl.control.controller import LiveWorker
-from tinyrl.control.node_daemon import NodeDaemon
-from tinyrl.types import Role
-from tinyrl.workers.model import Model
-from tinyrl.workers.trainer import Trainer
+from tinyrl.node import NodeDaemon
+from tinyrl.trainer import Model, Trainer
+from tinyrl.types import WorkerGoal
 
 
 class InlineProcess:
@@ -61,7 +59,8 @@ class TestNode(NodeDaemon):
 
   def tasks(self) -> list[asyncio.Task]:
     return [
-      *(tk for _, tk in self.active.values()),
+      *(tk for _, _, tk in self.active.values()),
+      *self.maint_tasks.values(),
       *self.staging.values(),
       *((self.sweep_task,) if self.sweep_task else ()),
     ]
@@ -72,21 +71,33 @@ class TestNode(NodeDaemon):
       await self.tick()
     ns = self.control.nodes[self.id]
     for r in runs:
-      rs = self.control.runs[r]
-      spec = rs.run.spec
-      if spec.role == Role.SAMPLER:
-        for wid in [k for k, w in list(ns.workers.items()) if k != proc and w.spec == spec]:
-          ns.workers.pop(wid, None)
-      ns.workers.setdefault(proc, LiveWorker(proc, spec))
-      if spec.role == Role.TRAINER and rs.owner is None:
-        rs.owner = (proc, self.id, self.boot_id)
+      if (ep := self.control.samples.endpoints.get(r)) is not None:
+        spec = ep.run.spec
+        for wid in [k for k, g in list(ns.plan.workers.items()) if k != proc and g.spec == spec]:
+          ns.plan.workers.pop(wid, None)
+        ns.plan.workers.setdefault(proc, WorkerGoal(spec))
+      else:
+        tr = self.control.db.get_run(r)
+        spec = tr.run.spec
+        ns.plan.workers.setdefault(proc, WorkerGoal(spec))
+        if tr.owner is None:
+          with self.control.db:
+            self.control.db.update_run_state(
+              r,
+              status=tr.status,
+              owner=(proc, self.id, self.boot_id),
+              snapshot=tr.snapshot,
+              deleted_at=tr.deleted_at,
+              counters=tr.counters,
+            )
     self.control.schedule()
     await self.tick()
     return self.workers.get(proc)
 
   def drop_local(self, proc: str):
-    if (ns := self.control.nodes.get(self.id)) and (w := ns.workers.get(proc)):
-      w.stopping = True
+    if ns := self.control.nodes.get(self.id):
+      self.control.evict_worker(ns, proc)
+      ns.evicting.add(proc)
     self.control.schedule()
     self.notify()
 

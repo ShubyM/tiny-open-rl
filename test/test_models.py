@@ -11,7 +11,7 @@ class TestModels(unittest.TestCase):
 import os
 from pathlib import Path
 import fsspec
-from tinyrl.storage.models import local
+from tinyrl.store import local
 
 fs = fsspec.filesystem("memory")
 files = {"config.json": b"{}", "model.safetensors": b"weights"}
