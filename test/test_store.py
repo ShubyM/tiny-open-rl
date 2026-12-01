@@ -124,6 +124,20 @@ class TestStore(unittest.TestCase):
     self.assertTrue(torch.equal(got["contiguous"], want["contiguous"]), "roundtrips contiguous tensor")
     self.assertTrue(torch.equal(got["transposed"], want["transposed"]), "roundtrips non-contiguous tensor")
 
+  def test_sweeping_an_unreferenced_version_waits_for_its_physical_writer(self):
+    with tempfile.TemporaryDirectory() as root:
+      for target in (root, f"file://{root}/bucket"):
+        store = Store(target, cache=f"{root}/cache")
+        version = "a" * 32
+        with store.writing(version) as (scratch, _):
+          (scratch / "part").write_bytes(b"complete")
+          # A private handoff image may take longer to write than the sweep grace period.
+          store.sweep(store.versions(), 0)
+          self.assertTrue(scratch.is_dir())
+        self.assertEqual((store.objects / version / "part").read_bytes(), b"complete")
+        store.sweep(store.versions(), 0)
+        self.assertFalse((store.objects / version).exists())
+
   def test_shards_large_tensors(self):
     if SHARD_BYTES != 64:
       subprocess.run(

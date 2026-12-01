@@ -243,6 +243,23 @@ class TestLedger(BusTest):
       await self.bus.take("node", "old", NodeStatus(1))
     self.assertEqual(self.bus.get_run(run)["owner"], [worker, "node", "current"])
 
+  async def test_delayed_recovery_cannot_supersede_newer_incarnations_or_another_daemon(self):
+    status = NodeStatus(1)
+    await self.bus.take("host", "daemon-a/126", status)
+    with self.assertRaises(FencedError):
+      await self.bus.take("host", "daemon-a", status)
+    # These valid resets were delayed without ever reaching the gateway.
+    for epoch in range(1, 126):
+      with self.assertRaises(FencedError):
+        await self.bus.take("host", f"daemon-a/{epoch}", status)
+    await self.bus.take("host", "daemon-b", status)
+    with self.assertRaises(FencedError):
+      await self.bus.take("host", "daemon-a", status)
+    for epoch in range(126, 300):
+      with self.assertRaises(FencedError):
+        await self.bus.take("host", f"daemon-a/{epoch}", status)
+    self.assertEqual(self.bus.nodes["host"].boot_id, "daemon-b")
+
   async def test_detach_saves_parked_snapshot_and_mutating_step_clears_it(self):
     run_id = self.new_run()
     req1 = self.bus.submit_command(run_id, Op.OPTIM_STEP, b"{}")

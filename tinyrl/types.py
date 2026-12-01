@@ -24,6 +24,16 @@ class FencedError(RuntimeError):
   """Raised when a stale or expired node incarnation calls the controller (maps to HTTP 409)."""
 
 
+class DisplacedError(FencedError):
+  """A different process took this node name; this daemon must exit."""
+
+
+def boot_epoch(boot: str) -> tuple[str, int]:
+  """A normal process starts at zero; lease resets advance that same process's counter."""
+  process, slash, counter = boot.rpartition("/")
+  return (process, int(counter)) if slash and counter.isascii() and counter.isdecimal() else (boot, 0)
+
+
 @dataclass
 class Charge:
   started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time

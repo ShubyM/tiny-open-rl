@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import functools
 import glob
 import hashlib
@@ -16,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from tinyrl.helpers import atomic_dir
 
 RUN = "/run/tinyrl-vllm"  # each server's socket and log, private to every restored copy
 # CRIU can't save an io_uring, and uvloop's bundled libuv opens one for every loop: run vLLM's server on asyncio instead
@@ -123,43 +124,30 @@ def restore_criu(folder, legacy):
   legacy_criu(*args, env=os.environ, mapping=f"{source}={target}" if source != target else "", expected=pids)
 
 
-def save(pid: int, folder: str, name: str, env: dict[str, str]) -> None:
-  """Publish an image of the asleep server and its socket and log. Concurrent captures share the first complete image."""
+def dump_image(pid: int, tmp: str, name: str, env: dict[str, str]) -> None:
+  """Write the asleep server and its remapped files into the capture's private scratch directory."""
   version, _ = runtime()
   native = tuple(map(int, version.split(".")[:2])) >= (4, 3)
-  parent = os.path.dirname(folder)
-  os.makedirs(parent, exist_ok=True)
-  with open(f"{parent}/.lock", "w") as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    if os.path.isdir(folder):
-      return
-    # The lock owns this scratch directory. A killed capture leaves only this unpublished image to discard.
-    tmp = f"{folder}.partial"
-    shutil.rmtree(tmp, ignore_errors=True)
-    try:
-      os.makedirs(f"{tmp}/keep")
-      before = set(glob.glob("/dev/shm/link_remap.*"))
-      try:
-        legacy = None
-        if native:
-          criu("dump", tmp, "-t", str(pid), env=env)
-          if not os.path.isfile(f"{tmp}/cuda-gpu-inventory.img"):
-            raise RuntimeError("CRIU did not capture a remappable CUDA image")
-        else:
-          pids = legacy_criu("dump", tmp, "-t", str(pid), env=env)
-          legacy = gpu_info(env["CUDA_VISIBLE_DEVICES"], "uuid"), pids
-      finally:
-        # The private copy needs the unlinked semaphores. Collect links even if a dump fails partway.
-        for f in set(glob.glob("/dev/shm/link_remap.*")) - before:
-          shutil.move(f, f"{tmp}/keep/")
-      shutil.copy2(f"{name}.log", f"{tmp}/keep/")
-      for f in glob.glob(f"{tmp}/pages-*.img"):
-        run("fallocate", "--dig-holes", f)  # about a third of the image is zero pages
-      with open(f"{tmp}/meta.json", "w") as f:
-        json.dump({"legacy": legacy, "sock": f"{os.path.basename(name)}.sock"}, f)
-      os.rename(tmp, folder)
-    finally:
-      shutil.rmtree(tmp, ignore_errors=True)
+  os.makedirs(f"{tmp}/keep")
+  before = set(glob.glob("/dev/shm/link_remap.*"))
+  try:
+    legacy = None
+    if native:
+      criu("dump", tmp, "-t", str(pid), env=env)
+      if not os.path.isfile(f"{tmp}/cuda-gpu-inventory.img"):
+        raise RuntimeError("CRIU did not capture a remappable CUDA image")
+    else:
+      pids = legacy_criu("dump", tmp, "-t", str(pid), env=env)
+      legacy = gpu_info(env["CUDA_VISIBLE_DEVICES"], "uuid"), pids
+  finally:
+    # The private copy needs the unlinked semaphores. Collect links even if a dump fails partway.
+    for f in set(glob.glob("/dev/shm/link_remap.*")) - before:
+      shutil.move(f, f"{tmp}/keep/")
+  shutil.copy2(f"{name}.log", f"{tmp}/keep/")
+  for f in glob.glob(f"{tmp}/pages-*.img"):
+    run("fallocate", "--dig-holes", f)  # about a third of the image is zero pages
+  with open(f"{tmp}/meta.json", "w") as f:
+    json.dump({"legacy": legacy, "sock": f"{os.path.basename(name)}.sock"}, f)
 
 
 def namespace(mode, *args):
@@ -189,15 +177,13 @@ async def capture(folder, command):
     await engine.post("/sleep", params={"level": 2})
   finally:
     await engine.http.close()  # remove every live connection from the image
-  save(source.pid, folder, name, env)
+  dump_image(source.pid, folder, name, env)
 
 
 def bootstrap(cache, command):
   visible = os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
   folder = os.path.join(cache, key(command, visible))
-  if not os.path.isdir(folder):
-    os.makedirs(cache, exist_ok=True)  # a new cache under /tmp must exist before the private mount is made
-    subprocess.run(namespace("capture", folder, *command), check=True)
+  atomic_dir(folder, lambda tmp: subprocess.run(namespace("capture", tmp, *command), check=True), mode=0o777)
   restore_here(folder, "ready.sock")
 
 

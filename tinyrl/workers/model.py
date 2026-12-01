@@ -68,13 +68,18 @@ def token_budget(lm: PreTrainedModel) -> int:
   return min(MAX_TOKEN_BUDGET, int(free_memory(lm.device) / 2 / bytes_per_token))
 
 
-def batches(lengths: list[int], budget: int, workers: int = 1) -> list[list[int]]:
+def batches(lengths: list[int], budget: int, workers: int = 1, target_shapes=None) -> list[list[int]]:
   """Partition one sorted batch across all ranks. Each rank must fit its share of padded rows."""
   passes, real = [], 0
-  for i in sorted(range(len(lengths)), key=lengths.__getitem__):
+  shapes = target_shapes or [()] * len(lengths)
+  for i in sorted(range(len(lengths)), key=lambda i: (shapes[i], lengths[i])):
     count = len(passes[-1]) + 1 if passes else 1
     n = lengths[i]
-    if not passes or (count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count)):
+    if (
+      not passes
+      or shapes[i] != shapes[passes[-1][-1]]
+      or (count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count))
+    ):
       passes.append([])
       real = 0
     passes[-1].append(i)
@@ -161,7 +166,8 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
   if loss_fn != "cross_entropy":
     args.update(sampler_logprobs=column("logprobs"), advantages=column("advantages"))
   if loss_fn == "gspo" and any("sequence_ratio_mask" in d.inputs for d in data):
-    args["sequence_ratio_mask"] = column("sequence_ratio_mask")
+    masks = [d.inputs.get("sequence_ratio_mask", d.inputs.get("weights")) for d in data]
+    args["sequence_ratio_mask"] = pad(masks, lengths, np.float32, device, default=1)
   if loss_fn == "stable_reinforce":
     args.update(stability_batch(data, lengths, args["ids"].shape, device))
   return args
@@ -425,7 +431,8 @@ class Model:
     gpu = lm.device.type == "cuda"
     try:
       with torch.set_grad_enabled(not forward_only), disable_input_dtype_casting(lm, active=gpu):
-        for group in batches(lengths, budget, world):
+        target_shapes = [d.inputs["target_tokens"].shape[1:] for d in data]
+        for group in batches(lengths, budget, world, target_shapes):
           batch = group[rank::world]
           # A rank without a datum participates with one token and zero loss.
           seq = [data[i] for i in batch] or [data[group[-1]]]

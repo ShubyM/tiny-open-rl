@@ -25,6 +25,7 @@ from tinyrl.types import (
   Checkpoint,
   Completion,
   DetachRun,
+  DisplacedError,
   Ev,
   Event,
   FencedError,
@@ -36,6 +37,7 @@ from tinyrl.types import (
   Residency,
   Role,
   Run,
+  boot_epoch,
   entry_sort_key,
   parse_uri,
 )
@@ -774,29 +776,29 @@ class Ledger:
 
   def fence(self, node, boot, *, register=False):
     self.expire_nodes()
-    active, denied = self.one(
-      """SELECT (SELECT boot FROM live_nodes WHERE id=?),
-      EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))""",
-      (node, boot, msgspec.msgpack.encode((node, boot))),
-    )
-    if denied:
-      raise FencedError(f"fenced boot {node}/{boot}")
     local = self.nodes.get(node)
-    for old in dict.fromkeys((active, local.boot_id if local else None)):
-      if old not in (None, boot):
-        if not register:
-          raise FencedError(f"superseded boot {node}/{boot}")
-        self.expire_node(node, old)
-        local = None
-    if register and active != boot:
-      with self.db:
-        self.sql(
-          """INSERT OR IGNORE INTO live_nodes SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))""",
-          (node, boot, boot, msgspec.msgpack.encode((node, boot))),
-        )
-        row = self.one("SELECT boot FROM live_nodes WHERE id=?", (node,))
-        if not row or row[0] != boot:
-          raise FencedError(f"superseded boot {node}/{boot}")
+    with self.db:
+      active, denied = self.one(
+        """SELECT (SELECT boot FROM live_nodes WHERE id=?),
+        EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))""",
+        (node, boot, msgspec.msgpack.encode((node, boot))),
+      )
+      # A fresh daemon may take this name. A reset only advances its original process, in restart order.
+      process, generation = boot_epoch(boot)
+      if active and active != boot and generation:
+        incumbent, current = boot_epoch(active)
+        if incumbent != process or current >= generation:
+          raise DisplacedError(f"superseded process {node}/{boot}")
+      if denied or (active != boot and not register):
+        raise FencedError(f"fenced boot {node}/{boot}")
+      for old in dict.fromkeys((active, local.boot_id if local else None)):
+        if old and old != boot:
+          self.expire_node(node, old)
+      if active != boot:
+        if generation:
+          # The original startup packet may still be in transit after a disconnected first boot.
+          self.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgspec.msgpack.encode((node, process)),))
+        self.sql("INSERT INTO live_nodes VALUES(?,?)", (node, boot))
     if local and local.boot_id == boot:
       local.until = time.monotonic() + LEASE_MS / 1000
       return local

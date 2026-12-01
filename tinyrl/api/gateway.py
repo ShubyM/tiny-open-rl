@@ -22,7 +22,7 @@ from tinyrl.control import estimator, scheduler
 from tinyrl.control.ledger import COUNTERS, TICK_MS, Ledger
 from tinyrl.control.samples import QueueFullError, RequestGoneError
 from tinyrl.helpers import getenv
-from tinyrl.types import FencedError, NodeStatus, Op, Role, Run, parse_uri
+from tinyrl.types import DisplacedError, FencedError, NodeStatus, Op, Role, Run, parse_uri
 
 WAIT = getenv("WAIT", 30.0)  # how long retrieve_future waits for a reply; the SDK gives up after 45s
 CKPT_TTL = getenv("CKPT_TTL", 0)  # default TTL for unowned saves (>= 3600s; 0 keeps until deleted)
@@ -31,6 +31,7 @@ ERRORS = {
   KeyError: 400,
   LookupError: 404,
   FencedError: 409,
+  DisplacedError: 410,
   RequestGoneError: 410,
   QueueFullError: 429,
 }

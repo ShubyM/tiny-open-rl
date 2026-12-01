@@ -120,7 +120,9 @@ cuda-checkpoint --action unlock --pid 123
       patch.object(snapshot, "criu", side_effect=lambda *a, **k: remap.touch()) as run,
     ):
       with self.assertRaisesRegex(RuntimeError, "remappable"):
-        snapshot.save(12, str(cache), str(name), dict(os.environ, CUDA_VISIBLE_DEVICES="2"))
+        snapshot.atomic_dir(
+          str(cache), lambda tmp: snapshot.dump_image(12, tmp, str(name), dict(os.environ, CUDA_VISIBLE_DEVICES="2"))
+        )
     self.assertFalse(remap.exists())
     self.assertFalse(cache.exists())
     self.assertFalse((self.folder / "cache.12").exists())
@@ -130,7 +132,7 @@ cuda-checkpoint --action unlock --pid 123
     parent = self.folder / "cache"
     parent.mkdir()
     folder = str(parent / "image")
-    stale = parent / "image.partial"
+    stale = parent / "image.building"
     stale.mkdir()
     (stale / "old").touch()
     source = self.folder / "model"
@@ -144,14 +146,48 @@ cuda-checkpoint --action unlock --pid 123
       ) as dump,
       patch.object(snapshot.glob, "glob", return_value=[]),
     ):
-      captures = [executor.submit(snapshot.save, 2, folder, str(source), env) for _ in range(2)]
+
+      def fill(tmp):
+        snapshot.dump_image(2, tmp, str(source), env)
+
+      captures = [executor.submit(snapshot.atomic_dir, folder, fill) for _ in range(2)]
       for task in captures:
         task.result(timeout=2)
     self.assertEqual(dump.call_count, 1)
     self.assertFalse((Path(folder) / "old").exists())
-    self.assertEqual({p.name for p in parent.iterdir()}, {"image", ".lock"})
+    self.assertEqual({p.name for p in parent.iterdir()}, {"image", ".publish-im.lock"})
     self.assertEqual((Path(folder) / "keep/model.log").read_text(), "source log")
     self.assertEqual(json.loads((Path(folder) / "meta.json").read_text()), {"legacy": None, "sock": "model.sock"})
+
+  def test_concurrent_cold_starts_launch_only_one_source_sampler(self):
+    import threading
+
+    started, both_waiting = threading.Event(), threading.Event()
+
+    def capture(command, **kwargs):
+      scratch = Path(command[-2])
+      started.set()
+      self.assertTrue(both_waiting.wait(timeout=2))
+      (scratch / "image").write_bytes(b"complete")
+
+    def launch():
+      snapshot.bootstrap(str(self.folder), ["serve"])
+
+    with (
+      patch.object(snapshot, "key", return_value="same-image"),
+      patch.object(snapshot, "namespace", side_effect=lambda *args: list(args)),
+      patch.object(snapshot.subprocess, "run", side_effect=capture) as boot,
+      patch.object(snapshot, "restore_here") as restore,
+      concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+      first = pool.submit(launch)
+      self.assertTrue(started.wait(timeout=2))
+      second = pool.submit(launch)
+      both_waiting.set()
+      first.result(timeout=2)
+      second.result(timeout=2)
+    self.assertEqual((boot.call_count, restore.call_count), (1, 2))
+    self.assertEqual((self.folder / "same-image/image").read_bytes(), b"complete")
 
   def fake_vllm(self):
     path = self.folder / "vllm"
@@ -303,7 +339,7 @@ def fixture(mode, *args):
     server = subprocess.Popen([str(folder / "vllm"), "--uds", snapshot.RUN + "/saved.sock"])
     (Path(snapshot.RUN) / "root.pid").write_text(str(server.pid))
 
-  snapshot.save, snapshot.restore_criu = capture, restore
+  snapshot.dump_image, snapshot.restore_criu = capture, restore
   if mode == "capture":
     asyncio.run(snapshot.capture(args[0], args[1:]))
   elif mode == "boot":

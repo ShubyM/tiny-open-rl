@@ -26,12 +26,12 @@ from typing import TYPE_CHECKING
 
 import aiohttp
 import fsspec
-from filelock import FileLock
+from filelock import Timeout
 
 if TYPE_CHECKING:
   import torch
 
-from tinyrl.helpers import atomic_dir, getenv, span
+from tinyrl.helpers import atomic_dir, directory_lock, getenv, publish_directory, span
 
 CKPT = getenv("CKPT", "/tmp/tinyrl")
 CKPT_CACHE = getenv("CKPT_CACHE", "/tmp/tinyrl-cache")
@@ -221,18 +221,16 @@ class Store:
     version = version or uuid.uuid4().hex
     if not object_id(version):
       raise ValueError(f"invalid checkpoint version {version!r}")
-    self.objects.mkdir(parents=True, exist_ok=True)
-    folder = self.objects / f"{version}.writing"
-    folder.mkdir()
-    try:
-      if (self.objects / version).exists():
+    dest = self.objects / version
+    scratch = dest.with_suffix(".writing")
+    if scratch.exists():
+      raise FileExistsError(f"version {version} is being written")
+    with directory_lock(dest), publish_directory(dest, scratch) as folder:
+      if dest.exists():
         raise FileExistsError(f"version {version} already exists")
       yield folder, f"{version}@{self.peer}" if self.remote and self.peer else version
       if self.remote:
         (self.objects / f"{version}.upload").write_bytes(json.dumps(sorted(os.listdir(folder))).encode())
-      folder.rename(self.objects / version)
-    finally:
-      shutil.rmtree(folder, ignore_errors=True)
 
   def publish_draft(self, version: str, source: Path, names) -> None:
     """Draft writes replace files atomically. An immutable snapshot can share their inodes and retry its upload."""
@@ -272,10 +270,6 @@ class Store:
   def get_blob(self, reference: str) -> bytes:
     return Path(self.local_folder(reference)[0], "blob.bin").read_bytes()
 
-  def publication_lock(self, version):
-    # Workers and the background uploader share a cache. Bound the number of persistent lock files by UUID prefix.
-    return FileLock(self.objects / f".publish-{version[:2]}.lock")
-
   def write_bucket(self, dest, folder, manifest):
     names = json.loads(manifest)
     parallel(self.fs.put_file, [str(folder / n) for n in names], [f"{dest}/{n}" for n in names])
@@ -284,7 +278,7 @@ class Store:
   def upload_version(self, version: str) -> None:
     if not self.remote:
       return
-    with self.publication_lock(version):
+    with directory_lock(self.objects / version):
       job = Path(self.cache, f"{version}.upload")
       folder = Path(self.cache, version)
       if not job.exists() or not folder.is_dir():
@@ -391,12 +385,12 @@ class Store:
     now = time.monotonic()
     self.unreferenced = {v: self.unreferenced.get(v, now) for v in unused}
     for version in [v for v, since in self.unreferenced.items() if now - since >= grace]:
-      with self.publication_lock(version):
+      with contextlib.suppress(Timeout), directory_lock(self.objects / version).acquire(timeout=0):
         if self.remote:
           with contextlib.suppress(FileNotFoundError):
             self.fs.rm(f"{self.base}/objects/{version}", recursive=True)
           (self.objects / f"{version}.upload").unlink(missing_ok=True)
-        for suffix in ("", ".writing"):
+        for suffix in ("", ".writing", ".building"):
           shutil.rmtree(self.objects / (version + suffix), ignore_errors=True)
         if self.remote:
           (self.objects / f"{version}.manifest").unlink(missing_ok=True)

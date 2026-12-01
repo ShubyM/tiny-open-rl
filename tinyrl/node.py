@@ -22,6 +22,7 @@ from tinyrl.types import (
   Cmd,
   Completion,
   DetachRun,
+  DisplacedError,
   FencedError,
   LocalWorker,
   NodePlan,
@@ -32,6 +33,7 @@ from tinyrl.types import (
   Role,
   WorkerSpec,
   blocks,
+  boot_epoch,
 )
 from tinyrl.workers.accounting import Wave
 from tinyrl.workers.process import Process
@@ -366,6 +368,8 @@ class NodeDaemon:
       if time.monotonic() >= deadline:
         raise FencedError("late control response")
     except Exception as exc:
+      if isinstance(exc, DisplacedError):
+        self.begin_drain()
       if isinstance(exc, FencedError) or time.monotonic() >= deadline:
         await self.reset()
       return False
@@ -412,7 +416,9 @@ class NodeDaemon:
     self.wanted.clear()
     await self.clear()
     if not self.draining:
-      self.boot_id, self.last_ok = uuid.uuid4().hex[:12], time.monotonic()
+      process, generation = boot_epoch(self.boot_id)
+      self.boot_id = f"{process}/{generation + 1}"
+      self.last_ok = time.monotonic()
 
   async def close(self):
     self.draining = True
@@ -438,17 +444,19 @@ class ControlClient:
       self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
     body = msgspec.msgpack.encode((node, boot, status, wait_ms))
     async with self.session.post(f"{self.url}/internal/take", data=body) as response:
+      if response.status == 410:
+        raise DisplacedError(await response.text())
       if response.status == 409:
         raise FencedError(await response.text())
       response.raise_for_status()
       return msgspec.msgpack.decode(await response.read(), type=NodePlan)
 
 
-def main():
+def main(node=""):
   async def run():
     control = ControlClient()
     try:
-      daemon = NodeDaemon(control)
+      daemon = NodeDaemon(control, node=node)
       asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, daemon.begin_drain)
       with contextlib.suppress(asyncio.CancelledError):
         await daemon.serve()

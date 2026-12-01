@@ -43,7 +43,7 @@ class TestLease(BusTest):
     await self.runner.cleanup()
     await super().asyncTearDown()
 
-  def daemon(self):
+  def daemon(self, name=None):
     env = {
       **os.environ,
       "CONTROL_URL": self.url,
@@ -53,7 +53,10 @@ class TestLease(BusTest):
       "TICK": "0.05",
       "CKPT": self.folder.name,
     }
-    proc = subprocess.Popen([sys.executable, "-m", "tinyrl.node"], env=env)
+    args = ["-m", "tinyrl.node"]
+    if name is not None:
+      args = ["-c", "import sys\nfrom tinyrl.node import main\nmain(sys.argv[1])", name]
+    proc = subprocess.Popen([sys.executable, *args], env=env)
     self.processes.append(proc)
     return proc
 
@@ -128,6 +131,66 @@ class TestLease(BusTest):
     self.bus.create_run(Run(other, base, 4, lora=LORA))
     self.assertTrue((await self.call(other, Op.CREATE_MODEL, {"base_model": base, "rank": 4, "lora": LORA})).ok)
     self.assertIsNone(second.poll())
+
+  async def test_named_daemon_cannot_reenter_after_replacement_but_can_recover_its_own_lease(self):
+    from urllib.parse import urlsplit
+
+    from tinyrl.control.ledger import Ledger
+
+    require_unix()
+    name = "physical-host/gpu:1"
+    first = self.daemon(name)
+
+    async def boot():
+      row = self.bus.one("SELECT boot FROM live_nodes WHERE id=?", (name,))
+      return row.boot if row else None
+
+    await self.until(boot)
+    original = await boot()
+    first.send_signal(signal.SIGSTOP)
+    second = self.daemon(name)
+
+    async def replaced():
+      return await boot() not in (original, None)
+
+    await self.until(replaced)
+    replacement = await boot()
+    base = f"{self.folder.name}/base"
+    tiny().save_pretrained(base)
+    run = new_id()
+    self.bus.create_run(Run(run, base, 4, lora=LORA))
+    self.assertTrue((await self.call(run, Op.CREATE_MODEL, {"base_model": base, "rank": 4, "lora": LORA})).ok)
+    owner = self.bus.get_run(run)["owner"]
+    self.assertEqual(owner[2], replacement)
+    await asyncio.sleep(LEASE_MS / 1000 + 0.1)
+    first.send_signal(signal.SIGCONT)
+    self.assertEqual(await asyncio.wait_for(asyncio.to_thread(first.wait), 10), 0)
+    self.assertEqual(await boot(), replacement)
+    self.assertEqual(self.bus.get_run(run)["owner"], owner)
+
+    async def restart_gateway(outage=0):
+      await self.runner.cleanup()
+      await self.bus.aclose()
+      await asyncio.sleep(outage)
+      self.bus = Ledger(self.db_path)
+      self.runner, _ = await serve_control(self.bus, host="127.0.0.1", port=urlsplit(self.url).port)
+
+    await restart_gateway()
+    self.assertTrue((await self.call(run, Op.OPTIM_STEP, {"adam_params": {}})).ok)
+    self.assertEqual(self.bus.get_run(run)["owner"], owner)
+    await restart_gateway(outage=LEASE_MS / 1000 + 0.3)
+
+    async def recovered():
+      current = await boot()
+      return current and current != replacement
+
+    await self.until(recovered)
+    self.assertEqual((await boot()).partition("/")[0], replacement)
+    self.assertIsNone(second.poll())
+    self.assertEqual(self.bus.record(run).status, "lost")
+    another = new_id()
+    self.bus.create_run(Run(another, base, 4, lora=LORA))
+    self.assertTrue((await self.call(another, Op.CREATE_MODEL, {"base_model": base, "rank": 4, "lora": LORA})).ok)
 
   async def test_sigterm_detaches_runs_before_the_node_releases_ownership(self):
     require_unix()

@@ -36,7 +36,14 @@ CASES = [
   (ACCOUNTING, "_change_active", "1_000_000 * self.active", "1_000_000", BILLING),
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "settle", "if gpu:", "if gpu and reply.ok:", BILLING),
-  (LEDGER, "fence", "if denied:", "if False:", CLAIM),
+  (LEDGER, "fence", "if denied or (", "if (", CLAIM),
+  (
+    LEDGER,
+    "fence",
+    "incumbent != process or current >= generation",
+    "incumbent == process and current >= generation",
+    "test.test_ledger.TestLedger.test_delayed_recovery_cannot_supersede_newer_incarnations_or_another_daemon",
+  ),
   (
     "tinyrl/control/db.py",
     "__enter__",
