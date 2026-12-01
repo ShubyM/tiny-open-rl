@@ -55,6 +55,36 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     self.assertFalse(self.node.workers)
     process.close.assert_awaited_once()
 
+  async def test_fencing_reaps_other_workers_during_slow_cancellation_and_close(self):
+    stopped, close_started, finish_close, finish_cancel = (asyncio.Event() for _ in range(4))
+    held = WorkerSpec()
+
+    async def slow_cancel():
+      try:
+        await asyncio.Event().wait()
+      finally:
+        await finish_cancel.wait()
+
+    async def slow_close():
+      close_started.set()
+      await finish_close.wait()
+
+    a = self.node.workers["cancel"] = WorkerHandle("cancel", held, SimpleNamespace(close=AsyncMock()))
+    a.running["job", 1] = asyncio.create_task(slow_cancel())
+    self.node.workers["close"] = WorkerHandle("close", held, SimpleNamespace(close=slow_close))
+    self.node.workers["other"] = WorkerHandle("other", held, SimpleNamespace(close=AsyncMock(side_effect=stopped.set)))
+    await asyncio.sleep(0)
+    reset = asyncio.create_task(self.node.reset())
+    try:
+      async with asyncio.timeout(1):
+        await asyncio.gather(stopped.wait(), close_started.wait())
+      self.assertFalse(reset.done())
+    finally:
+      finish_cancel.set()
+      finish_close.set()
+      await reset
+    self.assertFalse(self.node.workers)
+
   async def test_races_and_stale_grants_never_admit_overlapping_physical_work(self):
     first = self.grant("first", (0,))
     other = self.grant("other", (0,))

@@ -48,6 +48,13 @@ def gpu_memory_mib() -> int:
   return 0
 
 
+async def cancel(*tasks) -> None:
+  waiting = [task for task in tasks if task and task is not asyncio.current_task()]
+  for task in waiting:
+    task.cancel()
+  await asyncio.gather(*waiting, return_exceptions=True)
+
+
 @dataclass
 class SharedLoad:
   task: asyncio.Task
@@ -123,6 +130,7 @@ class WorkerHandle:
       self.block, self.resumed_at, self.switch_s = (), None, time.monotonic() - t0
 
   async def close(self) -> None:
+    await cancel(*self.running.values(), self.op_task)
     while self.model is not None:
       try:
         await self.model.close()
@@ -451,14 +459,9 @@ class NodeDaemon:
       await self.close()
 
   async def clear(self, *extra) -> None:
-    tasks = [t for w in self.workers.values() for t in (*w.running.values(), w.op_task) if t]
-    tasks += [*self.staging.values(), *(t for t in extra if t)]
+    background = cancel(*self.staging.values(), *extra)
     self.staging.clear()
-    for t in tasks:
-      t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    for w in list(self.workers.values()):
-      await w.close()
+    await asyncio.gather(background, *(w.close() for w in tuple(self.workers.values())))
     self.workers.clear()
 
   async def reset(self) -> None:

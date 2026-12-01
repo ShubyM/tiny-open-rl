@@ -316,6 +316,34 @@ class TestMultiNodeExecution(BusTest):
     self.assertEqual(set(completed), set(accounts))
     self.assertAlmostEqual(observed["alice"] / sum(observed.values()), 0.5, delta=0.2)
 
+  async def test_second_gpu_on_an_existing_node_splits_two_active_adapters_without_losing_gradients(self):
+    node = await self.add_node("node", gpus=1)
+    self.start_scheduler()
+    runs = [new_id(), new_id()]
+    for rid in runs:
+      await self.create(rid, rank=4, lora=LORA)
+      await self.run_cmd(rid, Op.FORWARD_BACKWARD, proto_body(rid, 10))
+    self.assertEqual(len(set(self.bus.state().home.values())), 1)
+    node.gpus = 2
+    adam = {"learning_rate": 1e-2}
+    requests = []
+    for rid in runs:
+      requests.append(await self.submit(rid, Op.FORWARD_BACKWARD, proto_body(rid, 9)))
+      requests.append(await self.submit(rid, Op.OPTIM_STEP, json.dumps({"adam_params": adam}).encode()))
+    for req in requests:
+      reply = await self.bus.wait_for_reply(req, 10)
+      self.assertTrue(reply.ok, reply.body)
+    placed = self.bus.state().home
+    self.assertNotEqual(placed[runs[0]], placed[runs[1]])
+    self.assertEqual({node.workers[placed[r]].resident for r in runs}, {(0,), (1,)})
+    ref = Model(tiny)
+    for rid in runs:
+      ref.create_run(rid, "tiny", 4, LORA)
+      for n in (10, 9):
+        ref.forward_backward(rid, [counting(n, 0), counting(n, 40)], "cross_entropy", {}, False)
+      ref.optim_step(rid, adam)
+      torch.testing.assert_close(self.live_params(rid), ref.runs[rid].params, rtol=0, atol=0)
+
   async def test_lora_runs_split_onto_new_node_and_merge_back_with_exact_weights(self):
     opt = json.dumps({"adam_params": {"learning_rate": 1e-2}}).encode()
     await self.add_node("node-a", gpus=1)

@@ -138,7 +138,7 @@ class FleetNode:
   least_lag: float = float("inf")
 
 
-Transition = IntEnum("Transition", "RUN RESUME RESTORE START PARK TRANSFER")
+Transition = IntEnum("Transition", "RUN RESUME RESTORE START SHARE PARK TRANSFER")
 
 
 class Match:
@@ -177,6 +177,10 @@ class Match:
         else 1
       )
     self.targets = self.homes()
+    self.attachments = defaultdict(list)
+    for run, node in self.targets.items():
+      if (owner := ledger.runs[run].owner) and owner[1] == node:
+        self.attachments[owner[0]].append(run)
 
   def homes(self):
     """Partition measured service entitlements across hosts. Dirty runs move one snapshot at a time."""
@@ -259,10 +263,26 @@ class Match:
     ):
       return parent.node
 
+  def split(self, host):
+    """Two active adapters can share a resident process until another GPU is available to run them concurrently."""
+    for w in host.workers:
+      runs = self.attachments[w.worker]
+      if not w.spec.shareable or len(runs) < 2 or w.worker in self.plan_out.release:
+        continue
+      occupied = {g for p in host.workers if p is not w for g in p.occupied()}
+      free = [set(b) for b in blocks(host.gpus, w.spec.gpus) if occupied.isdisjoint(b)]
+      held = {c.cmd.run for c in w.claims}
+      ready = (set(runs) & w.view.loaded.keys()) - held
+      if ready and len(free) >= 2 and free[0].isdisjoint(free[-1]):
+        self.plan_out.release[w.worker] = DetachRun(max(ready, key=lambda r: (self.s.ready_lag(r), r)))
+        return
+
   def workers_for(self, r):
     spec = self.s.jobs[r].spec
     copies = [p for p in self.slots() if p.spec == spec]
     if owner := self.db.runs[r].owner:
+      if owner[0] in self.plan_out.release:
+        return []
       return [self.s.procs[owner[0]]] if owner[1] == self.here else []
     workers = [
       p
@@ -315,6 +335,8 @@ class Match:
           snap = self.db.runs[r].snapshot
           stale = snap and getattr(w.view.loaded.get(r), "snapshot", None) != snap
           cost = Transition.RESTORE if stale else Transition.RUN if w.occupied() == block else Transition.RESUME
+          if not source and self.attachments[w.worker] and r not in self.attachments[w.worker]:
+            cost = Transition.SHARE
           actions = {}
         gang = spec.exclusive and any(
           p.spec.gpus > 1 and not cards.isdisjoint(p.view.bound) for p in host.workers if p is not w
@@ -392,6 +414,7 @@ class Match:
         source = self.s.procs[owner[0]]
         if all(c.cmd.run != r for c in source.claims):
           self.plan_out.release[owner[0]] = DetachRun(r)
+    self.split(host)
     remaining = {r for r in self.pending if self.targets.get(r, self.here) == self.here}
     while remaining and len(host.reserved) < host.gpus:
       lag = projected_lag(self.s, self.slots(), self.capacity, self.want)
