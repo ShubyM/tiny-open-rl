@@ -38,8 +38,8 @@ CASES = [
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "bill", "if charge and charge.gpu_ms", "if reply.ok and charge and charge.gpu_ms", BILLING),
   (NODES, "check_fence", "if boot_id in denied or [node_id, boot_id] in denied:", "if False:", CLAIM),
-  (LEDGER, "settle", "(call.owner, call.attempt) != (owner, attempt)", "call.attempt != attempt", DEDUP),
-  (LEDGER, "settle", "if revision == key:", "if reply.ok and revision == key:", RECOVERY),
+  (LEDGER, "settle", "(call.owner, call.attempt) != (owner, result.attempt)", "call.attempt != result.attempt", DEDUP),
+  (LEDGER, "settle", "if result.revision == key:", "if reply.ok and result.revision == key:", RECOVERY),
 ]
 
 

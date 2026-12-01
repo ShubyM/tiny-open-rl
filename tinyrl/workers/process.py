@@ -23,17 +23,28 @@ def die_with_parent(sig: int = signal.SIGKILL) -> None:
   if ctypes.CDLL(None).prctl(1, sig) != 0:  # PR_SET_PDEATHSIG
     raise OSError("could not arrange process cleanup on parent death")
   if parent != expected or os.getppid() != parent or (parent == 1 and os.environ.get("TINYRL_PARENT_PID") != "1"):
-    os.kill(os.getpid(), sig)
+    os.kill(os.getpid(), signal.SIGKILL)
 
 
-def launch(cmd: list[str], env: dict[str, str], *, checkpointable: bool = False, **kwargs) -> subprocess.Popen:
-  """Own the command's group until it exits. A checkpointable target omits the parent-death signal CRIU would save."""
+PARENT_GUARD = [sys.executable, "-I", "-S", __file__]
+
+
+def launch_with_parent_signal(cmd: list[str], env: dict[str, str], sig: int, **kwargs) -> subprocess.Popen:
+  """Exec in a new process group after binding the signal to the verified node parent."""
   return subprocess.Popen(
-    [sys.executable, "-m", __name__, *(["--checkpointable"] if checkpointable else []), *cmd],
+    [*PARENT_GUARD, str(sig), *cmd],
     env={**env, "TINYRL_PARENT_PID": str(os.getpid())},
     start_new_session=True,
     **kwargs,
   )
+
+
+def launch(cmd: list[str], env: dict[str, str], *, checkpointable: bool = False, **kwargs) -> subprocess.Popen:
+  """Own the whole worker group. A checkpointable target omits the parent-death signal CRIU would save."""
+  worker = [*PARENT_GUARD, str(0 if checkpointable else signal.SIGKILL), *cmd]
+  # GNU timeout owns the process group and forwards ALRM as KILL. Zero disables the wall-clock timer.
+  command = ["timeout", "--preserve-status", "--signal=KILL", "0", *worker]
+  return launch_with_parent_signal(command, env, signal.SIGALRM, **kwargs)
 
 
 def reap(proc: subprocess.Popen) -> None:
@@ -50,28 +61,6 @@ def target_pid(proc: subprocess.Popen) -> int:
           return int(children[0])
     time.sleep(0.01)
   raise RuntimeError(f"process exited with {proc.returncode}")
-
-
-def supervise(cmd: list[str], checkpointable: bool = False) -> None:
-  signal.signal(signal.SIGUSR1, lambda *_: os.killpg(0, signal.SIGKILL))
-  die_with_parent(signal.SIGUSR1)
-  os.environ["TINYRL_PARENT_PID"] = str(os.getpid())
-  # This fresh, single-threaded supervisor is the only place we fork before setting parent-death state and exec.
-  child = os.fork()
-  if child == 0:
-    if not checkpointable:
-      die_with_parent()
-    os.environ["TINYRL_PARENT_PID"] = str(os.getpid())
-    os.execvp(cmd[0], cmd)
-
-  def forward(sig, _):
-    signal.signal(sig, signal.SIG_IGN)  # the group includes this supervisor
-    os.killpg(0, sig)
-
-  signal.signal(signal.SIGTERM, forward)
-  signal.signal(signal.SIGINT, forward)
-  _, status = os.waitpid(child, 0)
-  sys.exit(os.waitstatus_to_exitcode(status))
 
 
 class RemoteError(RuntimeError):
@@ -145,5 +134,6 @@ class Process:
 
 
 if __name__ == "__main__":
-  checkpointable = sys.argv[1:2] == ["--checkpointable"]
-  supervise(sys.argv[2:] if checkpointable else sys.argv[1:], checkpointable)
+  die_with_parent(int(sys.argv[1]))
+  os.environ["TINYRL_PARENT_PID"] = str(os.getpid())
+  os.execvp(sys.argv[2], sys.argv[2:])

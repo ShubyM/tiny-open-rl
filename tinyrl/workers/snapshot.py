@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import fcntl
 import functools
@@ -12,11 +11,12 @@ import importlib.metadata
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 
-from tinyrl.workers.process import launch, reap, target_pid
+from tinyrl.workers.process import launch_with_parent_signal
 
 RUN = "/run/tinyrl-vllm"  # each server's socket and log, private to every restored copy
 # CRIU can't save an io_uring, and uvloop's bundled libuv opens one for every loop: run vLLM's server on asyncio instead
@@ -162,14 +162,9 @@ def save(pid: int, folder: str, name: str, env: dict[str, str]) -> None:
 async def restore(folder: str, env: dict[str, str]) -> tuple[subprocess.Popen, str]:
   """Restore onto the engine's GPU. The node owns the namespace process even while waiting for it to start."""
   alias = f"ready-{os.urandom(6).hex()}.sock"
-  ns = launch([*UNSHARE, sys.executable, "-m", __name__, folder, alias], env=env)
-  try:
-    root = await asyncio.to_thread(target_pid, ns)
-    return ns, f"/proc/{root}/root{RUN}/{alias}"
-  except BaseException:
-    reap(ns)
-    await asyncio.to_thread(ns.wait)
-    raise
+  # unshare owns all processes in the private PID namespace, and shares its child's mount namespace.
+  ns = launch_with_parent_signal([*UNSHARE, sys.executable, "-m", __name__, folder, alias], env, signal.SIGKILL)
+  return ns, f"/proc/{ns.pid}/root{RUN}/{alias}"
 
 
 def restore_here(folder: str, alias: str) -> None:

@@ -150,6 +150,32 @@ time.sleep(60)
       proc.wait()
       proc.stdout.close()
 
+  def test_killing_the_group_reaps_uninstrumented_checkpoint_children(self):
+    code = """
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+print(p.pid, flush=True)
+time.sleep(60)
+"""
+    proc = launch(
+      [sys.executable, "-c", code], dict(os.environ), checkpointable=True, stdout=subprocess.PIPE, bufsize=0
+    )
+    pid = None
+    try:
+      pid = int(read_line(proc))
+      os.killpg(proc.pid, signal.SIGKILL)
+      proc.wait(timeout=5)
+      self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+      self.assertEqual(proc.stdout.read(), b"")
+    finally:
+      reap(proc)
+      if pid is not None:
+        with contextlib.suppress(ProcessLookupError):
+          os.kill(pid, signal.SIGKILL)
+      proc.wait()
+      proc.stdout.close()
+
   def test_parent_death_cleans_the_group_and_detached_ranks(self):
     cases = [
       (checkpointable, detached, delayed)
