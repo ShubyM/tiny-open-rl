@@ -59,6 +59,21 @@ def same(a, b) -> bool:
 
 
 class TestForwardPass(unittest.TestCase):
+  def test_lora_run_ids_can_name_torch_methods_or_contain_dots(self):
+    model = Model(tiny)
+    first, second = "train", "team.résumé-1"
+    for run in (first, second):
+      model.create_run(run, "tiny", 4, LORA)
+    train(model, first, steps=1)
+    tensors, metadata = model.state_dict(first)
+    model.restore_run(second, tensors, metadata, optimizer=True, gradients=True)
+    restored, _ = model.state_dict(second)
+    self.assertEqual(tensors.keys(), restored.keys())
+    for name in tensors:
+      self.assertTrue(torch.equal(tensors[name], restored[name]), name)
+    model.delete_run(first)
+    self.assertIs(model.activate_run(second), model.lm)
+
   def test_batches(self):
     self.assertEqual(batches([5, 5, 5], 100), [[0, 1, 2]])
     self.assertEqual(batches([5, 5, 5], 10), [[0, 1], [2]])
@@ -210,13 +225,33 @@ class TestModel(unittest.TestCase):
     model, run_id = Model(tiny), new_id()
     model.create_run(run_id, "tiny", 0, {})
     train(model, run_id, steps=1)
-    tensors, meta = copy.deepcopy(model.training_state(run_id))
+    tensors, meta = copy.deepcopy(model.state_dict(run_id))
     tensors.pop(next(k for k in tensors if k.endswith(".step")))
     train(model, run_id, steps=1)
-    original_params = {k: p.clone() for k, p in model.params[run_id].items()}
+    original_params = {k: p.clone() for k, p in model.runs[run_id].params.items()}
     with self.assertRaisesRegex(ValueError, "bad:"):
       model.restore_run(run_id, tensors, meta, True)
-    torch.testing.assert_close(model.params[run_id], original_params, atol=0, rtol=0)
+    torch.testing.assert_close(model.runs[run_id].params, original_params, atol=0, rtol=0)
+
+  def test_restore_accepts_untrained_parameters_and_preflights_gradients(self):
+    model, run = Model(tiny), "example"
+    model.create_run(run, "tiny", 0, {})
+    train(model, run, steps=1)
+    model.forward_backward(run, [counting(7)], "cross_entropy", {}, False)
+    tensors, meta = copy.deepcopy(model.state_dict(run))
+    state = model.runs[run]
+    first, last = next(iter(state.params)), next(reversed(state.params))
+    for slot in ("exp_avg", "exp_avg_sq", "step"):
+      del tensors[f"{first}.{slot}"]
+    model.restore_run(run, tensors, meta, optimizer=True, gradients=True)
+    self.assertNotIn(state.params[first], state.optimizer.state)
+    self.assertIn(state.params[last], state.optimizer.state)
+    model.optim_step(run, {"learning_rate": 0.03})
+    weights = {k: p.clone() for k, p in state.params.items()}
+    tensors[f"{last}.grad"] = torch.zeros(1)
+    with self.assertRaisesRegex(ValueError, "bad:"):
+      model.restore_run(run, tensors, meta, optimizer=True, gradients=True)
+    torch.testing.assert_close(state.params, weights, rtol=0, atol=0)
 
   def test_a_failed_pass_discards_partial_gradients(self):
     model, run_id = Model(tiny), new_id()
@@ -225,7 +260,7 @@ class TestModel(unittest.TestCase):
     bad.inputs["target_tokens"][0] = 96  # outside the model's vocabulary; the first pass already accumulated
     with self.assertRaises((IndexError, RuntimeError)):
       model.forward_backward(run_id, [good, bad], "cross_entropy", {}, False)
-    self.assertTrue(all(p.grad is None for p in model.params[run_id].values()))
+    self.assertTrue(all(p.grad is None for p in model.runs[run_id].params.values()))
     model.forward_backward(run_id, [good], "cross_entropy", {}, False)
     with self.assertRaisesRegex(RuntimeError, "a forward_backward failed after it began"):
       model.optim_step(run_id, {"learning_rate": 1e-2})
@@ -235,27 +270,27 @@ class TestModel(unittest.TestCase):
   def test_lora_runs_share_a_frozen_base_and_train_apart(self):
     model, (a, b) = lora_runs(2)
     base = {name: p.detach().clone() for name, p in model.lm.named_parameters() if "lora" not in name}
-    b_before = [p.detach().clone() for p in model.params[b].values()]
+    b_before = [p.detach().clone() for p in model.runs[b].params.values()]
 
     losses = train(model, a)
     self.assertLess(losses[-1], losses[0] * 0.7)
-    self.assertTrue(same(b_before, model.params[b]))
+    self.assertTrue(same(b_before, model.runs[b].params))
     self.assertTrue(all(torch.equal(base[name], p) for name, p in model.lm.named_parameters() if "lora" not in name))
 
   def test_interleaved_runs_keep_their_own_gradients(self):
     model, (a, b) = lora_runs(2)
     model.forward_backward(a, [counting(8)], "cross_entropy", {}, False)
     model.forward_backward(b, [counting(8, start=5)], "cross_entropy", {}, False)
-    b_grads = [p.grad.clone() for p in model.params[b].values()]
+    b_grads = [p.grad.clone() for p in model.runs[b].params.values()]
 
     model.optim_step(a, {"learning_rate": 1e-2})
-    self.assertTrue(all(p.grad is None for p in model.params[a].values()))
-    self.assertTrue(same(b_grads, [p.grad for p in model.params[b].values()]))
+    self.assertTrue(all(p.grad is None for p in model.runs[a].params.values()))
+    self.assertTrue(same(b_grads, [p.grad for p in model.runs[b].params.values()]))
 
   def test_forward_only_leaves_no_gradient(self):
     model, (a,) = lora_runs()
     logprobs, metrics = model.forward_backward(a, [counting(8), counting(5)], "cross_entropy", {}, True)
-    self.assertTrue(all(p.grad is None for p in model.params[a].values()))
+    self.assertTrue(all(p.grad is None for p in model.runs[a].params.values()))
     self.assertEqual([lp.shape for lp in logprobs], [(8,), (5,)])
     self.assertAlmostEqual(metrics["loss:sum"], -sum(float(lp.sum()) for lp in logprobs), places=4)
 
@@ -274,7 +309,7 @@ class TestModel(unittest.TestCase):
           full_lp = model.lm(torch.from_numpy(datum.tokens[None, :]).long()).logits[0].log_softmax(-1)
           vals, ids = torch.topk(full_lp, 8, dim=-1)
         stab = {"seq-0": wire.pack_stability(ids.numpy(), vals.numpy())}
-        spans = (wire.Span("sampled", "seq-0", 0, 10),)
+        spans = (wire.SampledSpan(sequence_id="seq-0", offset=0, length=10),)
       for _ in range(5):
         model.forward_backward(a, [wire.Datum(datum.tokens, inputs, spans, spans)], loss, {}, False, stab)
         model.optim_step(a, {"learning_rate": 1e-2})
@@ -308,13 +343,20 @@ class TestModel(unittest.TestCase):
       model, run = Model(bf16), new_id()
       model.create_run(run, "tiny", rank, {"seed": 0})
       model.forward_backward(run, [counting(12)], "cross_entropy", {}, False)
-      grads = [p.grad for p in model.params[run].values()]
+      grads = [p.grad for p in model.runs[run].params.values()]
       model.optim_step(run, {"learning_rate": 1e-2})
-      moments = [m for state in model.optimizers[run].state.values() for m in (state["exp_avg"], state["exp_avg_sq"])]
+      moments = [
+        m for state in model.runs[run].optimizer.state.values() for m in (state["exp_avg"], state["exp_avg_sq"])
+      ]
       self.assertEqual(
-        {t.dtype for t in [*model.params[run].values(), *grads, *moments]}, {torch.float32}, f"rank {rank}"
+        {t.dtype for t in [*model.runs[run].params.values(), *grads, *moments]}, {torch.float32}, f"rank {rank}"
       )
-      self.assertEqual({t.dtype for t in model.sampler_weights(run)[0].values()}, {torch.bfloat16}, f"rank {rank}")
+      with tempfile.TemporaryDirectory() as folder:
+        store = Store(folder)
+        ckpt = Trainer(model, store).save(run, "sampler", sampler=True)
+        weights, _ = store.get(ckpt.version)
+        self.assertEqual({t.dtype for t in weights.values()}, {torch.bfloat16}, f"rank {rank}")
+        self.assertEqual(ckpt.size, sum(t.numel() * 2 for t in weights.values()))
       if rank:  # a LoRA run's base model is frozen, so it stays bf16
         self.assertEqual(model.lm.get_input_embeddings().weight.dtype, torch.bfloat16)
 
@@ -322,22 +364,22 @@ class TestModel(unittest.TestCase):
     store = Store(root=tempfile.mkdtemp())
     model, (a, b) = lora_runs(2)
     train(model, a, steps=3)
-    version = store.put(*model.training_state(a))
-    saved_weights = [p.detach().clone() for p in model.params[a].values()]
-    saved_optimizer = copy.deepcopy(model.optimizers[a].state_dict())
+    version = store.put(*model.state_dict(a))
+    saved_weights = [p.detach().clone() for p in model.runs[a].params.values()]
+    saved_optimizer = copy.deepcopy(model.runs[a].optimizer.state_dict())
 
     train(model, a, steps=3)
     model.restore_run(a, *store.get(version), optimizer=True)
-    self.assertTrue(same(saved_weights, model.params[a]))
-    torch.testing.assert_close(model.optimizers[a].state_dict()["state"], saved_optimizer["state"])
+    self.assertTrue(same(saved_weights, model.runs[a].params))
+    torch.testing.assert_close(model.runs[a].optimizer.state_dict()["state"], saved_optimizer["state"])
 
     model.restore_run(b, *store.get(version), optimizer=False)  # a run can start from another run's checkpoint
-    self.assertTrue(same(saved_weights, model.params[b]))
+    self.assertTrue(same(saved_weights, model.runs[b].params))
 
   def test_loading_a_checkpoint_that_does_not_fit_fails(self):
     store = Store(root=tempfile.mkdtemp())
     model, (a,) = lora_runs()
-    version = store.put(*model.sampler_weights(a))
+    version = store.put(*model.state_dict(a, sampler=True))
 
     no_mlp = new_id()
     model.create_run(no_mlp, "tiny", 4, {**LORA, "train_mlp": False})
@@ -357,7 +399,7 @@ class TestModel(unittest.TestCase):
       model.forward_backward(run, [counting(12)], "cross_entropy", {}, False)
       uri = f"tinker://{run}/weights/saved"
       first = original.save(run, uri)
-      expected = {name: p.detach().clone() for name, p in model.params[run].items()}
+      expected = {name: p.detach().clone() for name, p in model.runs[run].params.items()}
       train(model, run, steps=1)
       second = original.save(run, uri)
       self.assertNotEqual(first.version, second.version)
@@ -367,9 +409,9 @@ class TestModel(unittest.TestCase):
         version=first.version,
       )
       self.assertTrue(reply.ok, reply.body)
-      torch.testing.assert_close(loaded.model.params[run], expected, atol=0, rtol=0)
-      self.assertTrue(all(p.grad is None for p in loaded.model.params[run].values()))
-      self.assertTrue(loaded.model.optimizers[run].state)
+      torch.testing.assert_close(loaded.model.runs[run].params, expected, atol=0, rtol=0)
+      self.assertTrue(all(p.grad is None for p in loaded.model.runs[run].params.values()))
+      self.assertTrue(loaded.model.runs[run].optimizer.state)
 
   def test_repeated_partial_failure_and_explicit_load_of_its_checkpoint(self):
     with tempfile.TemporaryDirectory() as folder:
@@ -381,11 +423,11 @@ class TestModel(unittest.TestCase):
         model.forward_backward(run, [counting(2)], "cross_entropy", {}, False)
         reply, effects = trainer.execute(fail)
         self.assertFalse(reply.ok)
-        self.assertTrue(effects.mutated)
-        self.assertTrue(all(p.grad is None for p in model.params[run].values()))
+        self.assertEqual(effects.residency.revision, fail.request_id)
+        self.assertTrue(all(p.grad is None for p in model.runs[run].params.values()))
         reply, effects = trainer.execute(Cmd(run, "2", Op.FORWARD_BACKWARD, proto_body(run, loss_fn="unknown")))
         self.assertFalse(reply.ok)
-        self.assertFalse(effects.mutated)
+        self.assertEqual(effects.residency.revision, fail.request_id)
 
       snap = trainer.save_run(run, new_id().replace("-", ""))
       body = json.dumps({"uri": f"tinker://{run}/weights/snap", "optimizer": True}).encode()
@@ -400,7 +442,7 @@ class TestModel(unittest.TestCase):
 
     model, (lora_run,) = lora_runs()
     train(model, lora_run, steps=3)
-    version = store.put(*model.sampler_weights(lora_run))
+    version = store.put(*model.state_dict(lora_run, sampler=True))
     lora_dir, _ = store.local_folder(version)
     with torch.no_grad():
       torch.testing.assert_close(
@@ -411,7 +453,7 @@ class TestModel(unittest.TestCase):
     fft, fft_run = Model(tiny), new_id()
     fft.create_run(fft_run, "tiny", 0, {})
     train(fft, fft_run, steps=3)
-    version = store.put(*fft.sampler_weights(fft_run))
+    version = store.put(*fft.state_dict(fft_run, sampler=True))
     fft_dir, _ = store.local_folder(version)
     with torch.no_grad():
       torch.testing.assert_close(
@@ -462,8 +504,8 @@ class TestTrainer(BusTest):
   async def test_a_full_fine_tune_process_closes_with_its_run(self):
     run = new_id()
     self.bus.create_run(Run(run, "tiny", 0))
-    await self.node.bind(run, run)
     await self.submit(run, (Op.CREATE_MODEL, {"base_model": "tiny", "rank": 0, "lora": {}}), (Op.DELETE_MODEL, {}))
+    await self.node.bind(run, run)
     await self.until(lambda: run in self.node.processes and run not in self.node.workers and not self.node.busy())
     child = self.node.processes[run]
     self.assertTrue(child.closed)
@@ -496,9 +538,7 @@ class TestTrainer(BusTest):
         [request] = await self.submit(r, (Op.OPTIM_STEP, {"adam_params": {"learning_rate": 1e-2}}))
         await self.node.drain(r)
         self.assertTrue((await self.bus.wait_for_reply(request, 1)).ok)
-      self.assertTrue(
-        same(self.model(self.bus.workers_of(ctrl)[0]).params[ctrl], self.model(self.bus.workers_of(run)[0]).params[run])
-      )
+      self.assertTrue(same(self.model(f"ctrl-{rank}").runs[ctrl].params, self.model(f"p-{rank}").runs[run].params))
       self.assertIsNone((self.bus.get_run(run)).get("snapshot"))
       self.assertNotIn(
         parked.partition("@")[0], self.bus.live_versions()
@@ -512,11 +552,11 @@ class TestTrainer(BusTest):
       run, (Op.CREATE_MODEL, {"base_model": "tiny", "rank": 0, "lora": {}}), (Op.FORWARD_BACKWARD, proto_body(run))
     )
     await self.node.drain(run)
-    self.assertTrue(any(p.grad is not None for p in self.model("p").params[run].values()))
-    expected = {k: p.detach().clone() for k, p in self.model("p").params[run].items()}
+    self.assertTrue(any(p.grad is not None for p in self.model("p").runs[run].params.values()))
+    expected = {k: p.detach().clone() for k, p in self.model("p").runs[run].params.items()}
     step = (Op.OPTIM_STEP, {"adam_params": {}})
     for command in ((Op.FORWARD_BACKWARD, partial_backward_failure(run)), step):
-      await self.drain_and_evict(self.bus.workers_of(run)[0])
+      await self.drain_and_evict("p")
       parked = (self.bus.get_run(run))["snapshot"]
       [request] = await self.submit(run, command)
       await self.node.drain(run)
@@ -529,11 +569,11 @@ class TestTrainer(BusTest):
       self.assertIsNone(info.get("snapshot"))
       self.assertNotIn(parked.partition("@")[0], self.bus.live_versions())
 
-    await self.drain_and_evict(self.bus.workers_of(run)[0])
+    await self.drain_and_evict("p")
     [request] = await self.submit(run, step)
     await self.node.drain(run)
     self.assertTrue((await self.bus.wait_for_reply(request, 1)).ok)
-    torch.testing.assert_close(self.model(self.bus.workers_of(run)[0]).params[run], expected, atol=0, rtol=0)
+    torch.testing.assert_close(self.model("p").runs[run].params, expected, atol=0, rtol=0)
 
   async def test_a_run_whose_process_died_unsaved_fails_until_it_loads_a_checkpoint(self):
     run, uri = new_id(), "tinker://saved/weights/step-1"
@@ -561,6 +601,96 @@ class TestTrainer(BusTest):
     self.assertIn("lost its unsaved steps", json.loads(replies[0].body)["error"])
 
 
+class TestGradientResidency(unittest.TestCase):
+  def test_replacement_releases_the_old_run_before_allocating_new_weights(self):
+    import weakref
+
+    with tempfile.TemporaryDirectory() as folder:
+      alive = []
+      retired = None
+
+      def load(_):
+        if retired is not None:
+          alive.append(retired() is not None)
+        return tiny()
+
+      model = Model(load)
+      trainer = Trainer(model, Store(folder))
+      run = Run("r", "base", 0)
+      model.create_run(run.id, run.base, 0, {})
+      retired = weakref.ref(model.runs[run.id])
+      version = trainer.store.put(*model.state_dict(run.id, sampler=False))
+      cmd = Cmd(run.id, "recover", Op.OPTIM_STEP, b'{"adam_params":{}}')
+      reply, _ = trainer.execute(cmd, run, snapshot=version)
+      self.assertTrue(reply.ok, reply.body)
+      self.assertEqual(alive, [False])
+
+  def test_an_absent_checkpoint_is_rejected_before_loading_a_cold_model(self):
+    with tempfile.TemporaryDirectory() as folder:
+      loads = []
+      trainer = Trainer(Model(load=lambda base: loads.append(base) or tiny()), Store(folder))
+      run = Run("r", "base", 4, lora=LORA)
+      cmd = Cmd("r", "cold", Op.LOAD_WEIGHTS, b'{"optimizer":true}')
+      reply, effect = trainer.execute(cmd, run, version="e" * 32)
+      self.assertFalse(reply.ok)
+      self.assertIsNone(effect.residency)
+      self.assertEqual(loads, [])
+      self.assertFalse(trainer.model.runs)
+
+  def test_trainer_replaces_only_a_mismatching_recovery_copy(self):
+    with tempfile.TemporaryDirectory() as folder:
+      trainer = Trainer(Model(tiny), Store(folder))
+      run, n = Run("test", "tiny", 0), 0
+
+      def execute(op, body, snapshot=None):
+        nonlocal n
+        n += 1
+        cmd = Cmd(run.id, str(n), op, body)
+        reply, effect = trainer.execute(cmd, run, snapshot)
+        self.assertTrue(reply.ok, reply.body)
+        return effect
+
+      self.assertEqual(execute(Op.CREATE_MODEL, b"{}").residency.revision, "test/1")
+      first = trainer.save_run(run.id, uuid.uuid4().hex)
+      execute(Op.FORWARD_BACKWARD, proto_body(run.id))
+      execute(Op.OPTIM_STEP, b'{"adam_params":{"learning_rate":0.1}}')
+      latest = trainer.save_run(run.id, uuid.uuid4().hex)
+      old = trainer.model.runs[run.id]
+      read = wire.parse(proto_body(run.id))
+      read.forward_only = True
+      read = read.SerializeToString()
+      self.assertEqual(execute(Op.FORWARD_BACKWARD, read, latest).residency.snapshot, latest)
+      self.assertIs(trainer.model.runs[run.id], old)
+      proof = execute(Op.FORWARD_BACKWARD, read, first)
+      self.assertEqual(proof.residency.snapshot, first)
+      self.assertIsNot(trainer.model.runs[run.id], old)
+      weights = trainer.store.get(first)[0]
+      torch.testing.assert_close(trainer.model.runs[run.id].params, weights, rtol=0, atol=0)
+
+  def test_save_and_read_only_forward_preserve_open_grad_until_optim(self):
+    with tempfile.TemporaryDirectory() as folder:
+      trainer = Trainer(Model(tiny), Store(folder))
+      run = Run("test", "tiny", 0)
+
+      def execute(op, body, snapshot=None):
+        reply, effect = trainer.execute(Cmd(run.id, str(op), op, body), run, snapshot)
+        self.assertTrue(reply.ok, reply.body)
+        return effect
+
+      self.assertFalse(execute(Op.CREATE_MODEL, b"{}").residency.open_grad)
+      forward = wire.parse(proto_body(run.id))
+      forward.forward_only = True
+      read_only = forward.SerializeToString()
+      self.assertFalse(execute(Op.FORWARD_BACKWARD, read_only).residency.open_grad)
+      self.assertTrue(execute(Op.FORWARD_BACKWARD, proto_body(run.id)).residency.open_grad)
+      saved = execute(Op.SAVE_WEIGHTS, b'{"uri":"tinker://test/weights/saved"}')
+      self.assertTrue(saved.residency.open_grad)
+      self.assertTrue(execute(Op.FORWARD_BACKWARD, read_only).residency.open_grad)
+      trainer.drop_run(run.id)
+      self.assertTrue(execute(Op.FORWARD_BACKWARD, read_only, saved.checkpoint.version).residency.open_grad)
+      self.assertFalse(execute(Op.OPTIM_STEP, b'{"adam_params":{}}').residency.open_grad)
+
+
 class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
   async def test_two_rank_fsdp_matches_a_single_model_process(self):
     import sys
@@ -574,7 +704,7 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
     for rank, lora in ((0, {"seed": 0}), (4, LORA)):
       ckpt, r1, r2 = tempfile.mkdtemp(), new_id(), new_id()
       store = Store(root=ckpt)
-      single = Trainer(store=store)
+      single = Trainer(Model(LlamaForCausalLM.from_pretrained), store)  # both sides of the comparison run on CPU
       env = {**os.environ, "CKPT": ckpt, "CUDA_VISIBLE_DEVICES": ""}
       args = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2"]
       multi = Process([*args, "-m", "tinyrl.workers.trainer"], env)
@@ -583,9 +713,15 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
         for run in (r1, r2):
           invalid = wire.parse(proto_body(run))
           invalid.loss_fn = "unknown"  # a rejected operation must leave every rank ready for the next collective
+          uneven = wire.parse(proto_body(run))
+          del uneven.data[1:]  # one rank participates with zero loss while the other computes the only datum
+          datum = uneven.data[0]
+          span = datum.model_input_spans.add().sampled_tokens
+          span.sequence_id, span.length = "source/0:0", len(datum.model_input[0].encoded_text.tokens) // 4
           commands = [
             (Op.CREATE_MODEL, {"base_model": base, "rank": rank, "lora": lora}),
             (Op.FORWARD_BACKWARD, invalid.SerializeToString()),
+            (Op.FORWARD_BACKWARD, uneven.SerializeToString()),
             (Op.FORWARD_BACKWARD, proto_body(run)),
             (Op.OPTIM_STEP, {"adam_params": {"learning_rate": 1e-2}}),
             (Op.FORWARD_BACKWARD, proto_body(run)),
@@ -608,11 +744,18 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
         # Verify parked CPU-side training_state gather matches single-rank weights, grads, and AdamW moments.
         single.park()
         await asyncio.wait_for(multi.call("park"), 30)
-        exp_state = store.get(single.save_run(r1, uuid.uuid4().hex))[0]
-        got_state = store.get(await asyncio.wait_for(multi.call("save_run", r2, uuid.uuid4().hex), 30))[0]
-        self.assertEqual(exp_state.keys(), got_state.keys(), f"rank {rank} parked state")
-        for name in exp_state:
-          torch.testing.assert_close(got_state[name], exp_state[name], atol=1e-5, rtol=1e-5, msg=f"rank {rank} {name}")
+        reference = single.save_run(r1, uuid.uuid4().hex)
+        exp_state = store.get(reference)[0]
+        for recovering in (False, True):
+          if recovering:
+            await multi.call("load_run", r2, saved_versions[-1], False, False)  # discard optimizer and gradients
+            await multi.call("load_run", r2, reference, True, True)
+          got_state = store.get(await asyncio.wait_for(multi.call("save_run", r2, uuid.uuid4().hex), 30))[0]
+          self.assertEqual(exp_state.keys(), got_state.keys(), f"rank {rank} parked state")
+          for name in exp_state:
+            torch.testing.assert_close(
+              got_state[name], exp_state[name], atol=1e-5, rtol=1e-5, msg=f"rank {rank} {name}"
+            )
       finally:
         await multi.close()
 
@@ -646,7 +789,7 @@ class TestCheckpointNames(unittest.TestCase):
     model, run = Model(tinyrl.workers.model.load), new_id()
     model.create_run(run, path, 4, LORA)
     train(model, run, steps=1)
-    tensors, meta = model.sampler_weights(run)
+    tensors, meta = model.state_dict(run, sampler=True)
     for key in tensors:  # base_model.model.<module>.lora_A.<...>: the module is one the checkpoint has
       module = key.removeprefix("base_model.model.").split(".lora_")[0]
       self.assertIn(f"{module}.weight", names)
@@ -676,7 +819,7 @@ class TestCheckpointNames(unittest.TestCase):
     model, a, b = Model(tinyrl.workers.model.load), new_id(), new_id()
     model.create_run(a, path, 4, LORA)
     model.create_run(b, path, 4, LORA)
-    tensors, _ = model.sampler_weights(b)
+    tensors, _ = model.state_dict(b, sampler=True)
     self.assertTrue(tensors)
     self.assertTrue(all(".language_model." in k for k in tensors))
 

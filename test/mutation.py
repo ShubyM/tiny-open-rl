@@ -11,10 +11,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTROLLER = "tinyrl/control/controller.py"
-SAMPLES = "tinyrl/control/samples.py"
-LEDGER = CONTROLLER
-POLICY = "tinyrl/control/policy.py"
+SCHEDULER = "tinyrl/control/scheduler.py"
+LEDGER = "tinyrl/control/ledger.py"
+NODES = "tinyrl/control/nodes.py"
+FAIRNESS = "tinyrl/control/fairness.py"
 ACCOUNTING = "tinyrl/workers/accounting.py"
 ORDER = "test.test_scheduler.TestLocalQuantum"
 BILLING = "test.test_accounting.TestAccounting"
@@ -24,22 +24,22 @@ RECOVERY = "test.test_trainer.TestTrainer.test_parked_gradients_and_the_recovery
 
 # (source, function, original expression, faulty replacement, tests that should detect it)
 CASES = [
-  (POLICY, "rank_runs", "-lag_of(cmd.run)", "lag_of(cmd.run)", ORDER),
+  (FAIRNESS, "rank_runs", "-ready_lag(cmd.run)", "ready_lag(cmd.run)", ORDER),
   (
-    POLICY,
+    FAIRNESS,
     "admit_samples",
-    "for _ in range(slots):",
-    "for _ in range(1):",
+    "slots -= 1",
+    "slots = 0",
     ORDER + ".test_sampler_wave_obeys_account_and_version_limits_and_rotates_within_them",
   ),
-  (POLICY, "rank_runs", "entry_sort_key(cmd.entry_id)", "cmd.entry_id", ORDER),
-  (POLICY, "ready_lag", "service.get(acct, 0.0)", "seen.get(acct, 0.0)", ORDER),
+  (FAIRNESS, "rank_runs", "entry_sort_key(cmd.entry_id)", "cmd.entry_id", ORDER),
+  (SCHEDULER, "ready_lag", "self.service.get(account, 0.0)", "self.seen.get(account, 0.0)", ORDER),
   (ACCOUNTING, "_change_active", "1_000_000 * self.active", "1_000_000", BILLING),
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
-  (LEDGER, "apply_charge", "if charge.gpu_ms:", "if reply.ok and charge.gpu_ms:", BILLING),
-  (CONTROLLER, "sync", "if self.db.is_fenced(snap.boot_id):", "if False:", CLAIM),
-  (SAMPLES, "complete", "item.owner != owner or item.attempt != attempt", "item.attempt != attempt", DEDUP),
-  (LEDGER, "finish_train", "if mutated:", "if reply.ok and mutated:", RECOVERY),
+  (LEDGER, "bill", "if charge and charge.gpu_ms", "if reply.ok and charge and charge.gpu_ms", BILLING),
+  (NODES, "check_fence", "if boot_id in denied or [node_id, boot_id] in denied:", "if False:", CLAIM),
+  (LEDGER, "settle", "(call.owner, call.attempt) != (owner, attempt)", "call.attempt != attempt", DEDUP),
+  (LEDGER, "settle", "if revision == key:", "if reply.ok and revision == key:", RECOVERY),
 ]
 
 

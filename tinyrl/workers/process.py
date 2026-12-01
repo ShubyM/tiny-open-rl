@@ -6,13 +6,12 @@ import asyncio
 import contextlib
 import ctypes
 import os
-import pickle
 import signal
-import socket
 import subprocess
 import sys
-import tempfile
 import time
+from multiprocessing import Pipe
+from multiprocessing.connection import Connection
 
 
 def die_with_parent(sig: int = signal.SIGKILL) -> None:
@@ -75,62 +74,56 @@ def supervise(cmd: list[str], checkpointable: bool = False) -> None:
   sys.exit(os.waitstatus_to_exitcode(status))
 
 
-def packet(value) -> bytes:
-  data = pickle.dumps(value, protocol=5)
-  return len(data).to_bytes(4, "big") + data
+class RemoteError(RuntimeError):
+  """Raised by a remote handler. Successful RPCs carry the handler's return value directly."""
 
 
-def serve(path: str, handler) -> None:
-  """A synchronous model loop; the node closes the private socket when its child is no longer owned."""
-  with socket.socket(socket.AF_UNIX) as listener:
-    listener.bind(path)
-    listener.listen(1)
-    conn, _ = listener.accept()
-    with conn, conn.makefile("rwb") as stream:
-      while head := stream.read(4):
-        method, args = pickle.loads(stream.read(int.from_bytes(head, "big")))
-        try:
-          result = True, handler(method, *args)
-        except Exception as e:
-          result = False, f"{type(e).__name__}: {e}"
-        stream.write(packet(result))
-        stream.flush()
+def serve(descriptor: str, handler) -> None:
+  with Connection(int(descriptor)) as conn, contextlib.suppress(EOFError):
+    while True:
+      method, args = conn.recv()
+      try:
+        result = handler(method, *args)
+      except Exception as exc:
+        result = RemoteError(f"{type(exc).__name__}: {exc}")
+      conn.send(result)
 
 
 class Process:
   def __init__(self, cmd: list[str], env: dict[str, str]):
-    self.folder = tempfile.TemporaryDirectory(prefix="tinyrl-")
-    self.path = f"{self.folder.name}/model.sock"
-    self.reader = self.writer = None
-    self.broken = self.closed = False
+    self.conn, child = Pipe()
+    self.closed = False
     self.lock = asyncio.Lock()
+    with child:
+      try:
+        # stdin survives exec and torchrun's rank launch, unlike an arbitrary inherited descriptor.
+        self.proc = launch([*cmd, "0"], env, stdin=child)
+      except BaseException:
+        self.conn.close()
+        raise
+
+  async def exchange(self, method, args):
+    await asyncio.to_thread(self.conn.send, (method, args))
+    # The model may run for minutes. Wait on its descriptor without occupying a node I/O thread.
+    loop, ready, fd = asyncio.get_running_loop(), asyncio.Event(), self.conn.fileno()
+    loop.add_reader(fd, ready.set)
     try:
-      self.proc = launch([*cmd, self.path], env)
-    except BaseException:
-      self.folder.cleanup()
-      raise
+      await ready.wait()
+    finally:
+      loop.remove_reader(fd)
+    return await asyncio.to_thread(self.conn.recv)
 
   async def call(self, method: str, *args):
     async with self.lock:
-      if self.closed or self.broken:
+      if self.conn.closed:
         raise RuntimeError("model connection is closed")
-      while self.writer is None:
-        if self.proc.poll() is not None:
-          raise RuntimeError(f"model process exited with {self.proc.returncode}")
-        try:
-          self.reader, self.writer = await asyncio.open_unix_connection(self.path)
-        except (FileNotFoundError, ConnectionRefusedError):
-          await asyncio.sleep(0.01)
       try:
-        self.writer.write(packet((method, args)))
-        await self.writer.drain()
-        size = int.from_bytes(await self.reader.readexactly(4), "big")
-        ok, result = pickle.loads(await self.reader.readexactly(size))
+        result = await self.exchange(method, args)
       except BaseException:
-        self.broken = True  # a cancelled read cannot be matched to a later command
+        self.conn.close()  # this call may already have reached the model
         raise
-      if not ok:
-        raise RuntimeError(result)
+      if isinstance(result, RemoteError):
+        raise result
       return result
 
   async def resume(self, gpus: tuple[int, ...]) -> None:
@@ -142,12 +135,12 @@ class Process:
   async def close(self) -> None:
     if self.closed:
       return
-    if self.writer:
-      self.writer.close()
     reap(self.proc)
+    # Reaping the peer wakes a pending call. Keep its descriptor open until the event loop removes the reader.
+    async with self.lock:
+      self.conn.close()
     while self.proc.poll() is None:
       await asyncio.sleep(0.01)
-    self.folder.cleanup()
     self.closed = True
 
 

@@ -10,7 +10,7 @@ import unittest
 import urllib.request
 
 from test.helpers import tiny
-from tinyrl.control.controller import Controller
+from tinyrl.control.ledger import Ledger
 from tinyrl.types import Checkpoint
 
 EXAMPLE = pathlib.Path(__file__).parent.parent / "examples" / "tinker_sdk.py"
@@ -63,12 +63,14 @@ class TestTinkerSDK(unittest.TestCase):
       print(out.stdout)
       self.assertEqual(out.returncode, 0, out.stderr[-3000:])
 
-      model_id = out.stdout.split("model ")[1].split()[0]
+      sampler_path = next(
+        line.removeprefix("sampler ") for line in out.stdout.splitlines() if line.startswith("sampler ")
+      )
 
       async def published() -> Checkpoint | None:
-        db = Controller(env["TINYRL_DB"])
+        db = Ledger(env["TINYRL_DB"])
         try:
-          return db.get_checkpoint(f"tinker://{model_id}/sampler_weights/final")
+          return db.get_checkpoint(sampler_path)
         finally:
           await db.aclose()
 
@@ -119,7 +121,7 @@ rest = tinker.RestClient(base_url=base_url, api_key="tml-test")
 sid = svc.holder.get_session_id()
 
 # 1. Server-side custom losses (rank-1 AND rank-2)
-tc = svc.create_lora_training_client(base_model=base_model, rank=4).result()
+tc = svc.create_lora_training_client(base_model=base_model, rank=4, seed=7).result()
 model_id = tc.model_id
 
 def weighted_ce(logprobs, weights):
@@ -138,7 +140,7 @@ datums1 = [
 r0 = tc.forward_backward_custom(datums1, h1).result()
 assert "custom/wsum:sum" in r0.metrics and "custom/mean_lp:mean" in r0.metrics, r0.metrics
 assert abs(r0.metrics["custom/wsum:sum"] - 4.0) < 1e-4
-tc.optim_step(types.AdamParams(learning_rate=5e-2)).result()
+tc.optim_step(types.AdamParams(learning_rate=5e-3)).result()
 r1 = tc.forward_backward_custom(datums1, h1).result()
 assert r1.metrics["loss:sum"] < r0.metrics["loss:sum"], (r0.metrics, r1.metrics)
 
@@ -207,13 +209,13 @@ up = rest.external_weights_upload_start(
   base_model=base_model, lora_config=types.LoraConfig(rank=4), destination_project_id="proj-ext"
 ).result()
 for fname, u in up.urls.items():
-  req = urllib.request.Request(u, data=downloaded[fname], method="PUT")
+  req = urllib.request.Request(getattr(u, "url", u), data=downloaded[fname], headers=dict(getattr(u, "headers", {})), method="PUT")
   with urllib.request.urlopen(req) as resp:
     assert resp.status == 200
 fin1 = rest.external_weights_upload_finish(up.upload_id).result()
 fin2 = rest.external_weights_upload_finish(up.upload_id).result()
 assert fin1.tinker_path == fin2.tinker_path
-tc.load_state(fin1.tinker_path).result()
+svc.create_training_client_from_state(fin1.tinker_path).result()
 
 copied = rest.copy_weights(ext_path, destination_project_id="proj-copy").result()
 assert copied != ext_path

@@ -1,11 +1,11 @@
 import asyncio
+import concurrent.futures
 import contextlib
 import errno
 import os
 import select
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import tempfile
@@ -31,14 +31,14 @@ serve(sys.argv[1], handle)
 
 
 def require_unix():
-  with tempfile.TemporaryDirectory() as folder:
-    try:
-      with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(f"{folder}/probe")
-    except OSError as e:
-      if e.errno == errno.EPERM:
-        raise unittest.SkipTest("this runtime prohibits Unix sockets") from e
-      raise
+  try:
+    parent, child = socket.socketpair()
+  except OSError as e:
+    if e.errno == errno.EPERM:
+      raise unittest.SkipTest("this runtime prohibits Unix sockets") from e
+    raise
+  parent.close()
+  child.close()
 
 
 async def wait_for_file(path: str):
@@ -57,14 +57,14 @@ def read_line(proc: subprocess.Popen) -> bytes:
 
 class TestProcess(unittest.IsolatedAsyncioTestCase):
   async def asyncSetUp(self):
-    require_unix()
+    self.folder = tempfile.TemporaryDirectory()
+    self.addCleanup(self.folder.cleanup)
     self.child = Process([sys.executable, "-c", SERVER], dict(os.environ))
 
   async def asyncTearDown(self):
     await asyncio.wait_for(self.child.close(), 10)
 
-  async def test_framing_round_trips_bytes_and_metadata_in_a_private_directory(self):
-    self.assertEqual(stat.S_IMODE(os.stat(self.child.folder.name).st_mode), 0o700)
+  async def test_private_pipe_round_trips_bytes_and_metadata(self):
     body = bytes(range(256)) * 8192
     self.assertEqual(
       await self.child.call("echo", body, {"version": "v1", "size": 42}), (body, {"version": "v1", "size": 42})
@@ -81,10 +81,20 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
       await self.child.call("echo", "too late")
     await self.child.close()
     self.assertIsNotNone(self.child.proc.poll())
-    self.assertFalse(os.path.exists(self.child.folder.name))
+    self.assertTrue(self.child.conn.closed)
+
+  async def test_long_running_command_leaves_io_thread_free_and_wakes_on_close(self):
+    asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+    marker = f"{self.folder.name}/waiting"
+    call = asyncio.create_task(self.child.call("wait", marker))
+    await wait_for_file(marker)
+    self.assertTrue(await asyncio.wait_for(asyncio.to_thread(os.path.exists, marker), 2))
+    await asyncio.wait_for(self.child.close(), 5)
+    with self.assertRaises(EOFError):
+      await asyncio.wait_for(call, 2)
 
   async def test_cancelling_an_inflight_command_kills_the_child_without_another_rpc(self):
-    marker = f"{self.child.folder.name}/waiting"
+    marker = f"{self.folder.name}/waiting"
     call = asyncio.create_task(self.child.call("wait", marker))
     await wait_for_file(marker)
     call.cancel()
@@ -94,7 +104,7 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
       await self.child.call("echo", "after cancellation")
     await asyncio.wait_for(self.child.close(), 5)
     self.assertIsNotNone(self.child.proc.poll())
-    self.assertFalse(os.path.exists(self.child.folder.name))
+    self.assertTrue(self.child.conn.closed)
 
 
 class TestProcessOwnership(unittest.TestCase):

@@ -1,4 +1,3 @@
-import asyncio
 import json
 import subprocess
 import sys
@@ -8,13 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
-import msgspec
 
-from test.helpers import BusTest, serve_control
+from test.helpers import BusTest
 from tinyrl.api import gateway
 from tinyrl.control import estimator
-from tinyrl.node import ControlClient
-from tinyrl.types import NodePlan, NodeSnapshot, Op, Run
 
 
 class TestGatewayDedupe(BusTest):
@@ -35,7 +31,7 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(r2.status_code, 200)
     self.assertEqual(r1.json()["model_id"], r2.json()["model_id"])
 
-    runs = {tr.run.id for tr in self.bus.list_training_runs() if tr.live}
+    runs = self.bus.state().jobs
     self.assertEqual(len(runs), 1)
 
   async def test_b2_save_weights_for_sampler_dedupes(self):
@@ -51,81 +47,14 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(s2.status_code, 200)
     self.assertEqual(s1.json()["request_id"], s2.json()["request_id"])
 
-    samplers = [r for r, ep in self.bus.samples.endpoints.items() if ep.live and r.startswith("samp-")]
+    runs = self.bus.state().jobs
+    samplers = [r for r in runs if r.startswith("samp-")]
     self.assertEqual(len(samplers), 1)
 
   async def test_rejects_invalid_gpus(self):
     body = {"base_model": "tiny", "user_metadata": {"openrl.gpus": 0}}
     res = await self.http.post("/api/v1/create_model", json=body)
     self.assertEqual(res.status_code, 400)
-
-  async def test_rejects_slash_in_session_and_deleted_parent_sampler(self):
-    bad = await self.http.post("/api/v1/create_model", json={"base_model": "tiny", "session_id": "bad/sess"})
-    self.assertEqual(bad.status_code, 400)
-
-    self.bus.create_run(Run("r1", "tiny", 4))
-    orig_to_thread = asyncio.to_thread
-
-    async def delete_during_estimate(fn, *args, **kwargs):
-      self.bus.delete_run("r1")
-      return await orig_to_thread(fn, *args, **kwargs)
-
-    with patch("tinyrl.api.gateway.asyncio.to_thread", side_effect=delete_during_estimate):
-      res = await self.http.post(
-        "/api/v1/save_weights_for_sampler", json={"model_id": "r1", "sampling_session_seq_id": 0}
-      )
-    self.assertEqual(res.status_code, 404)
-    self.assertEqual(list(self.bus.samples.endpoints), [])
-
-  async def test_reconnect_same_boot_id_supersedes_stale_ws_pusher(self):
-    runner, url = await serve_control(self.bus, host="127.0.0.1", port=0)
-    client = ControlClient(url)
-    try:
-      async with client.connect() as ws1:
-        await ws1.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
-        msgspec.msgpack.decode(await ws1.receive_bytes(), type=NodePlan)
-        async with client.connect() as ws2:
-          await ws2.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
-          msgspec.msgpack.decode(await ws2.receive_bytes(), type=NodePlan)
-          self.bus.create_run(Run("r1", "base", 4))
-          self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
-          pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
-          self.assertEqual([t.cmd.run for t in pushed.train], ["r1"])
-    finally:
-      await runner.cleanup()
-
-  async def test_superseded_ws_cannot_reclaim_live_ws_during_send(self):
-    from fastapi import WebSocket
-
-    paused, release = asyncio.Event(), asyncio.Event()
-    orig_send = WebSocket.send_bytes
-    calls = 0
-
-    async def slow_first_send(ws, data):
-      nonlocal calls
-      calls += 1
-      if calls == 1:
-        paused.set()
-        await release.wait()
-      return await orig_send(ws, data)
-
-    runner, url = await serve_control(self.bus, host="127.0.0.1", port=0)
-    client = ControlClient(url)
-    try:
-      with patch.object(WebSocket, "send_bytes", slow_first_send):
-        async with client.connect() as ws1, client.connect() as ws2:
-          await ws1.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
-          await asyncio.wait_for(paused.wait(), 2.0)
-          await ws2.send_bytes(msgspec.msgpack.encode(NodeSnapshot("n1", "b1", gpus=1)))
-          msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
-          release.set()
-          await asyncio.sleep(0.05)
-          self.bus.create_run(Run("r1", "base", 4))
-          self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
-          pushed = msgspec.msgpack.decode(await asyncio.wait_for(ws2.receive_bytes(), 2.0), type=NodePlan)
-          self.assertEqual([t.cmd.run for t in pushed.train], ["r1"])
-    finally:
-      await runner.cleanup()
 
 
 class TestEstimator(unittest.TestCase):

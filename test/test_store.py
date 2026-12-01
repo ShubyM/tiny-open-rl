@@ -10,7 +10,7 @@ import torch
 
 from test.helpers import BusTest, new_id
 from tinyrl.storage.store import SHARD_BYTES, Store
-from tinyrl.types import Checkpoint, Effect, NodeSnapshot, Op, Reply, Run, TrainDone
+from tinyrl.types import Checkpoint, FencedError, NodeStatus, Op, Reply, Run
 
 
 class TestStore(unittest.TestCase):
@@ -136,9 +136,12 @@ class TestStore(unittest.TestCase):
       "u8": torch.arange(7, dtype=torch.uint8),
       "bool": torch.tensor([True, False, True]),
       "bf16": torch.arange(30, dtype=torch.bfloat16),
+      "u32": torch.tensor([2**32 - 1], dtype=torch.uint32),
+      "complex": torch.tensor([3 + 4j], dtype=torch.complex64),
     }
+    tensors["shared"] = tensors["u32"]
     folder = tempfile.mkdtemp()
-    Store(root=folder).write_safetensors(0, f"{folder}/mine.safetensors", tensors, {"meta": "{}"})
+    Store(root=folder).write_safetensors(f"{folder}/mine.safetensors", tensors, {"meta": "{}"})
     got = safetensors.torch.load_file(f"{folder}/mine.safetensors")
     self.assertEqual(set(got), set(tensors))
     for k, v in tensors.items():
@@ -202,6 +205,57 @@ class TestStore(unittest.TestCase):
     later = Store(root, cache=tempfile.mkdtemp())
     self.assertTrue(torch.equal(later.get(versions[1])[0]["w"], w))
 
+  def test_peer_eviction_never_publishes_a_partial_checkpoint(self):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = f"file://{tmp}/bucket"
+      writer = Store(root, cache=f"{tmp}/writer")
+      reader = Store(root, cache=f"{tmp}/reader")
+      writer.start()
+      self.addCleanup(writer.close)
+      writer.peer = f"127.0.0.1:{writer.server.server_port}"
+      writer.stopping.set()
+      writer.uploader.join()
+      ref = writer.put({"w": torch.ones(8)}, {"lora": True, "config": {"r": 4}})
+      version = ref.partition("@")[0]
+      local = writer.objects / version
+      expected = {path.name: path.read_bytes() for path in local.iterdir()}
+      writer.upload_version(version)
+      # This node fetched its own version back after evicting it. Its original peer reference remains valid.
+      with patch("tinyrl.storage.store.CACHE_BYTES", 1):
+        writer.trim_cache()
+      writer.local_folder(version)
+
+      retired, release = threading.Event(), threading.Event()
+      remove = shutil.rmtree
+
+      def pause_during_removal(path, *args, **kwargs):
+        if Path(path) == local:
+          (local / "adapter_config.json").unlink()
+          retired.set()
+          if not release.wait(5):
+            raise TimeoutError("peer copy did not finish")
+        remove(path, *args, **kwargs)
+
+      with (
+        patch("tinyrl.storage.store.CACHE_BYTES", 1),
+        patch("shutil.rmtree", pause_during_removal),
+        ThreadPoolExecutor() as pool,
+      ):
+        task = pool.submit(writer.trim_cache)
+        try:
+          self.assertTrue(retired.wait(3))
+          copied = Path(reader.local_folder(ref)[0])
+          self.assertEqual({path.name: path.read_bytes() for path in copied.iterdir()}, expected)
+        finally:
+          release.set()
+          task.result(timeout=5)
+      self.assertFalse(local.with_suffix(".manifest").exists())
+
   def test_a_save_whose_node_is_gone_comes_from_the_bucket_or_fails(self):
     root = f"memory://tinyrl-test/{uuid.uuid4()}"
     saver, loader = Store(root, cache=tempfile.mkdtemp()), Store(root, cache=tempfile.mkdtemp())
@@ -233,7 +287,7 @@ class TestRegistry(BusTest):
     other = Checkpoint("tinker://r/weights/keep", "keep", 1, time=1.0)
     with self.bus.db:
       for row in (saved, other):
-        self.bus.put_checkpoint(row)
+        self.bus.checkpoints[row.uri] = row
     self.assertEqual(self.bus.checkpoint_version(saved.uri), "saved")
     self.assertEqual(self.bus.checkpoint_version(other.uri), "keep")
     self.assertTrue(self.bus.set_checkpoint_ttl(saved.uri, -1))
@@ -247,14 +301,11 @@ class TestRegistry(BusTest):
     uri = f"tinker://{run}/sampler_weights/session"
     self.seed_checkpoint(uri, 1, ttl=60, owned=True)
     self.bus.submit_command(run, Op.DELETE_MODEL, b"{}")
-    [t] = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).train
+    [a] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
+    [w] = a.work
     for _ in range(20):
       self.bus.set_checkpoint_ttl(uri, 600)
-    self.bus.sync(
-      NodeSnapshot(
-        "n1", "b1", gpus=1, train_done=(TrainDone(t.req_id, t.worker, True, Reply(True, "application/json", b"{}")),)
-      )
-    )
+    self.bus.finish("n1", "b1", a.worker, w.cmd.request_id, Reply(True, "application/json", b"{}"))
     self.assertFalse(self.bus.set_checkpoint_ttl(uri, 600))
     self.assertIsNone(self.bus.get_checkpoint(uri))
 
@@ -272,29 +323,25 @@ class TestRegistry(BusTest):
         uri = f"tinker://{run}/weights/final"
         self.bus.create_run(Run(run, "base", 4))
         self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [t1] = self.bus.sync(NodeSnapshot("n1", b1, gpus=1)).train
-        abandoned = t1.version
+        [a1] = (await self.bus.take("n1", b1, NodeStatus(1))).grants
+        [w1] = a1.work
+        abandoned = w1.version
         self.bus.nodes["n1"].until = 0.0
         self.bus.maintain()
 
         self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [t2] = self.bus.sync(NodeSnapshot("n2", b2, gpus=1)).train
-        version = t2.version
+        [a2] = (await self.bus.take("n2", b2, NodeStatus(1))).grants
+        [w2] = a2.work
+        version = w2.version
         winner = new.put({"w": torch.ones(2)}, version=version)
         sweep(new, grace=0)  # protected even before the reply publishes it
         reply = Reply(True, "application/json", b"{}")
-        eff_win = Effect(loaded=True, checkpoint=Checkpoint(uri, winner, 8, 1.0))
-        self.bus.sync(
-          NodeSnapshot("n2", b2, gpus=1, train_done=(TrainDone(t2.req_id, t2.worker, True, reply, effect=eff_win),))
-        )
+        self.bus.finish("n2", b2, a2.worker, w2.cmd.request_id, reply, checkpoint=Checkpoint(uri, winner, 8, 1.0))
         new.upload_pending_saves()
         late = old.put({"w": torch.zeros(2)}, version=abandoned)
         old.upload_pending_saves()
-        eff_late = Effect(loaded=True, checkpoint=Checkpoint(uri, late, 8, 1.0))
-        res = self.bus.sync(
-          NodeSnapshot("n1", b1, gpus=1, train_done=(TrainDone(t1.req_id, t1.worker, True, reply, effect=eff_late),))
-        )
-        self.assertTrue(res.reset)
+        with self.assertRaises(FencedError):
+          self.bus.finish("n1", b1, a1.worker, w1.cmd.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
         reader = Store(root, cache=tempfile.mkdtemp())
         published = self.bus.checkpoint_version(uri)
         self.assertEqual(published, winner)

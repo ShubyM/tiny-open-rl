@@ -6,19 +6,18 @@ import signal
 import tempfile
 import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
 import torch
 
 from test.execution import TestNode
-from test.helpers import BusTest, new_id, serve_control, tiny
+from test.helpers import BusTest, new_id, tiny
 from test.test_api import proto_body
 from test.test_process import require_unix
 from test.test_sampler import JOB
-from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
+from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Checkpoint, NodeSnapshot, Op, Reply, Role, Run, SampleDone, WorkerSpec, WorkerView
+from tinyrl.types import Op, Role, Run, WorkerSpec
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
 
@@ -53,7 +52,7 @@ class TestNodeDaemon(BusTest):
   async def until(self, done, node):
     async with asyncio.timeout(60):
       while not done():
-        await node.step_once()
+        await node.step_once(wait_ms=0)
         await asyncio.sleep(0.01)
 
   async def reply(self, request, node):
@@ -70,6 +69,56 @@ class TestNodeDaemon(BusTest):
     )
     await self.reply(request, node)
 
+  async def test_mixed_work_redelivery_and_sample_cancellation_preserve_training(self):
+    node = self.node(gpus=2)
+    tr, sp = new_id(), new_id()
+    self.bus.create_run(Run(tr, "tiny", 4, lora=LORA))
+    self.bus.create_run(Run(sp, "tiny", 4, role=Role.SAMPLER))
+    await self.create(tr, "tiny", node)
+    await self.reply(self.bus.submit_command(sp, Op.SAMPLE, json.dumps(JOB).encode()), node)
+    trainer = next(iter(node.processes.values()))
+    sampler = next(iter(node.samplers.values()))
+    train_call, sample_call = trainer.call, sampler.execute
+    entered, release = [], asyncio.Event()
+
+    async def hold_train(method, *args):
+      if method == "execute":
+        entered.append(args[0].request_id)
+        await release.wait()
+      return await train_call(method, *args)
+
+    async def hold_sample(cmd, *args, **kwargs):
+      entered.append(cmd.request_id)
+      await release.wait()
+      return await sample_call(cmd, *args, **kwargs)
+
+    trainer.call, sampler.execute = hold_train, hold_sample
+    training = self.bus.submit_command(tr, Op.OPTIM_STEP, b'{"adam_params":{}}')
+    cancelled, sampling = [self.bus.submit_command(sp, Op.SAMPLE, json.dumps(JOB).encode()) for _ in range(2)]
+    try:
+      await self.until(lambda: len(entered) == 3, node)
+
+      def active():
+        return {rid: task for w in node.workers.values() for (rid, _), task in w.running.items()}
+
+      tasks = active()
+      await node.step_once()
+      await asyncio.sleep(0)
+      self.assertEqual(active(), tasks)
+      self.assertCountEqual(entered, (training, cancelled, sampling))
+      self.bus.cancel_request(cancelled)
+      await node.step_once()
+      await asyncio.gather(tasks[cancelled], return_exceptions=True)
+      self.assertTrue(tasks[cancelled].cancelled())
+      self.assertEqual(set(active()), {training, sampling})
+      self.assertFalse(tasks[training].done() or tasks[sampling].done())
+    finally:
+      release.set()
+    await self.reply(training, node)
+    await self.reply(sampling, node)
+    self.assertFalse((await self.bus.wait_for_reply(cancelled, 0)).ok)
+    self.assertCountEqual(entered, (training, cancelled, sampling))
+
   async def test_a_node_makes_its_checkpoint_folders_before_any_sampler_restores(self):
     with tempfile.TemporaryDirectory() as folder:
       self.node(store=Store(f"file://{folder}/bucket", cache=f"{folder}/cache"))
@@ -77,8 +126,7 @@ class TestNodeDaemon(BusTest):
       self.assertTrue(os.path.isdir(f"{folder}/cache") and os.path.isdir(f"{folder}/local"))
 
   async def test_a_backlogged_run_yields_to_a_ready_sibling(self):
-    node, a, b = self.node(gpus=1), new_id(), new_id()
-    await node.tick()
+    node, a, b = self.node(), new_id(), new_id()
     creates = {}
     for run in (a, b):
       self.bus.create_run(Run(run, "tiny", 4, lora=LORA))
@@ -89,13 +137,12 @@ class TestNodeDaemon(BusTest):
       self.bus.submit_command(a, Op.OPTIM_STEP, b'{"adam_params":{}}')
     await node.bind("worker", a, b)
     await self.reply(creates[b], node)
-    [wid] = self.bus.workers_of(a)
-    child = node.processes[wid]
+    child = node.processes["worker"]
     self.assertLessEqual((self.bus.get_run(a))["steps"], 4)
     self.assertGreater((self.bus.queued_and_in_flight(a))["queued"], 0)
     await node.drain(a)
     self.assertEqual((self.bus.get_run(a))["steps"], 12)
-    self.assertIs(node.processes[wid], child)
+    self.assertIs(node.processes["worker"], child)
 
   async def test_a_slow_checkpoint_read_does_not_block_ready_work_or_gpu_handoff(self):
     with tempfile.TemporaryDirectory() as folder:
@@ -118,13 +165,13 @@ class TestNodeDaemon(BusTest):
       try:
         ready = self.bus.submit_command("ready", Op.SAMPLE, json.dumps(JOB).encode())
         await self.reply(ready, node)
-        resident = self.bus.workers_of("slow")[0]
+        resident = self.bus.plan_state.procs_of("slow")[0]
         await self.until(started.is_set, node)
         # Another base-model sampler takes the GPU from `resident` while `slow` is still downloading off-GPU.
         self.bus.create_run(Run("other", "other-base", 4, role=Role.SAMPLER))
         request = self.bus.submit_command("other", Op.SAMPLE, json.dumps(JOB).encode())
         await self.reply(request, node)
-        contender = self.bus.workers_of("other")[0]
+        contender = self.bus.plan_state.procs_of("other")[0]
         self.assertEqual(node.workers[resident].resident, ())
         self.assertEqual(node.workers[contender].resident, (0,))
         self.assertIsNone(await self.bus.wait_for_reply(slow, 0))
@@ -261,7 +308,7 @@ class TestNodeDaemon(BusTest):
       a, Op.CREATE_MODEL, json.dumps({"base_model": base, "rank": 0, "lora": {}}).encode()
     )
     await self.reply(req_a, node)
-    pa = self.bus.workers_of(a)[0]
+    pa = self.bus.plan_state.home[a]
     holder = node.workers[pa]
     pid = holder.model.proc.pid
     os.killpg(pid, signal.SIGSTOP)
@@ -269,11 +316,12 @@ class TestNodeDaemon(BusTest):
       request = self.bus.submit_command(
         b, Op.CREATE_MODEL, json.dumps({"base_model": base, "rank": 0, "lora": {}}).encode()
       )
-      await self.until(lambda: pa in node.maint_tasks, node)
+      await self.until(lambda: node.workers[pa].op_task is not None, node)
+      pb = self.bus.plan_state.home[b]
       self.assertEqual(holder.resident, (0,))
-      self.assertEqual(list(node.workers), [pa])  # Rule R1: never enters GPU 0 until holder finishes parking
+      self.assertNotIn(pb, node.workers)  # Rule R1: never enters GPU 0 until holder finishes parking
       before = self.bus.nodes[node.id].until
-      await node.step_once()
+      await node.step_once(wait_ms=0)
       self.assertGreater(self.bus.nodes[node.id].until, before)
     finally:
       with contextlib.suppress(ProcessLookupError):
@@ -289,7 +337,7 @@ class TestNodeDaemon(BusTest):
     run = new_id()
     self.bus.create_run(Run(run, base, 4, lora=LORA))
     await self.create(run, base, node)
-    proc = self.bus.workers_of(run)[0]
+    proc = self.bus.plan_state.home[run]
     first = node.workers[proc].model.proc.pid
     # When GPU 0 is occupied, the parked 1-GPU trainer hops to GPU 1 without restarting its subprocess.
     handle = node.workers[proc]
@@ -305,8 +353,7 @@ class TestNodeDaemon(BusTest):
     os.killpg(first, signal.SIGKILL)
     await self.until(lambda: proc not in node.workers, node)
     await self.create(run, base, node)
-    [new_proc] = self.bus.workers_of(run)
-    self.assertNotEqual(node.workers[new_proc].model.proc.pid, first)
+    self.assertNotEqual(node.workers[proc].model.proc.pid, first)
 
   async def test_the_node_uploads_what_its_model_saved(self):
     with tempfile.TemporaryDirectory() as folder:
@@ -365,7 +412,7 @@ class TestNodeDaemon(BusTest):
     self.assertLessEqual(len(parks), 3)
 
   async def test_a_swap_waits_for_an_open_training_step_to_finish(self):
-    self.enterContext(patch("tinyrl.control.policy.QUANTUM_MS", 40))
+    self.enterContext(patch("tinyrl.control.grants.QUANTUM_MS", 40))
     node = self.node(gpus=1)
     a, b = new_id(), new_id()
     self.bus.create_run(Run(a, "tiny-a", 4, account="acct-a", lora=LORA))
@@ -411,7 +458,7 @@ class TestNodeDaemon(BusTest):
     old_boot = node.boot_id
     child = node.workers["worker"].model
     self.bus.expire_node(node.id, old_boot)
-    ok = await node.step_once()
+    ok = await node.step_once(wait_ms=0)
     self.assertFalse(ok)
     self.assertTrue(child.closed)
     self.assertEqual(node.workers, {})
@@ -445,7 +492,7 @@ class TestNodeDaemon(BusTest):
     req = self.bus.submit_command(b, Op.CREATE_MODEL, json.dumps({"base_model": "b", "rank": 4, "lora": LORA}).encode())
     try:
       await self.until(parking.is_set, node)
-      snap = self.background(node._save_run("holder", holder, a))
+      snap = self.background(node.detach_run(holder, a, drop=True))
       for _ in range(5):
         await asyncio.sleep(0)
       self.assertFalse(snap.done())
@@ -453,7 +500,7 @@ class TestNodeDaemon(BusTest):
     finally:
       release.set()
     await snap
-    self.assertIsNotNone(node.pending_saves["holder", a].version)
+    self.assertIsNotNone(self.bus.get_run(a)["snapshot"])
     self.assertEqual(overlap, [])
     await self.reply(req, node)
 
@@ -492,82 +539,6 @@ class TestNodeDaemon(BusTest):
     self.assertEqual(seen_env["full"], "1")
     self.assertEqual(seen_resume, [("lora", (0,)), ("full", ())])
     self.assertEqual(node.workers["full"].bound, (1,))
-
-  async def test_oversized_done_buffer_chunks_across_ws_frames(self):
-    runner, url = await serve_control(self.bus, host="127.0.0.1", port=0)
-    with tempfile.TemporaryDirectory() as tmp:
-      daemon = NodeDaemon(ControlClient(url), gpus=1, node="n1", gpu_mib=0, store=Store(root=tmp))
-      try:
-        self.bus.create_run(Run("s1", "base", 4, role=Role.SAMPLER))
-        reqs = [self.bus.submit_command("s1", Op.SAMPLE, b"{}") for _ in range(4)]
-        plan = self.bus.sync(NodeSnapshot("n1", daemon.boot_id, gpus=1))
-        big = b"x" * (5 * 2**20)
-        for call in plan.sample:
-          daemon.sample_done[call.req_id] = SampleDone(
-            call.req_id, call.worker, call.attempt, True, Reply(True, "application/octet-stream", big)
-          )
-        async with daemon.control.connect() as ws:
-          serve_task = asyncio.create_task(daemon.serve_socket(ws, 0.05, None))
-          try:
-            async with asyncio.timeout(5):
-              while daemon.sample_done:
-                await asyncio.sleep(0.02)
-          finally:
-            serve_task.cancel()
-            with contextlib.suppress(BaseException):
-              await serve_task
-        for req in reqs:
-          self.assertEqual(len((await self.bus.wait_for_reply(req, 0)).body), len(big))
-      finally:
-        await daemon.close()
-        await runner.cleanup()
-
-  async def test_spawn_failure_emits_terminal_done(self):
-    daemon = self.node(real=True)
-    daemon.spawn = Mock(side_effect=OSError("cannot allocate tempdir"))
-    self.bus.create_run(Run("r1", "base", 4))
-    req = self.bus.submit_command("r1", Op.CREATE_MODEL, b"{}")
-    await daemon.step_once()
-    await asyncio.sleep(0.02)
-    await daemon.step_once()
-    reply = await self.bus.wait_for_reply(req, 0)
-    self.assertFalse(reply.ok)
-    self.assertIn("cannot allocate tempdir", reply.body.decode())
-    self.assertEqual(self.bus.queued_and_in_flight("r1")["in_flight"], [])
-
-  async def test_stage_version_error_reclaims_sample_without_killing_worker(self):
-    daemon = self.node(real=True)
-    model = SimpleNamespace(execute=AsyncMock(), close=AsyncMock(), resume=AsyncMock(), proc=None)
-    spec = WorkerSpec(Role.SAMPLER, "base", lora=True)
-    daemon.workers["w1"] = WorkerHandle("w1", spec, model, resident=(0,))
-    daemon.stage_version = AsyncMock(side_effect=ValueError("cache evicted"))
-    self.bus.put_checkpoint(Checkpoint("tinker://tr/sampler_weights/s0", "v1", 10, 1.0))
-    self.bus.create_run(Run("samp-1", "base", 4, role=Role.SAMPLER, model_path="tinker://tr/sampler_weights/s0"))
-    req = self.bus.submit_command("samp-1", Op.SAMPLE, b"{}")
-    plan = self.bus.sync(
-      NodeSnapshot("node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=("v1",))
-    )
-    [sample_call] = plan.sample
-    done = await daemon.execute_sample(sample_call)
-    self.assertEqual((done.ok, done.dead, done.reply), (False, False, None))
-    self.assertIn("w1", daemon.workers)
-    model.close.assert_not_awaited()
-    self.bus.sync(
-      NodeSnapshot(
-        "node", daemon.boot_id, gpus=1, workers=(WorkerView("w1", spec, (0,)),), staged=(), sample_done=(done,)
-      )
-    )
-    self.assertIn("w1", self.bus.nodes["node"].workers)
-    self.assertEqual(self.bus.queued_and_in_flight("samp-1"), {"live": True, "queued": 1, "in_flight": []})
-    self.assertIsNone(await self.bus.wait_for_reply(req, 0))
-
-  async def test_worker_handle_close_bounds_retries_and_clears_resident(self):
-    model = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("stuck")))
-    handle = WorkerHandle("w1", WorkerSpec(), model, resident=(0,))
-    with patch("tinyrl.node.TICK", 0.001):
-      await asyncio.wait_for(handle.close(), 1.0)
-    self.assertEqual(handle.resident, ())
-    self.assertEqual(model.close.await_count, 5)
 
 
 if __name__ == "__main__":

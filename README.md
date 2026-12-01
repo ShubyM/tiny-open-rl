@@ -20,74 +20,78 @@ sampler_path = trainer.save_weights_for_sampler("step-100").result().path
 ## Quickstart
 
 ```sh
-pip install -e ".[worker]"      # or `pip install -e .` on a CPU-only gateway host
-python -m tinyrl.api.gateway &  # Tinker HTTP API and controller (:8000) — or `tinyrl-gateway`
-python -m tinyrl.node           # runs assigned tasks on local GPUs — or `tinyrl-node`
+pip install -e ".[worker]"
+tinyrl-gateway &  # Tinker API on port 8000
+tinyrl-node       # runs assigned work on local GPUs
 ```
 
-Run one `gateway` (persisting durable state in `TINYRL_DB`) and one `node` daemon per GPU machine (set `CONTROL_URL`, `GPUS`).
+Install `pip install -e .` on a controller-only machine. Run one gateway with its SQLite file at `TINYRL_DB` and one node daemon per GPU machine. Set `CONTROL_URL` to the gateway and `GPUS` to the local GPU count.
 
 - **Checkpoints:** Stored under `CKPT/objects/<version>` (default `/tmp/tinyrl`). Point `CKPT` at a bucket (`gs://...`, `s3://...`; `pip install .[gcs]` for GCS) to persist and share checkpoints across nodes.
-- **Kubernetes:** Build [Dockerfile](Dockerfile) (default GPU `node` stage; optional `--target gateway` for a slim CPU-only gateway image), set `CKPT` in [k8s/kustomization.yaml](k8s/kustomization.yaml), and run `kubectl apply -k k8s/` on nodes labeled `tinyrl-gpu=true`. Verify cluster resilience with `python k8s/e2e.py`. See [docs/kubernetes.md](docs/kubernetes.md).
+- **Kubernetes:** Build [Dockerfile](Dockerfile), set `CKPT` in [k8s/kustomization.yaml](k8s/kustomization.yaml), and run `kubectl apply -k k8s/` on nodes labeled `tinyrl-gpu=true`. Verify cluster resilience with `python k8s/e2e.py`. See [docs/kubernetes.md](docs/kubernetes.md).
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-  G["Gateway + Controller (CPU)"] <-->|SQLite WAL| D[("Relational State")]
-  N["Node daemon (GPU)"] <-->|"/internal/ws (msgpack)"| G
+  G["Gateway + Ledger"] <-->|SQLite WAL| D[("Durable State")]
+  N["Node daemon"] <-->|"take / finish / detach"| G
   N -->|Unix IPC| T["Trainer ranks"]
   N -->|Engine calls| V["vLLM"]
-  T & V <-->|"Checkpoints + stability blobs"| C[("Store")]
+  T & V <-->|Checkpoints| C[("Store")]
 ```
 
-Each GPU node holds one full-duplex msgpack WebSocket (`/internal/ws`) to the controller. Treating GPU VRAM across the fleet as a directly paged cache of training runs and sampler engines, nodes send full level-triggered `NodeSnapshot`s and receive `NodePlan`s containing desired `WorkerGoal`s (GPU block + `keep_runs`), `TrainCall`/`SampleCall` dispatches, `want_samples`, off-GPU staging/sweep directives, and `ack` keys. Nodes reconcile `park`, `resume`, `drop`, save-on-evict, and `stop` locally against `WorkerGoal`, buffering `TrainDone`/`SampleDone`/`SavedSnap` until acknowledged. Outstanding GPU grants reserve one quantum in EEVDF projected lag before the next grant is chosen.
+Each GPU node calls `take` with its capacity, resident workers, active requests, and staged checkpoints. The controller chooses a worker, a GPU block, and the exact training command or sample batch. Outstanding work counts toward an account’s share on the next node’s pull. The daemon stages, parks, and resumes its workers to carry out the grant, then calls `finish` with the result and measured GPU time. When a training run moves, `detach` publishes its snapshot before the source worker releases it.
 
-- **Durable training (SQLite), RAM sampling (`SamplePool`):** Stateful `TrainingRun`s follow `fresh -> live <-> saved -> lost -> deleted` directly in [db.py](tinyrl/control/db.py) (`training_runs`, `SCHEMA_VERSION = 3`, the sole module speaking SQL, with normalized columns, SQL search/cursor pagination, and zero RAM mirror in `Controller`). Stateless sampling endpoints, byte-bounded queues, LRU replies, dedup, and cursor-based completion polling live strictly in RAM inside [samples.py](tinyrl/control/samples.py) with `429` backpressure, `410` on evicted promises, submission-time version pinning, and attempt-fenced failover.
-- **Layered EEVDF fleet paging:** [policy.py](tinyrl/control/policy.py) holds pure waterfilling, EEVDF + projected lag, sample admission, and GPU/node math; [pager.py](tinyrl/control/pager.py) keeps private per-worker `(node_id, wid)` quantum/grace timers (pruned each pass) and emits `WorkerGoal`s + staging while claiming ready work; and [controller.py](tinyrl/control/controller.py) coordinates SQLite, `SamplePool`, live `NodeConn`s, and the swappable `scheduler` over `sync(NodeSnapshot) -> NodePlan`.
-- **Trainers, samplers, and store:** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward, fp32 master weights + AdamW state, `cispo`/`dro`/`gspo`/`stable_reinforce` and FX custom losses ([losses.py](tinyrl/workers/losses.py)), and pinned host-memory parking. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) stores immutable `safetensors` checkpoints and `stable_reinforce` top-k blobs across local cache, peer HTTP, and async bucket uploads, with SQLite recording only byte-range metadata.
+The first startup migrates PR 139’s SQLite database in one transaction. The gateway and daemons use the same pull protocol, so upgrade them together after draining the old daemons.
+
+- **Durable training, RAM sampling:** Training runs follow an explicit `fresh -> live <-> saved -> lost -> deleted` lifecycle in SQLite WAL ([ledger.py](tinyrl/control/ledger.py), [db.py](tinyrl/control/db.py)). High-QPS sampling queues and bounded LRU replies live in RAM ([samples.py](tinyrl/control/samples.py)) with `429` backpressure and `410` on evicted promises so the SDK retries transparently.
+- **Fleet scheduling.** Placement groups compatible LoRA runs, sizes sampler pools, and rebalances workers. On each pull, the controller chooses GPU blocks using reported occupancy and accounts for both measured GPU time and outstanding work. [Placement](tinyrl/control/scheduler.py) · [GPU grants](tinyrl/control/grants.py)
+- **Trainers, samplers, and store:** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward, fp32 master weights + AdamW state, `cispo`/`dro`/`gspo`/`stable_reinforce` losses, and pinned host-memory parking. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) handles immutable `safetensors` checkpoints across local cache, peer HTTP, and async bucket uploads. SQLite records top-k inputs from the accepted sample and pins them when a `stable_reinforce` command is queued.
 
 ## Code layout
 
-`tinyrl/` is organized into two independent runtime planes (CPU control/gateway vs. GPU node/workers) over a shared leaf/protocol layer—enforced as a strict acyclic DAG by [test/test_architecture.py](test/test_architecture.py) (`python sz.py` counts token-bearing lines). Start with [controller.py](tinyrl/control/controller.py), [pager.py](tinyrl/control/pager.py), and [policy.py](tinyrl/control/policy.py).
+`tinyrl/` is kept small (`python sz.py` counts token-bearing lines). Start with [ledger.py](tinyrl/control/ledger.py) and [node.py](tinyrl/node.py).
 
-| Layer | File | Responsibility |
-|---|---|---|
-| **Core / Protocol** | [tinyrl/types.py](tinyrl/types.py) | Stdlib-only domain types, `Charge`, node protocol frames, and custom-loss validator |
-| | [tinyrl/helpers.py](tinyrl/helpers.py) | Cached env var lookup (`getenv`), `atomic_dir`, and NVTX `span` |
-| | [tinyrl/wire.py](tinyrl/wire.py) | Tinker protobufs (`tinyrl/proto/`), numpy encoding, and stability packing |
-| **Storage** | [tinyrl/storage/store.py](tinyrl/storage/store.py) | Safetensors + blob I/O, local cache, peer reads, async uploads, and sweep |
-| | [tinyrl/storage/models.py](tinyrl/storage/models.py) | Base-model fetching and local caching |
-| **Control (CPU)** | [tinyrl/control/db.py](tinyrl/control/db.py) | Sole SQLite WAL module (`SCHEMA_VERSION = 3`, `training_runs`, normalized columns, SQL search/pagination, GC) |
-| | [tinyrl/control/samples.py](tinyrl/control/samples.py) | In-RAM `SamplePool`: stateless endpoints, byte-bounded queues, LRU replies, dedup, and cursor polling |
-| | [tinyrl/control/policy.py](tinyrl/control/policy.py) | Pure waterfilling, EEVDF + projected lag, sample admission, GPU block selection, and placement |
-| | [tinyrl/control/pager.py](tinyrl/control/pager.py) | Worker eviction, placement, staging, projected-lag grants, `WorkerGoal` planning, and private EEVDF timers |
-| | [tinyrl/control/controller.py](tinyrl/control/controller.py) | Thin coordinator over SQLite, `SamplePool`, live `NodeConn`s, and level-triggered `sync()` |
-| | [tinyrl/control/estimator.py](tinyrl/control/estimator.py) | Framework-free model memory and GPU-width estimation |
-| **Gateway (CPU)** | [tinyrl/api/gateway.py](tinyrl/api/gateway.py) | Tinker HTTP routes, `/internal/ws` channel, streaming TTL-evicted external weights, and `/metrics` |
-| **Node (GPU)** | [tinyrl/node.py](tinyrl/node.py) | Level-triggered `NodePlan` reconciler, `train`/`sample` executor, `/internal/ws` client, staging, sweep, and drain |
-| | [tinyrl/workers/accounting.py](tinyrl/workers/accounting.py) | Monotonic GPU-time `Wave` accounting across overlapping calls |
-| | [tinyrl/workers/process.py](tinyrl/workers/process.py) | Private Unix IPC and owned process-group supervision |
-| | [tinyrl/workers/trainer.py](tinyrl/workers/trainer.py) | Synchronous trainer command loop, stability fetch, and checkpoint metadata |
-| | [tinyrl/workers/losses.py](tinyrl/workers/losses.py) | Built-in RL losses and PyTorch FX custom-loss executor |
-| | [tinyrl/workers/model.py](tinyrl/workers/model.py) | PyTorch/PEFT/FSDP2 training, token batching, chunked logprobs, and host parking |
-| | [tinyrl/workers/sampler.py](tinyrl/workers/sampler.py) | Coalesced checkpoint loading, sample encoding, and Store-backed stability blobs |
-| | [tinyrl/workers/vllm.py](tinyrl/workers/vllm.py) | vLLM engine lifecycle, checkpoint loading, and sleep/wake |
-| | [tinyrl/workers/snapshot.py](tinyrl/workers/snapshot.py) | CRIU snapshots and restores for vLLM |
+| File | Responsibility |
+|---|---|
+| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Sessions, runs, checkpoints, placement loop, and `take`/`finish`/`detach` |
+| [tinyrl/control/inbox.py](tinyrl/control/inbox.py) | Model queues, physical claims, replies and request deduplication |
+| [tinyrl/control/samples.py](tinyrl/control/samples.py) | Bounded sampling replies and per-client completion cursors |
+| [tinyrl/control/nodes.py](tinyrl/control/nodes.py) | Live-node registry, lease expiry, and durable `boot_id` fencing |
+| [tinyrl/control/db.py](tinyrl/control/db.py) | SQLite WAL store, rollback-safe write-through tables, and request/reply blobs |
+| [tinyrl/control/scheduler.py](tinyrl/control/scheduler.py) | Pure cluster placement (`run -> proc -> node`) and account lag updates |
+| [tinyrl/control/fairness.py](tinyrl/control/fairness.py) | Account waterfilling, run/sample selection, and GPU block planning |
+| [tinyrl/control/grants.py](tinyrl/control/grants.py) | GPU turn selection and fair-share adjustments for outstanding grants |
+| [tinyrl/workers/accounting.py](tinyrl/workers/accounting.py) | Monotonic GPU-time accounting across overlapping calls |
+| [tinyrl/node.py](tinyrl/node.py) | Local worker reconciliation, GPU handoff, off-GPU staging, drain, and RPC client |
+| [tinyrl/workers/process.py](tinyrl/workers/process.py) | Private Unix IPC and owned process-group supervision |
+| [tinyrl/control/estimator.py](tinyrl/control/estimator.py) | Framework-free model memory and GPU-width estimation |
+| [tinyrl/api/gateway.py](tinyrl/api/gateway.py) | Tinker HTTP routes, `/internal/{method}` RPC, checkpoints, and `/metrics` |
+| [tinyrl/wire.py](tinyrl/wire.py) | Tinker protobufs, numpy encoding, and stability packing |
+| [tinyrl/types.py](tinyrl/types.py) | Domain types, node observations, and GPU grants |
+| [tinyrl/workers/trainer.py](tinyrl/workers/trainer.py) | Synchronous trainer command loop and checkpoint metadata |
+| [tinyrl/workers/model.py](tinyrl/workers/model.py) | PyTorch/PEFT training, RL losses, token batching, and host parking |
+| [tinyrl/workers/sampler.py](tinyrl/workers/sampler.py) | Engine calls and encoding sample replies with optional top-k data |
+| [tinyrl/workers/vllm.py](tinyrl/workers/vllm.py) | vLLM engine lifecycle, checkpoint loading, and sleep/wake |
+| [tinyrl/workers/snapshot.py](tinyrl/workers/snapshot.py) | CRIU snapshots and restores for vLLM |
+| [tinyrl/storage/store.py](tinyrl/storage/store.py) | Safetensors I/O, local cache, peer reads, and async uploads |
+| [tinyrl/storage/models.py](tinyrl/storage/models.py) | Base-model fetching and local caching |
+| [tinyrl/trace.py](tinyrl/trace.py) | NVTX ranges for Nsight Systems |
 
 ## Configuration
 
 | Area | Variables |
 |---|---|
-| **Core** | `TINYRL_DB` (`/tmp/tinyrl.db`), `CONTROL_URL` (`http://127.0.0.1:8000`), `PORT` (`8000`), `WS_MAX_BYTES`, `DONE_FRAME_BYTES`, `GPUS` (`1`), `GPU_MEMORY_MIB`, `DRAIN_S` (`20`), `LEASE_MS`, `TICK`, `TICK_MS`, `WAIT`, `REPLY_TTL`, `SESSION_TTL`, `SESSION_GRACE` |
+| **Core** | `TINYRL_DB` (`/tmp/tinyrl.db`), `CONTROL_URL` (`http://127.0.0.1:8000`), `PORT` (`8000`), `GPUS` (`1`), `GPU_MEMORY_MIB`, `DRAIN_S` (`20`), `LEASE_MS`, `TICK`, `TICK_MS`, `WAIT`, `REPLY_TTL`, `SESSION_TTL`, `SESSION_GRACE` |
 | **Storage** | `CKPT` (`/tmp/tinyrl`), `CKPT_CACHE`, `CKPT_CACHE_BYTES`, `CKPT_TTL`, `STABILITY_TTL`, `STABILITY_BYTES`, `SHARD_BYTES`, `SWEEP_S`, `MODEL_CACHE`, `MODEL_MIRROR` |
 | **Scheduling** | `QUANTUM_MS` (`2000`), `MAX_QUANTUM_MS` (`15000`), `SWITCH_BUDGET` (`0.1`), `CYCLE_GRACE_MS` (`100`), `REBALANCE_MS` (`20000`), `SAMPLE_QUEUE_BYTES`, `SAMPLE_REPLY_BYTES` |
-| **Execution** | `TOKEN_BUDGET`, `CHUNK`, `GRAD_CKPT`, `ENGINE`, `VLLM_ARGS`, `TINYRL_KV_BYTES`, `STABILITY_TOPK`, `TINYRL_SNAPSHOTS`, `DEBUG=1` |
+| **Execution** | `TOKEN_BUDGET`, `CHUNK`, `GRAD_CKPT`, `ENGINE`, `VLLM_ARGS`, `STABILITY_TOPK`, `TINYRL_SNAPSHOTS`, `DEBUG=1` |
 
 ## Test
 
 ```sh
-python -m unittest discover -s test -t .                            # isolated SQLite Controller per test
+python -m unittest discover -s test -t .                            # isolated SQLite Ledger per test
 TINKER_PYTHON=$(which python) python -m unittest test.test_tinker  # end-to-end via examples/tinker_sdk.py
 python -m test.mutation                                             # control-plane mutation tests
 SEED=3 CHAOS=1 python -m test.stress_fleet                          # randomized chaos & fleet stress test

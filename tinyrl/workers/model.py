@@ -6,25 +6,29 @@ import contextlib
 import copy
 import logging
 import math
+from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import transformers
-from peft import LoraConfig
+from peft import LoraConfig, get_peft_model_state_dict
 from peft.helpers import disable_input_dtype_casting
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-from torch.distributed.tensor import DTensor, distribute_tensor
+from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 from tinyrl import wire
 from tinyrl.helpers import getenv
 from tinyrl.storage import models
-from tinyrl.storage.store import nbytes, pinned_bytes
-from tinyrl.workers.losses import LOSSES, eval_custom_loss
+from tinyrl.storage.store import nbytes, read_checkpoint
+from tinyrl.types import Residency, Run
+from tinyrl.workers.losses import LOSSES, custom_objective
 
 LigerFusedLinearCrossEntropyLoss = apply_liger = None
 with contextlib.suppress(ImportError):
@@ -68,38 +72,39 @@ def token_budget(lm: PreTrainedModel) -> int:
 def batches(lengths: list[int], budget: int) -> list[list[int]]:
   """Group sequences into passes, shortest first so a pass pads little. A sequence starts a new pass if joining the current one would go over the token budget, or make the pass more than 25% padding."""
   passes: list[list[int]] = []
-  for i in sorted(range(len(lengths)), key=lambda i: lengths[i]):
-    if passes:
-      current = passes[-1]
-      padded = lengths[i] * (len(current) + 1)  # sequence i is the pass's longest, since they're sorted
-      real = lengths[i] + sum(lengths[j] for j in current)
-      if padded <= budget and padded - real <= padded / 4:
-        current.append(i)
-        continue
-    passes.append([i])
+  real = 0
+  for i in sorted(range(len(lengths)), key=lengths.__getitem__):
+    padded = lengths[i] * (len(passes[-1]) + 1) if passes else 0
+    if not passes or padded > budget or real + lengths[i] < 0.75 * padded:
+      passes.append([])
+      real = 0
+    passes[-1].append(i)
+    real += lengths[i]
   return passes
 
 
-def pad(rows: list[np.ndarray], lengths: list[int], dtype, device: torch.device, fill=0) -> torch.Tensor:
+def pad(rows, lengths, dtype, device, *, default=0, fill=0) -> torch.Tensor:
   """Right-pad rows into one [rows, max(lengths), *tail] tensor, keeping the first lengths[i] values of row i."""
   width = -(-max(lengths) // 128) * 128 if device.type == "cuda" else max(lengths)
-  out = np.full((len(rows), width, *rows[0].shape[1:]), fill, dtype)
+  trailing = next((row.shape[1:] for row in rows if row is not None), ())
+  out = np.full((len(rows), width, *trailing), fill, dtype)
   for i, (row, n) in enumerate(zip(rows, lengths)):
-    out[i, :n] = row[:n]
+    if row is not None:
+      out[i, :n] = row[:n]
+    elif default != fill:
+      out[i, :n] = default
   return torch.from_numpy(out).to(device)
 
 
-def align_stability(
-  data: list[wire.Datum], lengths: list[int], stability: dict[str, bytes] | None
-) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
-  """Validate StableReinforce provenance spans and build per-datum (topk_ids, topk_lps, sampled_mask)."""
+def align_stability(data: list[wire.Datum], lengths: list[int], stability: dict[str, bytes] | None) -> list[wire.Datum]:
+  """Attach the sampler head and validity mask to each datum for ordinary minibatching."""
   unpacked = {sid: wire.unpack_stability(raw) for sid, raw in (stability or {}).items()}
   k = max((ids.shape[1] for ids, _ in unpacked.values()), default=1)
-  all_ids, all_lps, all_mask = [], [], []
+  aligned = []
   for d, n in zip(data, lengths):
     if not d.model_spans or not d.loss_spans:
       raise ValueError("stable_reinforce requires both model_input_spans and loss_fn_input_spans on every datum")
-    if not any(s.kind == "sampled" for s in d.loss_spans):
+    if not any(isinstance(s, wire.SampledSpan) for s in d.loss_spans):
       raise ValueError("stable_reinforce requires at least one SampledProvenanceSpan in loss_fn_input_spans")
     ids = np.zeros((n, k), np.int64)
     lps = np.full((n, k), wire.MASK_LOGPROB, np.float32)
@@ -107,7 +112,7 @@ def align_stability(
     pos = 0
     for s in d.loss_spans:
       end = min(pos + s.length, n)
-      if s.kind == "sampled":
+      if isinstance(s, wire.SampledSpan):
         if s.offset != 0:
           raise ValueError(f"SampledProvenanceSpan in loss_fn_input_spans must have offset=0, got {s.offset}")
         if (rec := unpacked.get(s.sequence_id)) is None:
@@ -127,28 +132,37 @@ def align_stability(
     adv = d.inputs.get("advantages")
     if adv is not None and np.any((adv[:n] != 0) & (mask == 0)):
       raise ValueError("every token with nonzero advantage must fall under a SampledProvenanceSpan")
-    all_ids.append(ids)
-    all_lps.append(lps)
-    all_mask.append(mask)
-  return all_ids, all_lps, all_mask
+    inputs = d.inputs | {"topk_ids": ids, "samp_head_logp": lps, "sampled_mask": mask}
+    aligned.append(replace(d, inputs=inputs))
+  return aligned
 
 
-def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.device) -> dict[str, torch.Tensor]:
-  """Pad one pass's sequences into the tensors the model and the losses take."""
+def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.device, loss_fn: str) -> dict:
+  """Right-pad only the inputs consumed by this loss. Custom FX graphs get each datum's original inputs."""
 
-  def column(name: str, default: float, dtype) -> torch.Tensor:
-    return pad([d.inputs.get(name, np.full(n, default)) for d, n in zip(data, lengths)], lengths, dtype, device)
+  def column(name, default=0, dtype=np.float32):
+    rows = [d.inputs.get(name) for d in data]
+    fill = wire.MASK_LOGPROB if name == "samp_head_logp" else 0
+    return pad(rows, lengths, dtype, device, default=default, fill=fill)
 
-  out = {
+  args = {
     "ids": pad([d.tokens for d in data], lengths, np.int64, device),
-    "targets": column("target_tokens", 0, np.int64),
-    "weights": column("weights", 1.0, np.float32),
-    "sampler_logprobs": column("logprobs", 0.0, np.float32),
-    "advantages": column("advantages", 0.0, np.float32),
+    "targets": column("target_tokens", dtype=np.int64),
   }
-  if any("sequence_ratio_mask" in d.inputs for d in data):
-    out["sequence_ratio_mask"] = column("sequence_ratio_mask", 0.0, np.float32)
-  return out
+  if loss_fn == "custom":
+    return args
+  args["weights"] = column("weights", 1)
+  if loss_fn != "cross_entropy":
+    args.update(sampler_logprobs=column("logprobs"), advantages=column("advantages"))
+  if loss_fn == "gspo" and any("sequence_ratio_mask" in d.inputs for d in data):
+    args["sequence_ratio_mask"] = column("sequence_ratio_mask")
+  if loss_fn == "stable_reinforce":
+    args.update(
+      topk_ids=column("topk_ids", dtype=np.int64),
+      samp_head_logp=column("samp_head_logp", wire.MASK_LOGPROB),
+      sampled_mask=column("sampled_mask"),
+    )
+  return args
 
 
 def target_logprobs(
@@ -175,28 +189,21 @@ def target_logprobs(
     loss = LigerFusedLinearCrossEntropyLoss(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
     return -loss.view(targets.shape)
 
-  def chunk_lp(h: torch.Tensor, t: torch.Tensor, tk: torch.Tensor | None = None):
+  def chunk_lp(h: torch.Tensor, t: torch.Tensor):
     logits = head(h)
     if softcap:
       logits = torch.tanh(logits / softcap) * softcap
     logits = logits.float()
-    lse = logits.logsumexp(-1)
-    lp = logits.gather(-1, t[:, None])[:, 0] - lse
-    return lp if tk is None else (lp, logits.gather(-1, tk) - lse[:, None])
+    return logits.gather(-1, t) - logits.logsumexp(-1, keepdim=True)
 
-  if topk_ids is None and targets.ndim == 2:
-    chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK))
-    return torch.cat([checkpoint(chunk_lp, h, t, use_reentrant=False) for h, t in chunks]).view(targets.shape)
+  selected = targets.reshape(len(hidden), -1)
+  if topk_ids is not None:
+    selected = torch.cat((selected, topk_ids.reshape(len(hidden), -1)), dim=-1)
+  chunks = zip(hidden.split(CHUNK), selected.split(CHUNK))
+  lp = torch.cat([checkpoint(chunk_lp, h, t, use_reentrant=False) for h, t in chunks])
   if topk_ids is None:
-    k = targets.shape[-1]
-    chunks = zip(hidden.split(CHUNK), targets.reshape(-1, k).split(CHUNK))
-    return torch.cat([checkpoint(chunk_lp, h, tk[:, 0], tk, use_reentrant=False)[1] for h, tk in chunks]).view(
-      targets.shape
-    )
-  k = topk_ids.shape[-1]
-  chunks = zip(hidden.split(CHUNK), targets.flatten().split(CHUNK), topk_ids.reshape(-1, k).split(CHUNK))
-  pairs = [checkpoint(chunk_lp, h, t, tk, use_reentrant=False) for h, t, tk in chunks]
-  return torch.cat([p[0] for p in pairs]).view(targets.shape), torch.cat([p[1] for p in pairs]).view(*targets.shape, k)
+    return lp.view(targets.shape)
+  return lp[:, 0].view(targets.shape), lp[:, 1:].view(topk_ids.shape)
 
 
 # ***** model *****
@@ -207,18 +214,29 @@ def local_tensor(t: torch.Tensor) -> torch.Tensor:
 
 
 def full_tensor(t: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
-  if not isinstance(t, DTensor):
-    return t.to(dtype) if dtype else t
-  if not t._local_tensor.is_cuda:
-    # Parked shards and host-offloaded AdamW moments gather over gloo without touching the GPU.
-    local = t._local_tensor.to(dtype) if dtype else t._local_tensor
+  if isinstance(t, DTensor) and t.device_mesh.device_type != t._local_tensor.device.type:
+    # Host-offloaded shards retain their original CUDA mesh. Rebind before any
+    # DTensor operation, including detach, so parked snapshots never touch CUDA.
     mesh = DeviceMesh.from_group(t.device_mesh.get_group(), "cpu")
-    return DTensor.from_local(local, mesh, t.placements, shape=t.shape, stride=t.stride()).full_tensor()
-  return (t.to(dtype) if dtype else t).full_tensor()
+    t = DTensor.from_local(t._local_tensor, mesh, t.placements, shape=t.shape, stride=t.stride())
+  t = t.detach()
+  if dtype:
+    t = t.to(dtype)
+  return t.full_tensor() if isinstance(t, DTensor) else t
 
 
-def like_param(t: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
-  return distribute_tensor(t.to(p.device), p.device_mesh, p.placements) if isinstance(p, DTensor) else t.to(p.device)
+def restore_tensor(value: torch.Tensor, p: torch.Tensor, device, *, out=None) -> torch.Tensor:
+  """Copy this rank's interval directly from the mapped checkpoint into its final placement."""
+  if isinstance(p, DTensor):
+    (chunk,) = p.__create_chunk_list__()
+    for axis, (start, size) in enumerate(zip(chunk.offsets, chunk.sizes)):
+      value = value.narrow(axis, start, size)
+  elif out is None:
+    return value.to(device=device, dtype=p.dtype)
+  if out is None:
+    out = torch.empty_like(p, device=device)
+  local_tensor(out).copy_(value)
+  return out
 
 
 def load(name: str) -> PreTrainedModel:
@@ -244,6 +262,11 @@ def load(name: str) -> PreTrainedModel:
   return lm
 
 
+def adapter_name(run: str) -> str:
+  """PEFT registers each adapter as a Torch submodule, including for arbitrary client run names."""
+  return "r" + run.encode().hex()
+
+
 def lora_targets(lm: PreTrainedModel, config: dict) -> list[str]:
   targets = ["q_proj", "k_proj", "v_proj", "o_proj"] if config.get("train_attn", True) else []
   targets += ["gate_proj", "up_proj", "down_proj"] if config.get("train_mlp", True) else []
@@ -260,16 +283,32 @@ class GradientRecoveryError(RuntimeError):
   """Every rank consumed the same pending warning before entering the optimizer step."""
 
 
+@dataclass
+class TrainableRun:
+  params: dict[str, torch.nn.Parameter]
+  optimizer: torch.optim.AdamW | None = None
+  updated: bool = False
+  needs_recovery: bool = False
+  receipt: Residency | None = None  # cleared as soon as weights, gradients, or recovery state change
+
+  def observe(self, *, revision=None, snapshot=None):
+    self.receipt = Residency(any(p.grad is not None for p in self.params.values()), revision, snapshot)
+    return self.receipt
+
+  def adam(self) -> torch.optim.AdamW:
+    if self.optimizer is None:
+      params = list(self.params.values())
+      self.optimizer = torch.optim.AdamW(params, fused=bool(params and params[0].is_cuda))
+    return self.optimizer
+
+
 class Model:
   """A base model and the runs training on it: a LoRA adapter per run, or the whole model for one full fine-tune."""
 
   def __init__(self, load: Callable[[str], PreTrainedModel] = load):
     self.load, self.lm, self.base, self.lora, self.dtype = load, None, "", True, torch.float32
-    self.params: dict[str, dict[str, torch.nn.Parameter]] = {}  # canonical name -> trainable parameter
-    self.optimizers: dict[str, torch.optim.AdamW] = {}
-    self.pinned: dict[int, torch.Tensor] = {}
-    self.dirty, self.needs_recovery = set(), set()
-    self.state_revision = 0  # local to this synchronous worker, to detect writes even when a command raises
+    self.runs: dict[str, TrainableRun] = {}
+    self.cuda_model = False
 
   def create_run(self, run: str, base: str, rank: int, config: dict) -> None:
     if self.lm is None:  # the first run loads the base model
@@ -294,7 +333,8 @@ class Model:
         for layer in [m for m in self.lm.modules() if type(m).__name__ in (self.lm._no_split_modules or ())]:
           fully_shard(layer, mp_policy=mp)
         fully_shard(self.lm, mp_policy=mp)
-      if self.lm.device.type == "cuda" and apply_liger:  # after FSDP, which moves a host-loaded model to the GPU
+      self.cuda_model = self.lm.device.type == "cuda"
+      if self.cuda_model and apply_liger:  # after FSDP, which moves a host-loaded model to the GPU
         apply_liger(model=self.lm, cross_entropy=False, fused_linear_cross_entropy=False)
 
     if base != self.base or (rank > 0) != self.lora:
@@ -303,29 +343,37 @@ class Model:
       torch.manual_seed(config["seed"])
 
     if not self.lora:
-      if self.params:
-        raise ValueError(f"a full fine-tune has its trainer to itself, and {next(iter(self.params))} is on this one")
-      self.params[run] = {name: p.requires_grad_() for name, p in self.lm.named_parameters()}
+      if self.runs:
+        raise ValueError(f"a full fine-tune has its trainer to itself, and {next(iter(self.runs))} is on this one")
+      params = {name: p.requires_grad_() for name, p in self.lm.named_parameters()}
     else:
       alpha, drop = config.get("lora_alpha", 16), config.get("lora_dropout", 0.05)
       adapter = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=drop, target_modules=lora_targets(self.lm, config))
       with torch.device(self.lm.device):
-        self.lm.add_adapter(adapter, adapter_name=run)
-      infix = f".{run}."
-      self.params[run] = {name.replace(infix, "."): p for name, p in self.lm.named_parameters() if infix in name}
-      for p in self.params[run].values():
+        self.lm.add_adapter(adapter, adapter_name=adapter_name(run))
+      params = get_peft_model_state_dict(
+        self.lm, dict(self.lm.named_parameters()), adapter_name(run), save_embedding_layers=False
+      )
+      for p in params.values():
         p.data = p.data.float()  # PEFT gives an adapter its base model's dtype, but master weights are fp32
         if dist.is_initialized():  # every rank holds the whole adapter, starting from rank 0's
           dist.broadcast(p.data, src=0)
-    self.state_revision += 1
+    self.runs[run] = TrainableRun(params)
 
   def activate_run(self, run: str) -> PreTrainedModel:
     """The model, with the run's adapter active."""
-    if self.lm is None or run not in self.params:
+    if self.lm is None or run not in self.runs:
       raise KeyError(f"model {run} is not on this trainer, it was deleted or its trainer restarted")
     if self.lora:
-      self.lm.set_adapter(run)
+      name = adapter_name(run)
+      if self.lm.active_adapters() != [name]:
+        self.lm.set_adapter(name)
     return self.lm
+
+  def forward_request(self, cmd, stability):
+    req = wire.parse(cmd.body)
+    args = (cmd.run, wire.datums(req), req.loss_fn or "cross_entropy", wire.loss_config(req), req.forward_only)
+    return self.forward_backward(*args, stability, cmd.custom_loss)
 
   def forward_backward(
     self,
@@ -341,6 +389,7 @@ class Model:
     if loss_fn == "custom":
       if custom_loss is None:
         raise ValueError("custom loss_fn requires a registered loss_id")
+      objective = custom_objective(custom_loss, data)
     elif loss_fn not in LOSSES:
       raise ValueError(f"unknown loss_fn {loss_fn}, this trainer has {', '.join(LOSSES)}")
 
@@ -349,10 +398,11 @@ class Model:
       for d, n in zip(data, lengths):
         if "sequence_ratio_mask" in d.inputs and not np.any(d.inputs["sequence_ratio_mask"][:n] != 0):
           raise ValueError("gspo sequence_ratio_mask must mark at least one token")
-    stab = align_stability(data, lengths, stability) if loss_fn == "stable_reinforce" else None
+    if loss_fn == "stable_reinforce":
+      data = align_stability(data, lengths, stability)
     lm = self.activate_run(run).train(not forward_only)
     logprobs: list[np.ndarray] = [np.zeros(0, np.float32)] * len(data)
-    total, custom_metrics, revision = 0.0, {}, self.state_revision
+    total, custom_metrics, backward_started = 0.0, Counter(), False
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
     mine = sorted(range(len(lengths)), key=lambda i: lengths[i])[rank::world]
     passes = [[mine[j] for j in p] for p in batches([lengths[i] for i in mine], token_budget(lm))]
@@ -362,107 +412,72 @@ class Model:
 
     # on the gpu autocast runs the adapters' matmuls in bf16 anyway, so PEFT's upcast of each layer's input to the fp32 adapter only adds casts
     gpu = lm.device.type == "cuda"
-    rank2_targets = bool(data and data[0].inputs["target_tokens"].ndim == 2)
+    # A short rank uses a single real token to participate in the remaining collectives.
+    # Its empty loss carries gradients through the same head with zero contribution.
+    fallback = max(range(len(lengths)), key=lengths.__getitem__) if len(passes) < steps else None
     try:
       with torch.set_grad_enabled(not forward_only), disable_input_dtype_casting(lm, active=gpu):
         for step in range(steps):
           batch = passes[step] if step < len(passes) else []
-          if rank2_targets:
-            k_tgt = data[0].inputs["target_tokens"].shape[1]
-            dummy = wire.Datum(
-              np.zeros(1, np.int32),
-              {"target_tokens": np.zeros((1, k_tgt), np.int64), "weights": np.zeros(1, np.float32)},
-            )
-          else:
-            dummy = wire.Datum(np.zeros(1, np.int32), {"weights": np.zeros(1, np.float32)})
-          seq = [data[i] for i in batch] or [dummy]
-          blens = [lengths[i] for i in batch] or [1]
-          x = (
-            batch_tensors(seq, blens, lm.device)
-            if loss_fn != "custom"
-            else {
-              "ids": pad([d.tokens for d in seq], blens, np.int64, lm.device),
-              "targets": pad([d.inputs["target_tokens"] for d in seq], blens, np.int64, lm.device),
-            }
-          )
-          extra: dict[str, torch.Tensor] = {}
-          if "sequence_ratio_mask" in x:
-            extra["sequence_ratio_mask"] = x["sequence_ratio_mask"]
-          topk_ids = None
-          if stab is not None:
-            k = stab[0][0].shape[1] if stab[0] else 1
-            s_ids = [stab[0][i] for i in batch] or [np.zeros((1, k), np.int64)]
-            s_lps = [stab[1][i] for i in batch] or [np.full((1, k), wire.MASK_LOGPROB, np.float32)]
-            s_msk = [stab[2][i] for i in batch] or [np.zeros(1, np.float32)]
-            topk_ids = pad(s_ids, blens, np.int64, lm.device)
-            extra["samp_head_logp"] = pad(s_lps, blens, np.float32, lm.device, wire.MASK_LOGPROB)
-            extra["sampled_mask"] = pad(s_msk, blens, np.float32, lm.device)
+          seq = [data[i] for i in batch] or [data[fallback]]
+          blens = [lengths[i] for i in batch] or [min(1, lengths[fallback])]
+          args = batch_tensors(seq, blens, lm.device, loss_fn)
+          topk_ids = args.pop("topk_ids", None)
           with torch.autocast(lm.device.type, dtype=torch.bfloat16, enabled=gpu):
-            res = target_logprobs(lm, x["ids"], x["targets"], topk_ids)
-          lp, extra["train_head_logp"] = res if topk_ids is not None else (res, None)
-          if loss_fn == "custom":
-            if batch:
-              loss = None
-              for row, i in enumerate(batch):
-                d_in = {
-                  inp["name"]: torch.from_numpy(np.array(data[i].inputs[inp["name"]], copy=True)).to(lm.device)
-                  for inp in custom_loss["inputs"]
-                  if inp["name"] != "logprobs"
-                }
-                d_loss, d_metrics = eval_custom_loss(custom_loss, lp[row, : lengths[i]], d_in)
-                loss = d_loss if loss is None else loss + d_loss
-                for mk, mv in d_metrics.items():
-                  custom_metrics[mk] = custom_metrics.get(mk, 0.0) + mv
-            else:
-              loss = lp.sum() * 0.0
+            lp = target_logprobs(lm, args.pop("ids"), args.pop("targets"), topk_ids)
+          if topk_ids is not None:
+            lp, args["train_head_logp"] = lp
+          if not batch:
+            loss = lp.flatten()[:0].sum()
+          elif loss_fn == "custom":
+            values = []
+            for row, i in enumerate(batch):
+              value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
+              values.append(value)
+              custom_metrics.update(metrics)
+            loss = sum(values[1:], values[0])
           else:
-            loss = LOSSES[loss_fn](lp, x["weights"], x["sampler_logprobs"], x["advantages"], config, **extra).sum()
+            loss = LOSSES[loss_fn](lp, config=config, **args).sum()
           if not forward_only:
-            self.state_revision += 1
+            backward_started = True
+            self.runs[run].receipt = None
             (loss * world).backward()  # FSDP averages gradients over ranks, and the loss is a sum
           total += loss.item()
 
-          for row, i in enumerate(batch):
-            values = lp[row, : lengths[i]].detach().float()
-            # keep them finite, so a JSON client can carry them
-            logprobs[i] = torch.nan_to_num(values, nan=0.0).clamp(-9999, 9999).cpu().numpy()
+          if batch:
+            # Transfer the batch once. JSON clients need finite values.
+            values = torch.nan_to_num(lp.detach().float(), nan=0.0).clamp(-9999, 9999).cpu().numpy()
+            for row, i in enumerate(batch):
+              logprobs[i] = values[row, : lengths[i]].copy()
 
       if world > 1:
-        for p in self.params[run].values() if self.lora and not forward_only else ():
+        for p in self.runs[run].params.values() if self.lora and not forward_only else ():
           if p.grad is not None:  # FSDP doesn't manage adapters added after it wrapped the model
             dist.all_reduce(p.grad.div_(world))
         dist.all_gather_object(gathered := [None] * world, (total, custom_metrics, [(i, logprobs[i]) for i in mine]))
         total = sum(t for t, _, _ in gathered)
-        custom_metrics = {}
+        custom_metrics = Counter()
         for _, cm, items in gathered:
-          for mk, mv in cm.items():
-            custom_metrics[mk] = custom_metrics.get(mk, 0.0) + mv
+          custom_metrics.update(cm)
           for i, lp_i in items:
             logprobs[i] = lp_i
       metrics = {"loss:sum": total, "loss:mean": total / max(1, len(data))}
-      for mk, mv in custom_metrics.items():
-        metrics[mk] = mv / max(1, len(data)) if mk.endswith(":mean") else mv
+      metrics.update({k: v / max(1, len(data)) if k.endswith(":mean") else v for k, v in custom_metrics.items()})
       return logprobs, metrics
     except Exception:
-      if self.state_revision != revision:
-        self.needs_recovery.add(run)
-        for p in self.params[run].values():
+      if backward_started:
+        self.runs[run].needs_recovery = True
+        for p in self.runs[run].params.values():
           p.grad = None
       raise
 
-  def adam_for_run(self, run: str) -> torch.optim.AdamW:
-    if run not in self.optimizers:
-      params = list(self.params[run].values())
-      self.optimizers[run] = torch.optim.AdamW(params, fused=bool(params and params[0].is_cuda))
-    return self.optimizers[run]
-
   def optim_step(self, run: str, adam: dict) -> dict[str, float]:
-    if run in self.needs_recovery:
-      self.needs_recovery.remove(run)
-      self.state_revision += 1
+    state = self.runs[run]
+    if state.needs_recovery:
+      state.needs_recovery = False
+      state.receipt = None
       raise GradientRecoveryError("a forward_backward failed after it began; accumulated gradients were discarded")
-    self.activate_run(run)
-    optimizer = self.adam_for_run(run)
+    optimizer = state.adam()
 
     # every step brings its own hyperparameters, so a learning rate schedule just works
     for g in optimizer.param_groups:
@@ -470,88 +485,105 @@ class Model:
       g["weight_decay"], g["betas"] = adam.get("weight_decay", 0.0), (adam.get("beta1", 0.9), adam.get("beta2", 0.95))
 
     max_norm = float(adam.get("grad_clip_norm") or math.inf)  # 0 means don't clip
-    self.state_revision += 1  # clipping writes gradients in place, even if the subsequent Adam step fails
-    grad_norm = torch.nn.utils.clip_grad_norm_(self.params[run].values(), max_norm).item()
+    state.receipt = None  # clipping writes gradients in place, even if the subsequent Adam step fails
+    grad_norm = torch.nn.utils.clip_grad_norm_(state.params.values(), max_norm).item()
     # moments on the host come back to the GPU, after freeing torch's cache to make room
-    if not self.lora and torch.cuda.is_available() and any(not t.is_cuda for t in self.adam_moments()):
+    if not self.lora and self.cuda_model and any(not t.is_cuda for t in self.adam_moments()):
       torch.cuda.empty_cache()
-      self.move_tensors(self.adam_moments(), "cuda")
+      self.move_optimizer("cuda")
     optimizer.step()
     optimizer.zero_grad()
     if not self.lora and not self.moments_fit():
-      self.move_tensors(self.adam_moments(), "cpu")
-    self.dirty.add(run)
+      self.move_optimizer("cpu")
+    state.updated = True
     return {"grad_norm:mean": grad_norm}
 
-  def training_state(self, run: str) -> tuple[dict[str, torch.Tensor], dict]:
-    """A run's portable training checkpoint: fp32 master weights and named AdamW state, with no pickle."""
-    self.activate_run(run)
-    tensors, optim = {}, self.optimizers.get(run)
-    for name, p in self.params[run].items():
-      tensors[name] = full_tensor(p.detach())
-      if p.grad is not None:
-        tensors[f"{name}.grad"] = full_tensor(p.grad.detach())
-      if optim and p in optim.state:
-        for k in ("exp_avg", "exp_avg_sq", "step"):
-          tensors[f"{name}.{k}"] = full_tensor(optim.state[p][k].detach())
-    # the base model and the adapter's shape, for a client that resumes from this after its run is gone
-    adapter = self.lm.peft_config[run] if self.lora else None
-    made = sorted({t.rsplit(".", 1)[-1] for t in adapter.target_modules}) if adapter else []
-    shape = {"base": self.base, "rank": adapter.r if adapter else 0, "targets": made}
-    return tensors, {"optimizer": True, "needs_recovery": run in self.needs_recovery} | shape
+  def state_dict(self, run: str, sampler: bool = False) -> tuple[dict[str, torch.Tensor], dict]:
+    """A portable parameter namespace for training checkpoints and sampler exports."""
+    lm, state = self.lm, self.runs[run]
+    adapter = lm.peft_config[adapter_name(run)] if self.lora else None
+    prefix = "base_model.model." if sampler and self.lora else ""
+    tensors = {}
+    writer = not dist.is_initialized() or dist.get_rank() == 0
 
-  def sampler_weights(self, run: str) -> tuple[dict[str, torch.Tensor], dict]:
-    """Sampler weights in the base model's compute dtype (bf16 on GPU), plus the config vLLM or PEFT reads."""
-    lm = self.activate_run(run)
-    prefix = "base_model.model." if self.lora else ""
-    tensors = {f"{prefix}{name}": full_tensor(p.detach(), self.dtype) for name, p in self.params[run].items()}
-    if self.lora:
-      cfg = {k: sorted(v) if isinstance(v, set) else v for k, v in lm.peft_config[run].to_dict().items()}
+    def collect(name, value, dtype=None):
+      if writer or isinstance(value, DTensor):
+        full = full_tensor(value, dtype)
+        if writer:
+          # Release each full GPU gather after the CPU copy. Followers only participate in the collective.
+          tensors[name] = full.cpu() if isinstance(value, DTensor) else full
+
+    for name, p in state.params.items():
+      collect(prefix + name, p, self.dtype if sampler and isinstance(p, DTensor) else None)
+      if not sampler:
+        if p.grad is not None:
+          collect(f"{name}.grad", p.grad)
+        for field, value in state.optimizer.state.get(p, {}).items() if state.optimizer else ():
+          collect(f"{name}.{field}", value)
+    if sampler:
+      config = {k: sorted(v) if isinstance(v, set) else v for k, v in (adapter or lm.config).to_dict().items()}
+      info = {"lora": self.lora, "untouched": not self.lora and not state.updated, "config": config}
+      info["export_dtype"] = str(self.dtype).removeprefix("torch.")
     else:
-      cfg = lm.config.to_dict()
-    untouched = not self.lora and run not in self.dirty
-    return tensors, {"base": self.base, "lora": self.lora, "optimizer": False, "untouched": untouched, "config": cfg}
+      targets = sorted({n.rsplit(".", 1)[-1] for n in adapter.target_modules}) if adapter else []
+      info = {"rank": adapter.r if adapter else 0, "targets": targets, "needs_recovery": state.needs_recovery}
+    return tensors, {"base": self.base, "optimizer": not sampler, **info}
+
+  def restore_checkpoint(self, target: Run | str, paths: list[Path], optimizer: bool, gradients: bool) -> None:
+    # Validate the files before allocating a cold run. Each rank maps its own local slices.
+    tensors, meta = read_checkpoint(paths)
+    run = target.id if isinstance(target, Run) else target
+    fresh = run not in self.runs
+    if fresh:
+      if not isinstance(target, Run):
+        raise KeyError(f"no training run {run}")
+      self.create_run(run, target.base, target.rank, target.lora)
+    try:
+      self.restore_run(run, tensors, meta, optimizer, gradients)
+    except Exception:
+      if fresh:
+        self.delete_run(run)
+      raise
 
   def restore_run(
     self, run: str, tensors: dict[str, torch.Tensor], meta: dict, optimizer: bool, gradients: bool = False
   ) -> None:
-    self.activate_run(run)
+    state = self.runs[run]
     if optimizer and not meta.get("optimizer"):
       raise ValueError("checkpoint has no optimizer state")
     suffixes = (".exp_avg", ".exp_avg_sq", ".step", ".grad")
     weights = {k.removeprefix("base_model.model."): v for k, v in tensors.items() if not k.endswith(suffixes)}
-    if not self.lora and "lm_head.weight" not in self.params[run]:
+    if not self.lora and "lm_head.weight" not in state.params:
       weights.pop("lm_head.weight", None)  # tied to embed_tokens
-    if weights.keys() != self.params[run].keys():
+    if weights.keys() != state.params.keys():
       raise ValueError("checkpoint does not fit this model")
-    req_opt = optimizer and any(k.endswith(".step") for k in tensors)
-    reqs = ("exp_avg", "exp_avg_sq", "step")
-    for n, p in self.params[run].items():
-      if weights[n].shape != p.shape or (req_opt and not all(f"{n}.{s}" in tensors for s in reqs)):
-        raise ValueError(f"bad: {n}")
-    self.state_revision += 1
-    for name, p in self.params[run].items():
-      p.data.copy_(like_param(weights[name], p))
-      has_grad = gradients and f"{name}.grad" in tensors
-      p.grad = like_param(tensors[f"{name}.grad"], p) if has_grad else None
+    rows = []
+    fields = {"exp_avg", "exp_avg_sq", "step"}
+    for name, p in state.params.items():
+      moments = {f: tensors[f"{name}.{f}"] for f in fields if optimizer and f"{name}.{f}" in tensors}
+      grad = tensors.get(f"{name}.grad") if gradients else None
+      if moments and (moments.keys() != fields or moments["step"].numel() != 1):
+        raise ValueError(f"bad: {name}, incomplete Adam state")
+      shaped = (weights[name], grad, moments.get("exp_avg"), moments.get("exp_avg_sq"))
+      if any(t is not None and t.shape != p.shape for t in shaped):
+        raise ValueError(f"bad: {name}, incompatible shape")
+      rows.append((p, weights[name], grad, moments))
 
-    if gradients and meta.get("needs_recovery"):
-      self.needs_recovery.add(run)
-    else:
-      self.needs_recovery.discard(run)
-    self.pinned.clear()
-    self.optimizers.pop(run, None)
-    if req_opt:
-      opt = self.adam_for_run(run)
-      for name, p in self.params[run].items():
+    state.receipt = None
+    state.optimizer = None
+    for p, weight, grad, moments in rows:
+      restore_tensor(weight, p, p.device, out=p.data)
+      p.grad = restore_tensor(grad, p, p.device) if grad is not None else None
+      if moments:  # AdamW only materializes state for parameters that have received gradients.
+        opt = state.adam()
+        device = p.device if self.lora else "cpu"
         opt.state[p] = {
-          "exp_avg": like_param(tensors[f"{name}.exp_avg"].float(), p),
-          "exp_avg_sq": like_param(tensors[f"{name}.exp_avg_sq"].float(), p),
-          "step": tensors[f"{name}.step"].to(p.device if opt.defaults.get("fused") else "cpu", torch.float32),
+          "exp_avg": restore_tensor(moments["exp_avg"], p, device),
+          "exp_avg_sq": restore_tensor(moments["exp_avg_sq"], p, device),
+          "step": moments["step"].to(device if opt.defaults["fused"] else "cpu", torch.float32),
         }
-      if not self.lora:
-        self.move_tensors(self.adam_moments(), "cpu")
-    self.dirty.add(run)
+    state.needs_recovery = bool(gradients and meta.get("needs_recovery"))
+    state.updated = True
 
   def moments_fit(self) -> bool:
     """Whether a full fine-tune's AdamW moments stay on the GPU between steps: when what's left free is at least as big as they are, so forward_backward keeps room. Otherwise they cross PCIe twice a step, 2.7 of a 2.8 s step for Gemma E2B."""
@@ -560,66 +592,45 @@ class Model:
     return free_memory() >= sum(nbytes(t) for t in self.adam_moments() if t.is_cuda)
 
   def adam_moments(self):
-    states = (s for o in self.optimizers.values() for s in o.state.values())
+    states = (s for run in self.runs.values() if run.optimizer for s in run.optimizer.state.values())
     return (local_tensor(v) for s in states for v in s.values() if torch.is_tensor(v))
 
-  def gpu_tensors(self, optim: bool = True):
-    """Every tensor on the GPU: weights, buffers, gradients between forward_backward and optim_step, AdamW moments."""
-    if self.lm is None:
-      return
-    yield from (local_tensor(p) for p in self.lm.parameters())
-    yield from (local_tensor(b) for b in self.lm.buffers())
-    yield from (local_tensor(p.grad) for p in self.lm.parameters() if p.grad is not None)
-    if optim:
-      yield from self.adam_moments()
-
-  def move_tensors(self, tensors, device: str) -> None:
-    tensors = list(tensors)
-    if device == "cpu":
-      cuda = [t for t in tensors if t.is_cuda]
-      if need := [t for t in cuda if (b := self.pinned.get(id(t))) is None or (b.shape, b.dtype) != (t.shape, t.dtype)]:
-        # 8-byte aligned so any dtype view starts clean
-        slab, at = pinned_bytes(sum((nbytes(t) + 7) & ~7 for t in need)), 0
-        for t in need:
-          self.pinned[id(t)] = slab[at : at + nbytes(t)].view(t.dtype).view(t.shape)
-          at += (nbytes(t) + 7) & ~7
-    for t in tensors:
-      if device == "cpu" and t.is_cuda:
-        buf = self.pinned[id(t)]
-        buf.copy_(t, non_blocking=True)
-        t.data = buf
-      elif device == "cuda" and (t.is_pinned() or id(t) in self.pinned):
-        t.data = t.data.to("cuda", non_blocking=True)
-    if self.lm is not None and dist.is_initialized():
-      self.lm._apply(lambda t: t)
-
-    if torch.cuda.is_available():
+  def move_optimizer(self, device: str) -> None:
+    for run in self.runs.values():
+      for state in run.optimizer.state.values() if run.optimizer else ():
+        for k, value in state.items():
+          state[k] = value.to(device, non_blocking=True)
+    if self.cuda_model:
       torch.cuda.synchronize()
       if device == "cpu":
         torch.cuda.empty_cache()
-        for k in set(self.pinned) - {id(x) for x in self.gpu_tensors()}:
-          del self.pinned[k]
 
-  def park_on_host(self) -> None:
-    """Copy every GPU tensor to pinned host memory and free the GPU, for another trainer's turn. resume_on_gpu() undoes it."""
-    self.move_tensors(self.gpu_tensors(), "cpu")
-    if dist.is_initialized():
-      dist.barrier()  # every rank has freed its GPU before rank 0 tells the node
-
-  def resume_on_gpu(self) -> None:
-    self.move_tensors(self.gpu_tensors(optim=self.lora), "cuda")
+  def place(self, device: str) -> None:
+    """Move module parameters, buffers and gradients together. Full-model Adam can stay on the host until its step."""
+    parking = device == "cpu"
+    if self.lm is not None and self.cuda_model:
+      uneven = (
+        parking
+        and not self.lora
+        and dist.is_initialized()
+        and any(p.ndim and p.shape[0] % dist.get_world_size() for p in self.lm.parameters())
+      )
+      self.lm.to(device, non_blocking=not uneven)  # on CPU, FSDP may immediately re-pad an uneven shard
+      if parking or self.lora:
+        self.move_optimizer(device)
+      else:
+        torch.cuda.synchronize()
+    if parking and dist.is_initialized():
+      dist.barrier()
 
   def delete_run(self, run: str) -> None:
-    lm = self.activate_run(run)
-    self.dirty.discard(run)
-    self.needs_recovery.discard(run)
+    self.activate_run(run)
     if self.lora:
-      lm.delete_adapter(run)
+      self.lm.delete_adapter(adapter_name(run))
     else:
       self.lm = None
-      if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    del self.params[run]
-    self.optimizers.pop(run, None)
-    for k in set(self.pinned) - {id(x) for x in self.gpu_tensors()}:
-      del self.pinned[k]
+    del self.runs[run]
+    if self.cuda_model:
+      torch.cuda.empty_cache()
+      with contextlib.suppress(AttributeError):
+        torch.accelerator.memory.empty_host_cache()

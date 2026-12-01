@@ -8,7 +8,7 @@ import operator
 import torch
 
 from tinyrl import wire
-from tinyrl.types import safe_getattr, validate_custom_loss_fn, validate_custom_loss_method
+from tinyrl.types import CUSTOM_NAMESPACES, CUSTOM_OPERATORS, validate_custom_loss
 
 # Each loss is elementwise over the target tokens, and the trainer sums it. The arguments are
 #   logprobs          the policy's logprob of each target token
@@ -17,7 +17,13 @@ from tinyrl.types import safe_getattr, validate_custom_loss_fn, validate_custom_
 #   advantages        per-token advantages, for the RL losses
 
 
-def cross_entropy(logprobs, weights, sampler_logprobs, advantages, config, **_):
+def options(config, **defaults):
+  if unknown := config.keys() - defaults.keys():
+    raise ValueError(f"unknown config keys: {unknown}")
+  return (config.get(name, default) for name, default in defaults.items())
+
+
+def cross_entropy(logprobs, weights, sampler_logprobs=None, advantages=None, config=None, **_):
   return -logprobs * weights
 
 
@@ -27,10 +33,8 @@ def importance_sampling(logprobs, weights, sampler_logprobs, advantages, config,
 
 
 def ppo(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  if bad := set(config) - {"clip_range", "kl_coeff", "clip_low_threshold", "clip_high_threshold"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  c, kl = config.get("clip_range", 0.2), config.get("kl_coeff", 0.0)
-  low, high = config.get("clip_low_threshold", 1 - c), config.get("clip_high_threshold", 1 + c)
+  c = config.get("clip_range", 0.2)
+  _, kl, low, high = options(config, clip_range=c, kl_coeff=0.0, clip_low_threshold=1 - c, clip_high_threshold=1 + c)
   log_ratio = (logprobs - sampler_logprobs).clamp(-20, 20)
   ratio = log_ratio.exp()
   objective = torch.min(ratio * advantages, ratio.clamp(low, high) * advantages)
@@ -38,25 +42,19 @@ def ppo(logprobs, weights, sampler_logprobs, advantages, config, **_):
 
 
 def cispo(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  if bad := set(config) - {"clip_low_threshold", "clip_high_threshold"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  low, high = float(config.get("clip_low_threshold", 0.0)), float(config.get("clip_high_threshold", 4.0))
+  low, high = map(float, options(config, clip_low_threshold=0.0, clip_high_threshold=4.0))
   ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp().clamp(low, high).detach()
   return torch.nan_to_num(-ratio * advantages * logprobs * weights, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def dro(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  if bad := set(config) - {"beta"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  beta = float(config.get("beta", 0.05))
-  return -(logprobs * advantages - 0.5 * beta * (logprobs - sampler_logprobs) ** 2) * weights
+  (beta,) = options(config, beta=0.05)
+  return -(logprobs * advantages - 0.5 * float(beta) * (logprobs - sampler_logprobs) ** 2) * weights
 
 
 def gspo(logprobs, weights, sampler_logprobs, advantages, config, *, sequence_ratio_mask=None, **_):
   """GSPO-token: geometric-mean sequence ratio clipped per token, with local-only policy gradient."""
-  if bad := set(config) - {"clip_low_threshold", "clip_high_threshold"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  low, high = float(config.get("clip_low_threshold", 1 - 3e-4)), float(config.get("clip_high_threshold", 1 + 4e-4))
+  low, high = map(float, options(config, clip_low_threshold=1 - 3e-4, clip_high_threshold=1 + 4e-4))
   diff = logprobs - sampler_logprobs
   mask = (weights != 0).float() if sequence_ratio_mask is None else (sequence_ratio_mask != 0).float()
   mean_log_ratio = (diff * mask).sum(-1, keepdim=True) / mask.sum(-1, keepdim=True).clamp(min=1.0)
@@ -78,13 +76,8 @@ def stable_reinforce(
   **_,
 ):
   """Truncated importance sampling + top-k tail-rescaled score centering + sampler-learner KL (Marek & Ryabinin 2026)."""
-  if bad := set(config) - {"kl_coeff", "kl_estimator", "tis_cap"}:
-    raise ValueError(f"unknown config keys: {bad}")
-  kl_coeff, kl_est, tis_cap = (
-    float(config.get("kl_coeff", 0.01)),
-    config.get("kl_estimator", "k1"),
-    float(config.get("tis_cap", 2.0)),
-  )
+  kl_coeff, kl_est, tis_cap = options(config, kl_coeff=0.01, kl_estimator="k1", tis_cap=2.0)
+  kl_coeff, tis_cap = float(kl_coeff), float(tis_cap)
   if not math.isfinite(kl_coeff) or kl_coeff < 0:
     raise ValueError(f"kl_coeff must be finite and >= 0, got {kl_coeff}")
   if kl_est not in ("k1", "k3"):
@@ -115,85 +108,109 @@ def stable_reinforce(
   return torch.nan_to_num((pg + kl_coeff * kl) * weights, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-LOSSES = {
-  "cross_entropy": cross_entropy,
-  "importance_sampling": importance_sampling,
-  "ppo": ppo,
-  "cispo": cispo,
-  "dro": dro,
-  "gspo": gspo,
-  "stable_reinforce": stable_reinforce,
-}
-
-_CUSTOM_ROOTS = {"torch": torch, "math": math, "operator": operator, "_operator": operator}
-_TORCH_ENUM_TYPES = (torch.dtype, torch.layout, torch.memory_format)
+LOSSES = {f.__name__: f for f in (cross_entropy, importance_sampling, ppo, cispo, dro, gspo, stable_reinforce)}
 
 
-def _resolve_custom_fn(target: str):
-  validate_custom_loss_fn(target)
-  if target == "builtins.getattr":
-    return safe_getattr
-  head, *parts = target.split(".")
-  obj = _CUSTOM_ROOTS[head]
-  for part in parts:
-    obj = getattr(obj, part)
-  if not callable(obj):
-    raise ValueError(f"custom loss target {target!r} is not callable")
-  return obj
+def value_attribute(value, attr):
+  result = getattr(value, attr)
+  if callable(result):
+    raise ValueError("custom losses can only read tensor values and metadata")
+  return result
 
 
-def _decode_custom_arg(arg, env: dict):
+def tensor_operations():
+  """Resolve registered numerical APIs and tensor metadata once, including public aliases."""
+  ops = {"builtins.getattr": value_attribute}
+  for module, functions in torch.overrides.get_overridable_functions().items():
+    ns = getattr(module, "__name__", None)
+    if ns in CUSTOM_NAMESPACES:
+      registered = {id(f) for f in functions}
+      ops.update({f"{ns}.{k}": v for k, v in vars(module).items() if not k.startswith("_") and id(v) in registered})
+  for name in "arange as_tensor eye full linspace logspace ones rand randint randn randperm tensor zeros".split():
+    ops[f"torch.{name}"] = getattr(torch, name)
+  conversions = (
+    "bfloat16 bool byte char contiguous cpu cuda detach dim double expand expand_as float half int is_contiguous long "
+    "masked_fill new_full new_ones new_tensor new_zeros numel permute repeat reshape_as short size squeeze t to type_as "
+    "unfold view view_as"
+  ).split()
+  for name in dir(torch.Tensor):
+    base = name.removesuffix("_")
+    if (f"torch.{base}" in ops or base in conversions) and callable(method := getattr(torch.Tensor, name)):
+      ops[f"Tensor.{name}"] = method
+  ops.update({f"math.{k}": v for k, v in vars(math).items() if not k.startswith("_") and callable(v)})
+  ops.update({f"operator.{k}": getattr(operator, k) for k in CUSTOM_OPERATORS})
+  return ops
+
+
+OPERATIONS = tensor_operations()
+
+
+def _argument(arg):
+  """Bind wire references and constants once. Each getter reads only this datum's values."""
   if isinstance(arg, list):
-    return [_decode_custom_arg(a, env) for a in arg]
+    items = [_argument(item) for item in arg]
+    return lambda env: [get(env) for get in items]
   if not isinstance(arg, dict) or len(arg) != 1:
-    return arg
-  k, v = next(iter(arg.items()))
-  if k == "ref":
-    return env[v]
-  if k == "tuple":
-    return tuple(_decode_custom_arg(a, env) for a in v)
-  if k == "dict":
-    return {dk: _decode_custom_arg(dv, env) for dk, dv in v.items()}
-  if k == "slice":
-    return slice(*(_decode_custom_arg(a, env) for a in v))
-  if k == "ellipsis":
-    return Ellipsis
-  if k == "float":
-    return float(v)
-  if k in ("dtype", "layout", "memory_format"):
-    val = safe_getattr(torch, v)
-    if not isinstance(val, _TORCH_ENUM_TYPES):
-      raise ValueError(f"invalid custom loss {k} {v!r}")
-    return val
-  if k == "device":
-    return torch.device(v)
-  raise ValueError(f"unsupported custom loss argument encoding {k!r}")
+    return lambda env: arg
+  key, val = next(iter(arg.items()))
+  if key == "ref":
+    return operator.itemgetter(val)
+  if key == "dict":
+    items = {k: _argument(v) for k, v in val.items()}
+    return lambda env: {k: get(env) for k, get in items.items()}
+  if key in ("tuple", "slice"):
+    items = _argument(val)
+    return (lambda env: tuple(items(env))) if key == "tuple" else (lambda env: slice(*items(env)))
+  if key in ("dtype", "layout", "memory_format"):
+    value = getattr(torch, val, None) if isinstance(val, str) and not val.startswith("_") else None
+    if not isinstance(value, getattr(torch, key)):
+      raise ValueError(f"invalid custom loss {key} {val!r}")
+  elif key == "device":
+    value = torch.device(val)
+  elif key == "ellipsis":
+    value = Ellipsis
+  elif key == "float":
+    value = float(val)
+  else:
+    raise ValueError(f"unsupported custom loss argument encoding {key!r}")
+  return lambda env: value
 
 
-def eval_custom_loss(spec: dict, logprobs: torch.Tensor, datum_inputs: dict[str, torch.Tensor]):
-  """Safely execute a validated Tinker FX custom-loss graph on one datum."""
-  env: dict = {}
-  for node in spec["graph"]["nodes"]:
+def custom_objective(spec, data=()):
+  """Build a tensor program from validated operations. Graph names are data, never Python source."""
+  inputs, calls = {}, []
+  for node in validate_custom_loss(spec):
     op, name, target = node["op"], node["name"], node["target"]
-    args = [_decode_custom_arg(a, env) for a in node.get("args", ())]
-    kwargs = {k: _decode_custom_arg(v, env) for k, v in node.get("kwargs", {}).items()}
     if op == "placeholder":
-      env[name] = logprobs if target == "logprobs" else datum_inputs[target]
-    elif op == "call_function":
-      env[name] = _resolve_custom_fn(target)(*args, **kwargs)
-    elif op == "call_method":
-      validate_custom_loss_method(target)
-      if not hasattr(torch.Tensor, target):
-        raise ValueError(f"disallowed custom loss method {target!r}")
-      env[name] = getattr(args[0], target)(*args[1:], **kwargs)
-    elif op == "output":
-      res = args[0]
-      if not isinstance(res, tuple) or len(res) != 2 or not isinstance(res[1], dict):
-        raise ValueError("custom loss must return (scalar_loss, metrics_dict)")
-      loss, metrics = res
-      if not isinstance(loss, torch.Tensor) or loss.ndim != 0:
-        raise ValueError(f"custom loss must return a scalar tensor, got {type(loss).__name__}")
-      return loss, {k: float(v.detach().item() if isinstance(v, torch.Tensor) else v) for k, v in metrics.items()}
-    else:
-      raise ValueError(f"disallowed custom loss op {op!r}")
-  raise ValueError("custom loss graph missing output node")
+      inputs[name] = target
+      continue
+    args = _argument(node.get("args", []))
+    if op == "output":
+      output = args
+      break
+    key = f"Tensor.{target}" if op == "call_method" else target.removeprefix("_")
+    if key not in OPERATIONS:
+      raise ValueError(f"invalid custom loss operation {target!r}")
+    calls.append((name, OPERATIONS[key], args, _argument({"dict": node.get("kwargs", {})})))
+
+  for declared in spec["inputs"]:
+    key = "target_tokens" if declared["name"] == "logprobs" else declared["name"]
+    if any(key not in d.inputs or d.inputs[key].ndim != declared["rank"] for d in data):
+      raise ValueError(f"custom loss requires {key!r} with rank {declared['rank']}")
+
+  def compute(logprobs, data):
+    env = {
+      name: logprobs if key == "logprobs" else torch.tensor(data[key], device=logprobs.device)
+      for name, key in inputs.items()
+    }
+    for name, func, args, kwargs in calls:
+      env[name] = func(*args(env), **kwargs(env))
+    result = output(env)[0]
+    if not isinstance(result, tuple) or len(result) != 2 or not isinstance(result[1], dict):
+      raise ValueError("custom loss must return (scalar_loss, metrics_dict)")
+    loss, metrics = result
+    if not isinstance(loss, torch.Tensor) or loss.ndim:
+      raise ValueError("custom loss must return a scalar tensor")
+    return loss, {k: float(v.detach() if isinstance(v, torch.Tensor) else v) for k, v in metrics.items()}
+
+  return compute

@@ -3,8 +3,9 @@
 import asyncio
 
 from test.helpers import FakeEngine, tiny
+from tinyrl.control import scheduler
 from tinyrl.node import NodeDaemon
-from tinyrl.types import WorkerGoal
+from tinyrl.types import Role
 from tinyrl.workers.model import Model
 from tinyrl.workers.trainer import Trainer
 
@@ -56,57 +57,35 @@ class TestNode(NodeDaemon):
     return sampler
 
   async def tick(self):
-    return await self.step_once()
+    return await self.step_once(wait_ms=0)
 
   def tasks(self) -> list[asyncio.Task]:
-    return [
-      *(tk for _, tk in self.active_train.values()),
-      *(tk for _, tk in self.active_sample.values()),
-      *self.maint_tasks.values(),
-      *self.staging.values(),
-      *((self.sweep_task,) if self.sweep_task else ()),
-    ]
+    return [t for w in self.workers.values() for t in (*w.running.values(), w.op_task) if t]
 
   async def bind(self, proc: str, *runs: str):
-    """Ensure this node is registered and optionally pin `proc` hosting `runs` onto it."""
-    if self.id not in self.control.nodes:
-      await self.tick()
-    ns = self.control.nodes[self.id]
+    """Pin `proc` hosting `runs` onto this node in the controller's plan and announce this node."""
+    state = self.control.state()
     for r in runs:
-      if (ep := self.control.samples.endpoints.get(r)) is not None:
-        spec = ep.run.spec
-        for wid in [k for k, g in list(ns.plan.workers.items()) if k != proc and g.spec == spec]:
-          ns.plan.workers.pop(wid, None)
-        ns.plan.workers.setdefault(proc, WorkerGoal(spec))
-      else:
-        tr = self.control.db.get_run(r)
-        spec = tr.run.spec
-        ns.plan.workers.setdefault(proc, WorkerGoal(spec))
-        if tr.owner is None:
-          with self.control.db:
-            self.control.db.update_run_state(
-              r,
-              status=tr.status,
-              owner=(proc, self.id, self.boot_id),
-              snapshot=tr.snapshot,
-              deleted_at=tr.deleted_at,
-              counters=tr.counters,
-            )
-    self.control.schedule()
+      spec = state.jobs[r].spec
+      if spec.role == Role.SAMPLER:
+        for old in [n for n, p in list(state.procs.items()) if n != proc and p.spec == spec]:
+          state.procs.pop(old, None)
+      state.procs[proc] = scheduler.Proc(spec, self.id)
+      if spec.role == Role.TRAINER:
+        state.home[r] = proc
+    self.control.plan_state, self.control.plan_due = state, 0.0
     await self.tick()
     return self.workers.get(proc)
 
   def drop_local(self, proc: str):
-    if ns := self.control.nodes.get(self.id):
-      self.control.evict_worker(ns, proc)
-      ns.evicting.add(proc)
-    self.control.schedule()
+    if p := self.control.plan_state.procs.get(proc):
+      p.node, self.control.plan_due = None, 0.0
     self.notify()
 
   async def worker_for(self, run: str) -> str | None:
     await self.tick()
-    ws = self.control.workers_of(run)
-    return ws[0] if ws else None
+    ps = self.control.state().procs_of(run)
+    return ps[0] if ps else None
 
   async def drain(self, run: str):
     async with asyncio.timeout(15):
@@ -116,8 +95,8 @@ class TestNode(NodeDaemon):
         if not q.get("queued") and not q.get("in_flight") and not self.busy():
           break
         await asyncio.sleep(0.002)
-    ws = self.control.workers_of(run)
-    return self.workers.get(ws[0]) if ws else None
+    ps = self.control.state().procs_of(run)
+    return self.workers.get(ps[0]) if ps else None
 
   async def aclose(self):
     await self.close()

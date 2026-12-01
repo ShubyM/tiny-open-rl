@@ -1,35 +1,26 @@
-"""Domain and level-triggered node-wire types shared across gateway, controller, node daemon, and workers (stdlib only)."""
+"""Domain and RPC contract types shared by gateway, controller, node daemon, and workers (stdlib only)."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from time import time_ns
 
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
-COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
+
 Role = StrEnum("Role", "TRAINER SAMPLER")
-Ev = StrEnum("Ev", "RUN_CREATED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
-RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")
-Op = StrEnum(
-  "Op",
-  "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE",
-)
+Ev = StrEnum("Ev", "RUN_CREATED ASSIGNED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
+RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")  # fresh -> live <-> saved, live -> lost, * -> deleted
+OPS = "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE"
+Op = StrEnum("Op", OPS)
+
+StabSlice = tuple[str, int, int]
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
-StabSlice = tuple[str, int, int]  # (store_reference, byte_offset, byte_length)
 
 
 class FencedError(RuntimeError):
-  pass
-
-
-class RequestGoneError(LookupError):
-  pass
-
-
-class QueueFullError(RuntimeError):
-  pass
+  """Raised when a stale or expired node incarnation calls the controller (maps to HTTP 409)."""
 
 
 @dataclass
@@ -37,6 +28,11 @@ class Charge:
   started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
   busy_ms: int = 0
   gpu_ms: float = 0.0
+
+
+def blocks(total: int, width: int) -> list[tuple[int, ...]]:
+  step = width if width > 0 and total % width == 0 else 1
+  return [tuple(range(i, i + width)) for i in range(0, total - width + 1, step)] if 1 <= width <= total else []
 
 
 @dataclass(frozen=True)
@@ -77,24 +73,8 @@ class Run:
 
   @property
   def spec(self) -> WorkerSpec:
-    return WorkerSpec(
-      self.role, self.base, self.rank > 0, self.exclusive, self.train_run if self.exclusive else None, self.gpus
-    )
-
-
-@dataclass(frozen=True)
-class TrainingRun:
-  run: Run
-  created: float
-  status: RunStatus = RunStatus.FRESH
-  owner: Owner | None = None
-  snapshot: str | None = None
-  deleted_at: float = 0.0
-  counters: dict[str, int] = field(default_factory=lambda: dict.fromkeys(COUNTERS, 0))
-
-  @property
-  def live(self) -> bool:
-    return self.status != RunStatus.DELETED
+    tr = self.train_run if self.exclusive else None
+    return WorkerSpec(self.role, self.base, self.rank > 0, self.exclusive, tr, self.gpus)
 
 
 @dataclass(frozen=True)
@@ -104,7 +84,7 @@ class Cmd:
   op: Op
   body: bytes
   cost: int = 1
-  stability: dict[str, StabSlice] | None = None
+  stability: dict[str, StabSlice | bytes] | None = None
   custom_loss: dict | None = None
 
   @property
@@ -113,31 +93,17 @@ class Cmd:
 
 
 @dataclass(frozen=True)
-class TrainCmd:
-  seq: int
-  cmd: Cmd
-  uri: str | None = None
-  stab_vers: tuple[str, ...] = ()
-  owner: Owner | None = None
-  claimed_at: float = 0.0
-  gpus: tuple[int, ...] = ()
-  snapshot: str | None = None
-  version: str | None = None
-
-
-@dataclass(frozen=True)
 class Reply:
   ok: bool
   content_type: str
   body: bytes
-  stability: dict[str, StabSlice] | None = None
+  stability: dict[str, StabSlice | bytes] | None = None
 
   @classmethod
   def error(cls, exc: Exception) -> Reply:
     cat = "user" if isinstance(exc, (ValueError, KeyError)) else "server"
-    return cls(
-      False, "application/json", json.dumps({"error": f"{type(exc).__name__}: {exc}", "category": cat}).encode()
-    )
+    msg = json.dumps({"error": f"{type(exc).__name__}: {exc}", "category": cat}).encode()
+    return cls(False, "application/json", msg)
 
 
 @dataclass(frozen=True)
@@ -149,6 +115,21 @@ class Checkpoint:
   expires_at: float | None = None
   owned: bool = False
   meta: dict = field(default_factory=dict)
+
+  def for_run(self, run: Run) -> Checkpoint:
+    """Keep the effective adapter configuration with the immutable weights, independent of the source run's lifetime."""
+    definition = {"base": run.base, "rank": run.rank, "lora": run.rank > 0, "lora_config": run.lora}
+    return replace(self, meta=definition | self.meta)
+
+  def definition(self, source: Run | None = None) -> tuple[str, int | None, dict]:
+    """Older published checkpoints can fill their missing definition from their source run."""
+    base = self.meta.get("base") or (source.base if source else "")
+    rank = self.meta.get("rank", source.rank if source else None)
+    config = self.meta.get("lora_config", source.lora if source else {}) | self.meta.get("flags", {})
+    if rank is not None:
+      rank = int(rank)
+      config = config | {"rank": rank}
+    return base, rank, config
 
   @staticmethod
   def model_info(meta: dict) -> dict:
@@ -164,11 +145,18 @@ class Checkpoint:
 
 
 @dataclass(frozen=True)
-class Effect:
-  loaded: bool = False
-  mutated: bool = False
+class Residency:
   open_grad: bool = False
+  revision: str | None = None
+  snapshot: str | None = None
+
+
+@dataclass(frozen=True)
+class Effect:
+  """Local post-command state reported by a Trainer subprocess to its NodeDaemon."""
+
   checkpoint: Checkpoint | None = None
+  residency: Residency | None = None
 
 
 @dataclass(frozen=True)
@@ -179,111 +167,81 @@ class Event:
   body: dict
 
 
-# --- Level-triggered Node <-> Controller wire frames ---
-
-
 @dataclass(frozen=True)
-class WorkerView:
-  id: str
-  spec: WorkerSpec
-  gpus: tuple[int, ...] = ()
+class LocalWorker:
+  """One observation from a node. Durations are relative to its observation time."""
+
+  current: tuple[int, ...] = ()
   bound: tuple[int, ...] = ()
-  loaded: dict[str, bool] = field(default_factory=dict)  # run_id -> open_grad
-  dirty: tuple[str, ...] = ()
+  holding: tuple[str, ...] | dict[str, int] = ()  # samplers report the exact delivery attempt
+  busy: bool = False
+  resident_s: float | None = None
+  switch_s: float = 0.0
+  idle_s: float | None = None
+  gpu_ms: float = 0.0
+  loaded: dict[str, Residency] = field(default_factory=dict)
   pid: int | None = None
 
 
 @dataclass(frozen=True)
-class WorkerGoal:
-  spec: WorkerSpec
-  gpus: tuple[int, ...] = ()  # () = park on host; non-empty = hold GPU block
-  keep_runs: tuple[str, ...] = ()  # absent loaded run = save if dirty, then drop
-
-
-@dataclass(frozen=True)
-class TrainCall:
-  req_id: str
-  worker: str
-  spec: WorkerSpec
-  gpus: tuple[int, ...]
-  cmd: Cmd
-  run: Run
-  snapshot: str | None = None
-  version: str | None = None
-
-
-@dataclass(frozen=True)
-class SampleCall:
-  req_id: str
-  worker: str
-  spec: WorkerSpec
-  gpus: tuple[int, ...]
-  cmd: Cmd
-  version: str | None = None
-  attempt: int = 0
-
-
-@dataclass(frozen=True)
-class TrainDone:
-  req_id: str
-  worker: str
-  ok: bool = True
-  reply: Reply | None = None
-  charge: Charge | None = None
-  effect: Effect | None = None
-  duration_s: float = 0.0
-  dead: bool = False
-  pid: int | None = None
-
-
-@dataclass(frozen=True)
-class SampleDone:
-  req_id: str
-  worker: str
-  attempt: int = 0
-  ok: bool = True
-  reply: Reply | None = None
-  charge: Charge | None = None
-  duration_s: float = 0.0
-  dead: bool = False
-  pid: int | None = None
-
-
-@dataclass(frozen=True)
-class SavedSnap:
-  worker: str
-  run_id: str
-  version: str | None
-
-
-@dataclass(frozen=True)
-class NodeSnapshot:
-  node: str
-  boot_id: str
-  gpus: int = 0
-  gpu_mib: int = 0
+class NodeStatus:
+  gpus: int
   draining: bool = False
   lag: float = 0.0
-  want_sweep: bool = False
-  workers: tuple[WorkerView, ...] = ()
+  workers: dict[str, LocalWorker] = field(default_factory=dict)
   staged: tuple[str, ...] = ()
-  active: tuple[str, ...] = ()
-  train_done: tuple[TrainDone, ...] = ()
-  sample_done: tuple[SampleDone, ...] = ()
-  saved: tuple[SavedSnap, ...] = ()
-  parked: tuple[tuple[str, float], ...] = ()  # (worker_id, park_duration_s)
+  want_sweep: bool = False
+
+
+@dataclass(frozen=True)
+class Assignment:
+  worker: str
+  spec: WorkerSpec
+  runs: tuple[str, ...] = ()
+  versions: tuple[str, ...] = ()
+  ready: bool = False
+  closing: tuple[str, ...] = ()
+  lag: float = 0.0
+
+
+@dataclass(frozen=True)
+class Work:
+  cmd: Cmd
+  run: Run | None = None
+  snapshot: str | None = None
+  version: str | None = None
+  attempt: int = 0
+
+
+@dataclass(frozen=True)
+class Grant:
+  worker: str
+  spec: WorkerSpec
+  gpus: tuple[int, ...]
+  work: tuple[Work, ...]
+
+
+class Release(StrEnum):
+  PARK = "park"
+  STOP = "stop"
+
+
+@dataclass(frozen=True)
+class DetachRun:
+  run: str
 
 
 @dataclass(frozen=True)
 class NodePlan:
-  workers: dict[str, WorkerGoal] = field(default_factory=dict)
-  train: tuple[TrainCall, ...] = ()
-  sample: tuple[SampleCall, ...] = ()
-  want_samples: tuple[str, ...] = ()
+  grants: list[Grant] = field(default_factory=list)
+  release: dict[str, Release | DetachRun] = field(default_factory=dict)
   stage: tuple[str, ...] = ()
-  sweep: tuple[str, ...] | None = None
-  ack: tuple[str, ...] = ()
-  reset: bool = False
+  sweep: list[str] | None = None
+  wake_after: float | None = None
+  cancel: tuple[tuple[str, str, int], ...] = ()
+
+
+RPC_TYPES = {"take": NodePlan, "finish": bool, "detach": bool | None}
 
 
 def entry_sort_key(entry_id: str) -> tuple[int, int]:
@@ -292,41 +250,24 @@ def entry_sort_key(entry_id: str) -> tuple[int, int]:
 
 
 def parse_uri(uri: str) -> tuple[str, str]:
-  if not uri.startswith("tinker://"):
-    raise ValueError(f"bad checkpoint URI {uri}")
-  run, sep, checkpoint_id = uri.removeprefix("tinker://").partition("/")
-  parts = f"{run}/{checkpoint_id}".split("/")
+  run, sep, cid = uri.removeprefix("tinker://").partition("/") if uri.startswith("tinker://") else ("", "", "")
+  parts = f"{run}/{cid}".split("/")
   if not sep or "" in parts or ".." in parts:
     raise ValueError(f"bad checkpoint URI {uri}")
-  return run, checkpoint_id
+  return run, cid
 
 
-CUSTOM_LOSS_ROOTS = frozenset({"torch", "math", "operator", "_operator"})
-CUSTOM_LOSS_BLOCKED_METHODS = frozenset({"item", "numpy", "tolist", "backward"})
+# A custom loss reads numeric tensor values and their shape. Request data never names a Python module to import.
+CUSTOM_NAMESPACES = "torch torch.functional torch.nn.functional torch.special torch.linalg torch.fft math".split()
+CUSTOM_OPERATORS = set(
+  "abs add and_ contains eq floordiv ge getitem gt invert is_ is_not le lshift lt matmul mod mul ne neg not_ or_ pos pow rshift sub truediv xor".split()
+)
+TENSOR_ATTRIBUTES = set(
+  "T mT H mH shape ndim dtype device layout real imag values indices is_cuda requires_grad".split()
+)
 
 
-def safe_getattr(obj, attr, *default):
-  if not isinstance(attr, str) or not attr or attr.startswith("_"):
-    raise ValueError(f"disallowed custom loss attribute {attr!r}")
-  return getattr(obj, attr, *default)
-
-
-def validate_custom_loss_fn(target: str, args=None) -> None:
-  if target == "builtins.getattr":
-    if args is not None and len(args) >= 2 and (not isinstance(args[1], str) or not args[1] or args[1].startswith("_")):
-      raise ValueError(f"disallowed custom loss attribute {args[1]!r}")
-    return
-  head, *parts = target.split(".")
-  if head not in CUSTOM_LOSS_ROOTS or not parts or any(p.startswith("_") for p in parts):
-    raise ValueError(f"disallowed custom loss function {target!r}")
-
-
-def validate_custom_loss_method(target: str) -> None:
-  if target in CUSTOM_LOSS_BLOCKED_METHODS or target.startswith("_"):
-    raise ValueError(f"disallowed custom loss method {target!r}")
-
-
-def validate_custom_loss(spec: dict) -> None:
+def validate_custom_loss(spec: dict) -> list[dict]:
   inputs = spec.get("inputs") or []
   if not inputs or inputs[0].get("name") != "logprobs" or inputs[0].get("rank") not in (1, 2):
     raise ValueError("custom loss must declare 'logprobs' first with rank 1 or 2")
@@ -337,11 +278,26 @@ def validate_custom_loss(spec: dict) -> None:
   nodes = graph.get("nodes") or []
   if graph.get("format") != 1 or not nodes or nodes[-1].get("op") != "output":
     raise ValueError("invalid custom loss graph")
+  names = {inp["name"] for inp in inputs}
   for node in nodes:
     op, target = node.get("op"), str(node.get("target") or "")
     if op == "call_function":
-      validate_custom_loss_fn(target, node.get("args"))
+      if target == "builtins.getattr":
+        args = node.get("args", ())
+        if len(args) != 2 or not isinstance(args[1], str) or args[1] not in TENSOR_ATTRIBUTES:
+          raise ValueError("custom loss getattr requires a public literal attribute")
+      else:
+        namespace, _, field = target.rpartition(".")
+        numeric = namespace in CUSTOM_NAMESPACES or (
+          namespace in ("operator", "_operator") and field in CUSTOM_OPERATORS
+        )
+        if not numeric or not field or field.startswith("_"):
+          raise ValueError(f"disallowed custom loss function {target!r}")
     elif op == "call_method":
-      validate_custom_loss_method(target)
+      if not target or target in {"item", "numpy", "tolist", "backward"} or target.startswith("_"):
+        raise ValueError(f"disallowed custom loss method {target!r}")
+    elif op == "placeholder" and target not in names:
+      raise ValueError(f"undeclared custom loss input {target!r}")
     elif op not in ("placeholder", "output"):
       raise ValueError(f"disallowed custom loss op {op!r}")
+  return nodes

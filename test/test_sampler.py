@@ -1,7 +1,6 @@
 import asyncio
 import json
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -12,13 +11,11 @@ from test.execution import TestNode
 from test.helpers import BusTest, FakeEngine, tiny
 from tinyrl import wire
 from tinyrl.api.gateway import app
-from tinyrl.control.controller import Controller
-from tinyrl.control.db import DB
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
-from tinyrl.types import Charge, Cmd, NodeSnapshot, Op, Role, Run
-from tinyrl.workers.accounting import Wave
-from tinyrl.workers.sampler import Out, Sampler, Seq, encode
+from tinyrl.types import Op, Role, Run
+from tinyrl.workers.sampler import Out, Seq, encode
+from tinyrl.workers.vllm import VLLM
 
 JOB = {
   "prompt": [1, 2, 3],
@@ -86,6 +83,27 @@ class TestSampler(BusTest):
     self.assertEqual(np.frombuffer(stk.token_ids, np.int32).tolist(), [7])
     self.assertEqual(np.frombuffer(stk.logprobs, np.float32).tolist(), [-0.5])
     self.assertEqual(res.sequences[0].stop_reason, pb.STOP_REASON_LENGTH)
+
+  async def test_full_finetune_engine_restores_original_base_after_trained_weights(self):
+    engine = VLLM("http://unused", "base", False, client=mock.AsyncMock())
+    engine.post = mock.AsyncMock()
+    with mock.patch("tinyrl.storage.models.local", return_value="/models/base") as resolve:
+      await engine.load_checkpoint(None, "base")
+      await engine.load_checkpoint("trained", "/weights/trained")
+      await engine.load_checkpoint(None, "base")
+      await engine.load_checkpoint(None, "base")
+    resolve.assert_called_once_with("base")
+    self.assertEqual(
+      engine.post.await_args_list,
+      [
+        call
+        for path in ("/weights/trained", "/models/base")
+        for call in (
+          mock.call("/collective_rpc", json={"method": "reload_weights", "kwargs": {"weights_path": path}}),
+          mock.call("/reset_prefix_cache"),
+        )
+      ],
+    )
 
   async def test_api_samples_base_lora_and_full_finetunes(self):
     base = f"{tempfile.mkdtemp()}/tiny"
@@ -294,7 +312,7 @@ class TestSampler(BusTest):
 
     node = self.node(Store(tempfile.mkdtemp()), gpus=1, engine=Recording)
     with (
-      mock.patch("tinyrl.control.policy.QUANTUM_MS", 15),
+      mock.patch("tinyrl.control.grants.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 1),
     ):
       first = self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode(), cost=10)
@@ -339,102 +357,15 @@ class TestSampler(BusTest):
         order.append(job["prompt"][0])
         return await super().sample(job, name)
 
-    with self.bus.db:
-      self.bus.db.add_service("bob", 1000.0)
+    node = self.node(gpus=1, engine=OrderEngine)
+    await node.bind("sampler", "high", "low")
     req_low = self.bus.submit_command("low", Op.SAMPLE, json.dumps(JOB | {"prompt": [1]}).encode())
     req_high = self.bus.submit_command("high", Op.SAMPLE, json.dumps(JOB | {"prompt": [2]}).encode())
-    node = self.node(gpus=1, engine=OrderEngine)
+    self.bus.service["bob"] = 1000.0
     self.pump(node)
     self.assertTrue((await self.bus.wait_for_reply(req_high, 5)).ok)
     self.assertTrue((await self.bus.wait_for_reply(req_low, 5)).ok)
     self.assertEqual(order, [2, 1])
-
-  async def test_load_shared_cancellation_does_not_cancel_sibling_waiter(self):
-    started, release = asyncio.Event(), asyncio.Event()
-
-    class SlowEngine:
-      load_cancelled = False
-
-      async def load_checkpoint(self, name, path):
-        started.set()
-        try:
-          await release.wait()
-        except asyncio.CancelledError:
-          self.load_cancelled = True
-          raise
-
-      async def sample(self, job, name):
-        return Out([Seq([7], [-0.5], [{7: -0.5}], True)], [])
-
-    sampler = Sampler("base", True, engine=SlowEngine)
-    sampler.running = SlowEngine()
-    wave, body = Wave(1), json.dumps(JOB).encode()
-    t1 = asyncio.create_task(
-      sampler.execute(Cmd("r1", "1-1", Op.SAMPLE, body), ("/tmp/c", "v1"), wave=wave, charge=Charge())
-    )
-    t2 = asyncio.create_task(
-      sampler.execute(Cmd("r1", "1-2", Op.SAMPLE, body), ("/tmp/c", "v1"), wave=wave, charge=Charge())
-    )
-    await started.wait()
-    await asyncio.sleep(0)
-    t1.cancel()
-    with self.assertRaises(asyncio.CancelledError):
-      await t1
-    self.assertFalse(sampler.running.load_cancelled)
-    release.set()
-    self.assertTrue((await asyncio.wait_for(t2, 2.0)).ok)
-    self.assertEqual((wave.active, sampler.loads), (0, {}))
-
-
-class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
-  def test_stability_budget_evicts_oldest_and_keeps_one_oversized_record(self):
-    db = DB(":memory:")
-    self.addCleanup(db.close)
-    now = time.time()
-    with db:
-      db.record_stability({"a": ("r1", 0, 3), "b": ("r1", 3, 3), "c": ("r1", 6, 1)}, now + 60, 5)
-      self.assertEqual(db.read_stability({"a", "b", "c"}, now), {"b": ("r1", 3, 3), "c": ("r1", 6, 1)})
-      db.record_stability({"large": ("r2", 0, 6)}, now + 60, 5)
-      self.assertEqual(db.read_stability({"b", "c", "large"}, now), {"large": ("r2", 0, 6)})
-
-  async def test_late_attempt_cannot_publish_its_tokens_as_training_inputs(self):
-    tmp = tempfile.TemporaryDirectory()
-    self.addCleanup(tmp.cleanup)
-    store = Store(root=tmp.name)
-    ctrl = Controller(":memory:")
-    self.addAsyncCleanup(ctrl.aclose)
-    ctrl.create_run(Run("sample", "base", 8, role=Role.SAMPLER))
-    job = {
-      "prompt": [0],
-      "prompt_logprobs_last_n": None,
-      "prompt_logprobs": False,
-      "topk_prompt": 0,
-      "topk_sample": 0,
-      "record_stability_info": True,
-    }
-    rid = ctrl.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
-    worker = Sampler("base", True, engine=mock.AsyncMock(), store=store)
-    worker.running = mock.AsyncMock()
-    worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
-
-    [t1] = ctrl.sync(NodeSnapshot("a", "b1", gpus=1)).sample
-    early = await worker.execute(t1.cmd)
-    ctrl.expire_node("a", "b1")
-    [t2] = ctrl.sync(NodeSnapshot("b", "b2", gpus=1)).sample
-    winner = await worker.execute(t2.cmd)
-    self.assertTrue(ctrl.finish_sample(rid, (t2.worker, "b", "b2"), winner, None, t2.attempt))
-    self.assertFalse(ctrl.finish_sample(rid, (t1.worker, "a", "b1"), early, None, t1.attempt))
-
-    reply = await ctrl.wait_for_reply(rid, 0)
-    self.assertIsNone(reply.stability)
-    returned = pb.SampleResponse.FromString(reply.body).sequences[0].tokens
-    self.assertEqual(np.frombuffer(returned, np.int32).tolist(), [2])
-    sid = f"{rid}:0"
-    ctrl.create_run(Run("train", "base", 8))
-    req = ctrl.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ref, off, ln = ctrl.db.hydrate_command(req).cmd.stability[sid]
-    ids, _ = wire.unpack_stability(store.get_blob(ref)[off : off + ln])
-    self.assertEqual(ids.tolist(), [[2]])
 
 
 if __name__ == "__main__":
