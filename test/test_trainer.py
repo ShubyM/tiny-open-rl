@@ -17,7 +17,7 @@ from test.helpers import BusTest, new_id, tiny
 from test.test_api import proto_body
 from tinyrl import wire
 from tinyrl.storage.store import Store
-from tinyrl.types import Cmd, Op, Run
+from tinyrl.types import Cmd, Op, Run, Work
 from tinyrl.workers.model import LOSSES, Model, batches, target_logprobs
 from tinyrl.workers.trainer import Trainer
 
@@ -403,12 +403,14 @@ class TestModel(unittest.TestCase):
       train(model, run, steps=1)
       second = original.save(run, uri)
       self.assertNotEqual(first.version, second.version)
-      reply, _ = loaded.execute(
-        Cmd(run, "1-0", Op.LOAD_WEIGHTS, json.dumps({"uri": uri, "optimizer": True}).encode()),
-        run=Run(run, "tiny", 4, lora=LORA),
-        version=first.version,
+      result = loaded.execute(
+        Work(
+          Cmd(run, "1-0", Op.LOAD_WEIGHTS, json.dumps({"uri": uri, "optimizer": True}).encode()),
+          run=Run(run, "tiny", 4, lora=LORA),
+          version=first.version,
+        )
       )
-      self.assertTrue(reply.ok, reply.body)
+      self.assertTrue(result.reply.ok, result.reply.body)
       torch.testing.assert_close(loaded.model.runs[run].params, expected, atol=0, rtol=0)
       self.assertTrue(all(p.grad is None for p in loaded.model.runs[run].params.values()))
       self.assertTrue(loaded.model.runs[run].optimizer.state)
@@ -421,20 +423,20 @@ class TestModel(unittest.TestCase):
       for _ in range(2):
         # Even with a warning already pending, another partial failure discards newly accumulated gradients.
         model.forward_backward(run, [counting(2)], "cross_entropy", {}, False)
-        reply, effects = trainer.execute(fail)
-        self.assertFalse(reply.ok)
-        self.assertEqual(effects.residency.revision, fail.request_id)
+        result = trainer.execute(Work(fail))
+        self.assertFalse(result.reply.ok)
+        self.assertEqual(result.residency.revision, fail.request_id)
         self.assertTrue(all(p.grad is None for p in model.runs[run].params.values()))
-        reply, effects = trainer.execute(Cmd(run, "2", Op.FORWARD_BACKWARD, proto_body(run, loss_fn="unknown")))
-        self.assertFalse(reply.ok)
-        self.assertEqual(effects.residency.revision, fail.request_id)
+        result = trainer.execute(Work(Cmd(run, "2", Op.FORWARD_BACKWARD, proto_body(run, loss_fn="unknown"))))
+        self.assertFalse(result.reply.ok)
+        self.assertEqual(result.residency.revision, fail.request_id)
 
       snap = trainer.save_run(run, new_id().replace("-", ""))
       body = json.dumps({"uri": f"tinker://{run}/weights/snap", "optimizer": True}).encode()
-      reply, _ = trainer.execute(Cmd(run, "3", Op.LOAD_WEIGHTS, body), version=snap)
-      self.assertTrue(reply.ok, reply.body)
-      reply, _ = trainer.execute(Cmd(run, "4", Op.OPTIM_STEP, b'{"adam_params":{}}'))
-      self.assertTrue(reply.ok, reply.body)
+      result = trainer.execute(Work(Cmd(run, "3", Op.LOAD_WEIGHTS, body), version=snap))
+      self.assertTrue(result.reply.ok, result.reply.body)
+      result = trainer.execute(Work(Cmd(run, "4", Op.OPTIM_STEP, b'{"adam_params":{}}')))
+      self.assertTrue(result.reply.ok, result.reply.body)
 
   def test_sampler_weights_load_in_peft_and_transformers(self):
     store = Store(root=tempfile.mkdtemp())
@@ -621,8 +623,8 @@ class TestGradientResidency(unittest.TestCase):
       retired = weakref.ref(model.runs[run.id])
       version = trainer.store.put(*model.state_dict(run.id, sampler=False))
       cmd = Cmd(run.id, "recover", Op.OPTIM_STEP, b'{"adam_params":{}}')
-      reply, _ = trainer.execute(cmd, run, snapshot=version)
-      self.assertTrue(reply.ok, reply.body)
+      result = trainer.execute(Work(cmd, run, snapshot=version))
+      self.assertTrue(result.reply.ok, result.reply.body)
       self.assertEqual(alive, [False])
 
   def test_an_absent_checkpoint_is_rejected_before_loading_a_cold_model(self):
@@ -631,9 +633,9 @@ class TestGradientResidency(unittest.TestCase):
       trainer = Trainer(Model(load=lambda base: loads.append(base) or tiny()), Store(folder))
       run = Run("r", "base", 4, lora=LORA)
       cmd = Cmd("r", "cold", Op.LOAD_WEIGHTS, b'{"optimizer":true}')
-      reply, effect = trainer.execute(cmd, run, version="e" * 32)
-      self.assertFalse(reply.ok)
-      self.assertIsNone(effect.residency)
+      result = trainer.execute(Work(cmd, run, version="e" * 32))
+      self.assertFalse(result.reply.ok)
+      self.assertIsNone(result.residency)
       self.assertEqual(loads, [])
       self.assertFalse(trainer.model.runs)
 
@@ -646,9 +648,9 @@ class TestGradientResidency(unittest.TestCase):
         nonlocal n
         n += 1
         cmd = Cmd(run.id, str(n), op, body)
-        reply, effect = trainer.execute(cmd, run, snapshot)
-        self.assertTrue(reply.ok, reply.body)
-        return effect
+        result = trainer.execute(Work(cmd, run, snapshot))
+        self.assertTrue(result.reply.ok, result.reply.body)
+        return result
 
       self.assertEqual(execute(Op.CREATE_MODEL, b"{}").residency.revision, "test/1")
       first = trainer.save_run(run.id, uuid.uuid4().hex)
@@ -673,9 +675,9 @@ class TestGradientResidency(unittest.TestCase):
       run = Run("test", "tiny", 0)
 
       def execute(op, body, snapshot=None):
-        reply, effect = trainer.execute(Cmd(run.id, str(op), op, body), run, snapshot)
-        self.assertTrue(reply.ok, reply.body)
-        return effect
+        result = trainer.execute(Work(Cmd(run.id, str(op), op, body), run, snapshot))
+        self.assertTrue(result.reply.ok, result.reply.body)
+        return result
 
       self.assertFalse(execute(Op.CREATE_MODEL, b"{}").residency.open_grad)
       forward = wire.parse(proto_body(run.id))
@@ -731,11 +733,11 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
           ]
           for i, (op, body) in enumerate(commands):
             cmd = Cmd(run, str(i), op, body if isinstance(body, bytes) else json.dumps(body).encode())
-            reply, effects = (
-              single.execute(cmd) if run == r1 else await asyncio.wait_for(multi.call("execute", cmd), 90)
+            result = (
+              single.execute(Work(cmd)) if run == r1 else await asyncio.wait_for(multi.call("execute", Work(cmd)), 90)
             )
-            self.assertEqual(reply.ok, i != 1, reply.body)
-            if checkpoint := effects.checkpoint:
+            self.assertEqual(result.reply.ok, i != 1, result.reply.body)
+            if checkpoint := result.checkpoint:
               saved_versions.append(checkpoint.version)
         expected, actual = (store.get(v)[0] for v in saved_versions)
         self.assertEqual(expected.keys(), actual.keys(), f"rank {rank}")

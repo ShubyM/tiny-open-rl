@@ -153,14 +153,6 @@ class Residency:
 
 
 @dataclass(frozen=True)
-class Effect:
-  """Local post-command state reported by a Trainer subprocess to its NodeDaemon."""
-
-  checkpoint: Checkpoint | None = None
-  residency: Residency | None = None
-
-
-@dataclass(frozen=True)
 class Event:
   id: str
   t: float
@@ -190,7 +182,7 @@ class Completion:
   reply: Reply
   charge: Charge | None = None
   attempt: int = 0
-  revision: str | None = None
+  residency: Residency | None = None
   checkpoint: Checkpoint | None = None
   dead: bool = False
 

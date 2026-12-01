@@ -462,7 +462,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(g.work for g in observed.grants))
         from tinyrl.types import Completion
 
-        completed = Completion(ok(done=1), None, 0, revision=req, checkpoint=ckpt)
+        completed = Completion(ok(done=1), None, 0, residency=Residency(revision=req), checkpoint=ckpt)
         status = NodeStatus(1, workers={a.worker: LocalWorker(current=a.gpus)}, completed=((a.worker, req, completed),))
         await client.take("node-a", "boot-a", status)
         self.assertEqual(await bus.wait_for_reply(req, 0), ok(done=1))

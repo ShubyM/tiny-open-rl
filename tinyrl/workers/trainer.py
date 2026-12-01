@@ -17,7 +17,7 @@ import torch.distributed as dist
 from tinyrl import wire
 from tinyrl.helpers import span
 from tinyrl.storage.store import Store, nbytes
-from tinyrl.types import Checkpoint, Cmd, Effect, Op, Reply, Run
+from tinyrl.types import Checkpoint, Completion, Op, Reply, Run, Work
 from tinyrl.workers.model import GradientRecoveryError, Model
 
 RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError)
@@ -70,9 +70,8 @@ class Trainer:
     return {sid: v if isinstance(v, bytes) else blobs[v[0]][v[1] : v[1] + v[2]] for sid, v in slices.items()}
 
   @span("trainer.execute")
-  def execute(
-    self, cmd: Cmd, run: Run | None = None, snapshot: str | None = None, version: str | None = None
-  ) -> tuple[Reply, Effect]:
+  def execute(self, work: Work) -> Completion:
+    cmd, run, snapshot = work.cmd, work.run, work.snapshot
     reply, checkpoint = None, None
     try:
       if run and run.id != cmd.run:
@@ -82,7 +81,7 @@ class Trainer:
       if snapshot and (receipt is None or receipt.snapshot != snapshot):
         self.drop_run(cmd.run)
       if cmd.op == Op.DELETE_MODEL and cmd.run not in self.model.runs:
-        return ok({"type": cmd.op, "model_id": cmd.run}), Effect()
+        return Completion(ok({"type": cmd.op, "model_id": cmd.run}))
       if cmd.run not in self.model.runs and cmd.op not in (Op.CREATE_MODEL, Op.LOAD_WEIGHTS):
         if not snapshot:
           raise KeyError(f"model {cmd.run} lost its unsaved steps when its trainer stopped; call load_state")
@@ -104,10 +103,10 @@ class Trainer:
           case Op.SAVE_WEIGHTS | Op.SAVE_WEIGHTS_FOR_SAMPLER | Op.SAVE_WEIGHTS_EXTERNAL:
             sampler = cmd.op != Op.SAVE_WEIGHTS
             checkpoint = self.save(
-              cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), version
+              cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), work.version
             )
           case Op.LOAD_WEIGHTS:
-            self.load_run(run or cmd.run, version, optimizer=args["optimizer"], gradients=False)
+            self.load_run(run or cmd.run, work.version, optimizer=args["optimizer"], gradients=False)
           case Op.DELETE_MODEL:
             self.drop_run(cmd.run)
           case _:
@@ -120,10 +119,8 @@ class Trainer:
     except Exception as e:
       reply = Reply.error(e)
     state = self.model.runs.get(cmd.run)
-    if state is None:
-      return reply, Effect(checkpoint=checkpoint)
-    receipt = state.receipt or state.observe(revision=cmd.request_id)
-    return reply, Effect(checkpoint, receipt)
+    receipt = (state.receipt or state.observe(revision=cmd.request_id)) if state else None
+    return Completion(reply, residency=receipt, checkpoint=checkpoint)
 
   def save_run(self, run: str, version: str) -> str | None:
     if state := self.model.runs.get(run):

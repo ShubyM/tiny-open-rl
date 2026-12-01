@@ -83,7 +83,7 @@ class TestNodeDaemon(BusTest):
 
     async def hold_train(method, *args):
       if method == "execute":
-        entered.append(args[0].request_id)
+        entered.append(args[0].cmd.request_id)
         await release.wait()
       return await train_call(method, *args)
 
@@ -219,7 +219,7 @@ class TestNodeDaemon(BusTest):
     call = child.call
 
     async def hold_step(method, *args):
-      if method == "execute" and args[0].run == a and args[0].op == Op.OPTIM_STEP:
+      if method == "execute" and args[0].cmd.run == a and args[0].cmd.op == Op.OPTIM_STEP:
         entered.set()
         await release.wait()
       return await call(method, *args)
@@ -426,7 +426,7 @@ class TestNodeDaemon(BusTest):
 
       async def watched(method, *args):
         if method == "execute":
-          last[:] = [args[0].op]
+          last[:] = [args[0].cmd.op]
         if method == "park":
           parks.extend(last)
         return await call(method, *args)

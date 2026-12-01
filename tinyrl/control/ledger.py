@@ -36,6 +36,7 @@ from tinyrl.types import (
   Owner,
   Release,
   Reply,
+  Residency,
   Role,
   Run,
   RunStatus,
@@ -699,7 +700,7 @@ class Ledger:
         if cmd.op == Op.DELETE_MODEL and reply.ok:
           self.remove_run(cmd.run, owned_ckpts=True)
         else:
-          if result.revision == key:
+          if result.residency and result.residency.revision == key:
             row.source = OnTrainer(owner, key)
           if result.dead and owner:
             self.clear_owners(lambda o: o == owner)
@@ -715,9 +716,9 @@ class Ledger:
     self.notify_work()
     return True
 
-  def finish(self, node, boot, wid, rid, rep, ch=None, **effects):
+  def finish(self, node, boot, wid, rid, rep, ch=None, *, revision=None, **effects):
     self.fence(node, boot)
-    return self.settle(rid, (wid, node, boot), Completion(rep, ch, **effects))
+    return self.settle(rid, (wid, node, boot), Completion(rep, ch, residency=Residency(revision=revision), **effects))
 
   def detach(
     self, node: str, boot_id: str, wid: str, rid: str, snapshot: str | None = None, *, revision: str | None = None

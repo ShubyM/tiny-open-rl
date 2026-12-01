@@ -196,22 +196,19 @@ class WorkerHandle:
       with span(f"node.{self.spec.role}"):
         await self.ensure_gpu(gpus, node.open_model)
         if self.spec.role == Role.SAMPLER:
-          rep, done = await self.sample(work, node.store, folder, charge), {}
+          done = Completion(await self.sample(work, node.store, folder, charge))
         else:
           async with self.lock:
-            rep, eff = await self.wave.run(
-              self.model.call("execute", cmd, work.run, work.snapshot, work.version), charge
-            )
-            if state := eff.residency:
+            done = await self.wave.run(self.model.call("execute", work), charge)
+            if state := done.residency:
               self.loaded[cmd.run] = state
             else:
               self.loaded.pop(cmd.run, None)
             self.idle_since = time.monotonic()
-            done = {"revision": state.revision if state else None, "checkpoint": eff.checkpoint}
             if DEBUG:
               print(f"{self.id} {cmd.request_id} {cmd.op:24s} {charge.busy_ms:9d} ms")
         self.gpu_ms += charge.gpu_ms
-        return Completion(rep, charge, work.attempt, **done)
+        return replace(done, charge=charge, attempt=work.attempt)
     except Exception as exc:
       self.broken = True
       return Completion(Reply.error(exc), None, work.attempt, dead=True)

@@ -7,7 +7,7 @@ from test.execution import TestNode
 from test.helpers import BusTest
 from tinyrl.node import WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Effect, Op, Reply, Residency, Role, Run
+from tinyrl.types import Completion, Op, Reply, Residency, Role, Run
 
 
 def measuring(sample):
@@ -152,9 +152,9 @@ class TestAccounting(BusTest):
     node, spec = await self.setup_node(Role.TRAINER, first="account", second="account")
     order = []
 
-    async def execute(method, cmd, *args):
-      order.append(cmd.run)
-      return Reply(True, "application/json", b"{}"), Effect()
+    async def execute(method, work):
+      order.append(work.cmd.run)
+      return Completion(Reply(True, "application/json", b"{}"))
 
     model = SimpleNamespace(call=execute, resume=AsyncMock(), park=AsyncMock(), close=AsyncMock(), proc=None)
     node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
@@ -171,7 +171,7 @@ class TestAccounting(BusTest):
     node, spec = await self.setup_node(Role.TRAINER, run="run-account")
     failure = ValueError("bad input")
     model = SimpleNamespace(
-      call=AsyncMock(return_value=(Reply.error(failure), Effect())),
+      call=AsyncMock(return_value=Completion(Reply.error(failure))),
       resume=AsyncMock(),
       park=AsyncMock(),
       close=AsyncMock(),

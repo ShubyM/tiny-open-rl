@@ -39,7 +39,13 @@ CASES = [
   (LEDGER, "bill", "if charge and charge.gpu_ms", "if reply.ok and charge and charge.gpu_ms", BILLING),
   (NODES, "check_fence", "if boot_id in denied or [node_id, boot_id] in denied:", "if False:", CLAIM),
   (LEDGER, "settle", "(call.owner, call.attempt) != (owner, result.attempt)", "call.attempt != result.attempt", DEDUP),
-  (LEDGER, "settle", "if result.revision == key:", "if reply.ok and result.revision == key:", RECOVERY),
+  (
+    LEDGER,
+    "settle",
+    "if result.residency and result.residency.revision == key:",
+    "if reply.ok and result.residency and result.residency.revision == key:",
+    RECOVERY,
+  ),
 ]
 
 

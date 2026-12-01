@@ -290,9 +290,9 @@ class TestMultiNodeExecution(BusTest):
     original = InlineProcess.call
 
     async def timed_call(process, method, *args):
-      if method != "execute" or args[0].op != Op.OPTIM_STEP:
+      if method != "execute" or args[0].cmd.op != Op.OPTIM_STEP:
         return await original(process, method, *args)
-      run = args[0].run
+      run = args[0].cmd.run
       start = time.monotonic()
       await asyncio.sleep(0.012 if accounts[run] == "alice" else 0.004)
       result = await original(process, method, *args)
