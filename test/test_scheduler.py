@@ -49,7 +49,7 @@ class TestLocalQuantum(unittest.TestCase):
     ledger.sql("INSERT INTO accounts(id,service,seen,lag) VALUES('alice',110,100,10),('bob',0,0,5)")
     allocator = Allocator(ledger, "node")
     self.assertEqual(next(allocator.turns(Counter())).id, "waiting")
-    self.assertEqual(ledger.state().lag, {"alice": 5, "bob": 10})
+    self.assertEqual(ledger.state().describe(ledger.nodes)["lag"], {"alice": 5, "bob": 10})
     # Drift smaller than the scheduler's precision still breaks ties by run service and numeric arrival.
     ledger.sql("UPDATE accounts SET lag=CASE WHEN id='bob' THEN 1e-12 ELSE 0 END")
     self.assertEqual(next(Allocator(ledger, "node").turns(Counter())).id, "current")
@@ -133,8 +133,7 @@ class TestMultiNodeFairness(unittest.TestCase):
 
     def settle(opening, used, rates):
       budget = Budget(rates, opening)
-      budget.charge(used, {})
-      return budget.credit
+      return budget.after(used, {}).credit
 
     self.assertEqual(settle({}, {"a": 300}, equal), {"a": -150, "b": 150})
     start = settle({}, {"a": 200}, equal)
@@ -216,9 +215,7 @@ class TestMultiNodeExecution(BusTest):
     await self.bus.take("n", "bn", NodeStatus(1))
     self.bus.create_run(Run("r", "tiny", 4, lora=LORA, account="acct"))
     writes = []
-    self.bus.db.set_trace_callback(
-      lambda stmt: writes.append(stmt) if "INSERT INTO accounts(id,lag,seen)" in stmt else None
-    )
+    self.bus.db.set_trace_callback(lambda stmt: writes.append(stmt) if "INSERT INTO accounts(id,lag)" in stmt else None)
     try:
       self.bus.maintain()
       self.bus.maintain()

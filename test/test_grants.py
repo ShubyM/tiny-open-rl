@@ -28,7 +28,7 @@ def project(ledger, claims):
     spec = state.runs[wave[0][0]].spec
     calls = [Sample(run, "0-0", b"", 1, None, 0, block=block) for run, block in wave]
     slots.append(WorkerSlot(node, wid, spec, claims=calls))
-  return service_budget(ledger, state, slots).owed
+  return service_budget(ledger, state, slots)[1].owed
 
 
 class TestFleetGrants(unittest.TestCase):
@@ -44,8 +44,8 @@ class TestFleetGrants(unittest.TestCase):
     both = project(state, wave | {("trainer", "west", "1"): [("b", (0,))]})
     self.assertEqual((both("a"), both("b")), (0, 0))
     self.assertEqual(project(state, {})("a"), 0)
-    observed = state.state()
-    self.assertEqual((observed.service, observed.lag, observed.seen), ({}, {}, {}))
+    observed = state.state().describe(state.nodes)
+    self.assertEqual((observed["service"], observed["lag"], observed["seen"]), ({}, {}, {}))
 
   def test_mixed_account_wave_projects_only_one_quantum_for_its_physical_slot(self):
     spec = WorkerSpec(Role.SAMPLER)

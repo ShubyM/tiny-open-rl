@@ -8,7 +8,7 @@ These TLA+ specifications model process crashes, stale node reports, multi-GPU g
 | --- | --- | --- |
 | `PagedFleet.tla` | Ground truth: `on` (node GPU table), `run` (`owner`, `status`, `snap`), `nodes[node].until` + `fenced`. Pure hints: `procs`, `home`. | `control/db.py`, `control/ledger.py`, `control/scheduler.py`, `node.py` |
 | `ConvPaged.tla` | Finite termination rank proving deadlock-free convergence to any well-formed `(procs, home)` once crashes/plan edits stop. | `Allocator.plan`, `NodeDaemon.apply`, `WorkerHandle.place` |
-| `Lag.tla` | The model tracks account credit from newly billed GPU milliseconds and amortizes the cost of switching workers. | `control/fairness.py` computes physical entitlements in `entitlements` and advances credit in `Budget.charge` and `Budget.owed`. In `control/scheduler.py`, `Allocator.turns` orders requests by credit and `Allocator.lease` protects an active GPU turn. |
+| `Lag.tla` | The model tracks account credit from newly billed GPU milliseconds and amortizes the cost of switching workers. | `control/fairness.py` computes physical entitlements in `entitlements` and calculates credit after service with `Budget.after` and prices a turn with `Budget.owed`. In `control/scheduler.py`, `Allocator.turns` orders requests by credit and `Allocator.lease` protects an active GPU turn. |
 
 ## Verified Properties and Rule Necessity
 

@@ -428,6 +428,30 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       folder = Path(self.store.local_folder(version)[0])
       self.assertEqual((folder / "adapter_model.safetensors").read_bytes(), b"adapter_model.safetensors")
 
+  async def test_retry_from_a_fresh_cache_keeps_published_files_readable(self):
+    issued = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
+    for name, url in issued["urls"].items():
+      await self.http.put(url, content=name.encode())
+    args = {"upload_id": issued["upload_id"]}
+    with patch.object(self.db, "import_weights", side_effect=OSError("controller failed after publication")):
+      with self.assertRaisesRegex(OSError, "controller failed"):
+        await self.http.post("external_weights_upload_finish", json=args)
+    other_store = Store(self.store.root, str(self.path / "fresh-cache"))
+    other_ledger = Ledger(str(self.path / "ledger.db"))
+    self.addAsyncCleanup(other_ledger.aclose)
+    second = app(other_ledger, store=other_store)
+    self.addAsyncCleanup(second.state.resources.close)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=second), base_url="http://test/api/v1/") as peer:
+      with patch.object(other_store.fs, "put_file", side_effect=AssertionError("a published object is immutable")):
+        reply = await peer.post("external_weights_upload_finish", json=args)
+      self.assertEqual(reply.status_code, 200)
+      version = self.db.get_checkpoint(reply.json()["tinker_path"]).version
+      reader = Store(self.store.root, str(self.path / "reader"))
+      folder, _ = reader.local_folder(version)
+      self.assertEqual(
+        {p.name: p.read_bytes() for p in Path(folder).iterdir()}, {n: n.encode() for n in issued["urls"]}
+      )
+
   async def test_failed_and_abandoned_transfers_expire_across_gateways(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
     for name, url in links["urls"].items():

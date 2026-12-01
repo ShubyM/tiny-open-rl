@@ -3,6 +3,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from tinyrl.control.ledger import Ledger
+from tinyrl.control.scheduler import Allocator
 from tinyrl.types import (
   Checkpoint,
   Completion,
@@ -11,6 +12,7 @@ from tinyrl.types import (
   NodePlan,
   NodeStatus,
   Op,
+  Release,
   Reply,
   Residency,
   Role,
@@ -63,6 +65,48 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     if self.ledger.model(run.id) is None:
       self.ledger.create_run(run)
     return self.ledger.submit_command(run.id, op, b"{}")
+
+  async def test_cold_sampler_sessions_share_one_staging_request(self):
+    uri = "tinker://source/sampler_weights/named"
+    runs = [Run(f"samp-{i}", "base", 1, model_path=uri, role=Role.SAMPLER) for i in range(48)]
+    await self.pull("node", 1)
+    for version in ("early", "late"):
+      self.ledger.put_checkpoint(Checkpoint(uri, version, 8, meta={"base": "base", "rank": 1}))
+      for run in runs:
+        self.submit(run, Op.SAMPLE)
+
+    visits = 0
+
+    class CountedHeads(list):
+      def __iter__(self):
+        nonlocal visits
+        for head in super().__iter__():
+          visits += 1
+          yield head
+
+    allocator = Allocator(self.ledger, "node")
+    for run in allocator.state.runs.values():
+      run.heads = CountedHeads(run.heads)
+    plan = allocator.plan()
+    self.assertEqual(plan.stage, ("early", "late"))
+    self.assertEqual(plan.grants, [])
+    self.assertLessEqual(visits, 3 * 2 * len(runs))  # Placement and staging grow with the number of heads.
+
+  async def test_wide_job_parks_the_resident_worker_and_waits_for_its_release(self):
+    reader, idle = Run("reader", "small", 1), Run("idle", "other", 1)
+    self.ledger.create_run(reader)
+    self.ledger.create_run(idle)
+    active = LocalWorker(spec=reader.spec, current=(0,), loaded={reader.id: Residency()}, resident_s=30)
+    parked = LocalWorker(spec=idle.spec, bound=(1,), loaded={idle.id: Residency()})
+    wide = self.submit(Run("wide", "big", 0, gpus=2))
+    workers = {"reader": active, "already-parked": parked}
+
+    plan = await self.pull("host", 2, workers)
+    self.assertEqual(plan.release, {"reader": Release.PARK})
+    self.assertEqual(plan.grants, [])
+    workers["reader"] = replace(active, current=())
+    [grant] = (await self.pull("host", 2, workers)).grants
+    self.assertEqual((grant.gpus, grant.work[0].request_id), ((0, 1), wide))
 
   async def test_a_cold_sampler_stages_on_the_free_node(self):
     req = self.submit(Run("trainer", "base", 1), Op.CREATE_MODEL)

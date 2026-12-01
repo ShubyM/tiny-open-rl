@@ -26,6 +26,7 @@ from tinyrl.types import (
   LocalWorker,
   NodePlan,
   NodeStatus,
+  Release,
   Reply,
   Residency,
   Role,
@@ -259,9 +260,9 @@ class NodeDaemon:
           await worker.model.call("drop_run", rid)
           del worker.loaded[rid]
           worker.offering = None
-      elif action == "park":
+      elif action == Release.PARK:
         await worker.place(())
-      elif isinstance(action, DetachRun) or (action == "stop" and worker.loaded):
+      elif isinstance(action, DetachRun) or (action == Release.STOP and worker.loaded):
         rid = action.run if isinstance(action, DetachRun) else next(iter(worker.loaded))
         if worker.offering is None and (state := worker.loaded.get(rid)):
           if state.revision and not state.snapshot:
@@ -306,8 +307,10 @@ class NodeDaemon:
           task.cancel()
     for w in self.workers.values():
       action = "close" if w.broken or w.exited() else plan.release.get(w.id)
-      if w.offering and (action == "stop" or isinstance(action, DetachRun) and action.discard is None):
+      if w.offering and (action == Release.STOP or isinstance(action, DetachRun) and action.discard is None):
         continue  # The prepared image is already waiting for the controller.
+      if action == Release.PARK and (not w.block or w.spec.exclusive):
+        continue
       if action and not w.tasks:
         w.tasks[None] = asyncio.create_task(self.transition(w, action))
     occupied = {g: w.id for w in self.workers.values() for g in w.block}
@@ -315,13 +318,7 @@ class NodeDaemon:
       wid, spec, block = grant.worker, grant.spec, grant.gpus
       if block not in blocks(self.gpus, spec.gpus):
         continue
-      blockers = {occupied[g] for g in block if g in occupied and occupied[g] != wid}
-      if blockers:
-        if not grant.work:
-          for other in blockers:
-            blocker = self.workers[other]
-            if not blocker.tasks and not blocker.spec.exclusive:
-              blocker.tasks[None] = asyncio.create_task(self.transition(blocker, "park"))
+      if any(occupied.get(g, wid) != wid for g in block):
         continue
       work = [i for i in grant.work if spec.role != Role.SAMPLER or not i.version or i.version in ready]
       if not work:

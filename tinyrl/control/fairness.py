@@ -77,7 +77,7 @@ class Budget:
     """GPU milliseconds still owed after sharing this much physical work."""
     return self.credit.get(account, 0) + work * self.rates.get(account, 0) / self.capacity - committed
 
-  def charge(self, used, weights):
+  def after(self, used, weights):
     work = sum(used.values())
     active_weight = sum(max(1e-9, weights.get(a, 1)) for a in self.rates)
     current = {a: self.owed(a, work, used.get(a, 0)) for a in self.rates}
@@ -85,7 +85,7 @@ class Budget:
       weight = max(1e-9, weights.get(a, 1))
       if (debt := self.credit[a] + work * weight / (active_weight + weight)) < -1e-9:
         current[a] = debt
-    self.credit = current
+    return Budget(self.rates, current)
 
 
 def account_turns(queues, budget, committed, work=0):

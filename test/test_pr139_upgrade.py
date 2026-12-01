@@ -84,8 +84,9 @@ class TestPR139Migration(unittest.TestCase):
     self.assertEqual(cmd.custom_loss["session_id"], "sess")
     self.assertEqual(cmd.stability, {"sampler/0:0": ("stability-ref@peer", 3, 15)})
     self.assertEqual(bus.db.read_stability({"sampler/0:1"}, NOW), {"sampler/0:1": ("stability-ref@peer", 18, 8)})
+    scheduling = bus.state().describe(bus.nodes)
     self.assertEqual(
-      (bus.service, bus.state().lag, bus.state().seen, bus.state().weights),
+      (bus.service, scheduling["lag"], scheduling["seen"], scheduling["weights"]),
       ({"alice": 223.0}, {"alice": -12.0}, {"alice": 50.0}, {"alice": 2.5}),
     )
     self.assertEqual(dict(bus.sql("SELECT id,boot FROM live_nodes")), {"node": "boot"})

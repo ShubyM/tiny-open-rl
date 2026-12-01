@@ -208,6 +208,8 @@ class NodeStatus:
 
 @dataclass(frozen=True)
 class Grant:
+  """Calls assigned to a single physical worker and GPU block."""
+
   worker: str
   spec: WorkerSpec
   gpus: tuple[int, ...]

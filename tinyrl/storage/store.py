@@ -240,11 +240,13 @@ class Store:
     if not object_id(version):
       raise ValueError(f"invalid checkpoint version {version!r}")
     self.objects.mkdir(parents=True, exist_ok=True)
-    if self.remote and source.stat().st_dev != self.objects.stat().st_dev:
+    if self.remote:
       dest = f"{self.base}/objects/{version}"
-      if not self.fs.exists(f"{dest}/manifest.json"):
+      if self.fs.exists(f"{dest}/manifest.json"):
+        return  # Another gateway may have committed the files before its catalog transaction failed.
+      if source.stat().st_dev != self.objects.stat().st_dev:
         self.write_bucket(dest, source, json.dumps(sorted(names)).encode())
-      return
+        return
     if self.cached_folder(version) is None:
       with self.writing(version) as (folder, _):
         for name in names:

@@ -32,7 +32,7 @@ CASES = [
     ORDER + ".test_sampler_wave_obeys_account_and_version_limits_and_rotates_within_them",
   ),
   (FAIRNESS, "rank_runs", "entry_sort_key(cmd.entry_id)", "cmd.entry_id", ORDER),
-  (SCHEDULER, "service_budget", "ms - state.seen.get(a, 0)", "ms - state.service.get(a, 0)", ORDER),
+  (SCHEDULER, "service_budget", "r.service - r.seen", "r.service - r.service", ORDER),
   (ACCOUNTING, "_change_active", "1_000_000 * self.active", "1_000_000", BILLING),
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "settle", "if gpu:", "if gpu and reply.ok:", BILLING),
