@@ -48,11 +48,11 @@ class TestLocalQuantum(unittest.TestCase):
     ledger.sql("UPDATE training_runs SET fair_ms=1000 WHERE id='waiting'")
     ledger.sql("INSERT INTO accounts(id,service,seen,lag) VALUES('alice',110,100,10),('bob',0,0,5)")
     allocator = Allocator(ledger, "node")
-    self.assertEqual(next(allocator.turns(Counter())), "waiting")
+    self.assertEqual(next(allocator.turns(Counter())).id, "waiting")
     self.assertEqual(ledger.state().lag, {"alice": 5, "bob": 10})
     # Drift smaller than the scheduler's precision still breaks ties by run service and numeric arrival.
     ledger.sql("UPDATE accounts SET lag=CASE WHEN id='bob' THEN 1e-12 ELSE 0 END")
-    self.assertEqual(next(Allocator(ledger, "node").turns(Counter())), "current")
+    self.assertEqual(next(Allocator(ledger, "node").turns(Counter())).id, "current")
 
   def test_continuous_sampler_saves_share_a_trainer_with_training_work(self):
     heads = [Cmd("saving", "1-0", Op.SAVE_WEIGHTS_FOR_SAMPLER, b""), Cmd("training", "2-0", Op.OPTIM_STEP, b"")]

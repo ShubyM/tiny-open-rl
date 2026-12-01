@@ -64,6 +64,21 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
       self.ledger.create_run(run)
     return self.ledger.submit_command(run.id, op, b"{}")
 
+  async def test_a_cold_sampler_stages_on_the_free_node(self):
+    req = self.submit(Run("trainer", "base", 1), Op.CREATE_MODEL)
+    [grant] = (await self.pull("alpha", 1)).grants
+    busy = {grant.worker: LocalWorker(spec=grant.spec, current=grant.gpus, holding=(req,), busy=True)}
+    await self.pull("alpha", 1, busy)
+    await self.pull("zeta", 1)
+
+    uri = "tinker://trainer/sampler_weights/step"
+    self.ledger.put_checkpoint(Checkpoint(uri, "v", 10, meta={"base": "base", "rank": 1}))
+    sample = self.submit(Run("sampler", "base", 1, model_path=uri, role=Role.SAMPLER), Op.SAMPLE)
+    self.assertEqual((await self.pull("alpha", 1, busy)).stage, ())
+    self.assertEqual((await self.pull("zeta", 1)).stage, ("v",))
+    [work] = (await self.pull("zeta", 1, versions=("v",))).grants[0].work
+    self.assertEqual(work.request_id, sample)
+
   async def test_workers_are_born_on_grant_and_gangs_wait_for_a_capable_node(self):
     self.ledger.create_run(run := Run("wide", "m", 0, gpus=2))
     self.assertFalse(self.ledger.state().procs)

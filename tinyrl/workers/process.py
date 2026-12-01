@@ -9,7 +9,6 @@ import os
 import signal
 import subprocess
 import sys
-import time
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 
@@ -29,8 +28,13 @@ def die_with_parent(sig: int = signal.SIGKILL) -> None:
 PARENT_GUARD = [sys.executable, "-I", "-S", __file__]
 
 
-def launch_with_parent_signal(cmd: list[str], env: dict[str, str], sig: int, **kwargs) -> subprocess.Popen:
-  """Exec in a new process group after binding the signal to the verified node parent."""
+def launch(cmd: list[str], env: dict[str, str], *, pid_namespace=False, **kwargs) -> subprocess.Popen:
+  """Kill the owned group on node death; its command also dies if the group supervisor exits."""
+  # A PID namespace already kills every descendant when its init exits, even across detached process groups.
+  sig = signal.SIGKILL
+  if not pid_namespace:
+    sig = signal.SIGALRM
+    cmd = ["timeout", "--preserve-status", "--signal=KILL", "0", *PARENT_GUARD, str(signal.SIGKILL), *cmd]
   return subprocess.Popen(
     [*PARENT_GUARD, str(sig), *cmd],
     env={**env, "TINYRL_PARENT_PID": str(os.getpid())},
@@ -39,28 +43,9 @@ def launch_with_parent_signal(cmd: list[str], env: dict[str, str], sig: int, **k
   )
 
 
-def launch(cmd: list[str], env: dict[str, str], *, checkpointable: bool = False, **kwargs) -> subprocess.Popen:
-  """Own the whole worker group. A checkpointable target omits the parent-death signal CRIU would save."""
-  worker = [*PARENT_GUARD, str(0 if checkpointable else signal.SIGKILL), *cmd]
-  # GNU timeout owns the process group and forwards ALRM as KILL. Zero disables the wall-clock timer.
-  command = ["timeout", "--preserve-status", "--signal=KILL", "0", *worker]
-  return launch_with_parent_signal(command, env, signal.SIGALRM, **kwargs)
-
-
 def reap(proc: subprocess.Popen) -> None:
   with contextlib.suppress(ProcessLookupError):
     os.killpg(proc.pid, signal.SIGKILL)
-
-
-def target_pid(proc: subprocess.Popen) -> int:
-  """The actual command PID, for CRIU. Its supervisor is not part of the saved tree."""
-  while proc.poll() is None:
-    with contextlib.suppress(FileNotFoundError):
-      with open(f"/proc/{proc.pid}/task/{proc.pid}/children") as f:
-        if children := f.read().split():
-          return int(children[0])
-    time.sleep(0.01)
-  raise RuntimeError(f"process exited with {proc.returncode}")
 
 
 class RemoteError(RuntimeError):

@@ -23,7 +23,7 @@ from tinyrl.storage.store import header
 from tinyrl.types import MAX_LORAS, MAX_SEQS
 from tinyrl.wire import Out, Seq
 from tinyrl.workers import snapshot
-from tinyrl.workers.process import launch, reap, target_pid
+from tinyrl.workers.process import launch, reap
 
 CUDAGRAPH_CONFIG = json.dumps({"cudagraph_capture_sizes": [1 << i for i in range(MAX_SEQS.bit_length())]})
 KERNEL_CONFIG = '{"enable_flashinfer_autotune":false}'
@@ -107,73 +107,33 @@ class VLLM:
         extra.extend((flag, value))
     flags += extra
 
-    def serve(*listen: str) -> list[str]:
-      return ["vllm", "serve", path, "--served-model-name", base, *listen, *flags]
+    command = ["vllm", "serve", path, "--served-model-name", base, *flags]
 
-    # Multi-GPU NCCL communicators currently require a cold boot.
-    if (snapshots := options.get("TINYRL_SNAPSHOTS")) and tp == 1:
+    if (cache := options.get("TINYRL_SNAPSHOTS")) and tp == 1:
       try:
-        folder = os.path.join(snapshots, await asyncio.to_thread(snapshot.key, serve(), visible))
-        assigned = env | {"CUDA_VISIBLE_DEVICES": visible}
-        if not os.path.isdir(folder):
-          await cls.save_image(folder, serve, base, lora, assigned)
-        return await cls.restore(folder, base, lora, assigned)
+        server = launch(snapshot.namespace("boot", cache, *command), env, pid_namespace=True)
+        sock = f"/proc/{server.pid}/root{snapshot.RUN}/ready.sock"
+        return await cls(f"unix://{sock}", base, lora, server).ready(restore_weights=True)
       except Exception:
-        print(f"snapshot cache {snapshots} unavailable; cold booting vLLM", file=sys.stderr, flush=True)
+        print(f"snapshot cache {cache} unavailable; cold booting vLLM", file=sys.stderr, flush=True)
         traceback.print_exc()
     sock = os.path.join(tempfile.gettempdir(), f"tinyrl-vllm-{os.urandom(10).hex()}.sock")
-    return await cls.launch_at(sock, serve, base, lora, env)
-
-  @classmethod
-  async def launch_at(cls, sock, serve, base, lora, env, **options):
-    server = launch(serve("--uds", sock), env=env, **options)
+    server = launch([*command, "--uds", sock], env)
     return await cls(f"unix://{sock}", base, lora, server).ready()
 
-  @classmethod
-  async def save_image(cls, folder, serve, base, lora, env) -> None:
-    os.makedirs(snapshot.RUN, exist_ok=True)
-    name = f"{snapshot.RUN}/{os.urandom(4).hex()}"
-    saving = (
-      env | snapshot.ENV | {"PYTHONPATH": os.pathsep.join([snapshot.site(), *filter(None, [env.get("PYTHONPATH")])])}
-    )
-    # CRIU saves the target's parent-death signal, so omit it: restore -d exits before the restored server.
-    # The supervisor stays outside the snapshot and still owns the source group until it exits.
-    with open(f"{name}.log", "ab") as log:
-      engine = await cls.launch_at(
-        f"{name}.sock",
-        serve,
-        base,
-        lora,
-        saving,
-        checkpointable=True,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-      )
-    try:
-      await engine.post("/sleep", params={"level": 2})
-      await engine.http.close()  # a connection into the server would reach outside the snapshot
-      await asyncio.to_thread(snapshot.save, await asyncio.to_thread(target_pid, engine.server), folder, name, saving)
-      await asyncio.to_thread(engine.server.wait)
-    finally:
-      await engine.close()
-
-  @classmethod
-  async def restore(cls, folder: str, base: str, lora: bool, env: dict[str, str]) -> VLLM:
-    """Restore a snapshot of vLLM asleep at level 2, then wake it with its weights read again from the model files."""
-    namespaces, sock = await snapshot.restore(folder, env)
-    return await cls(f"unix://{sock}", base, lora, namespaces).ready(restore_weights=True)
+  async def wait_healthy(self):
+    while self.server.poll() is None:
+      with contextlib.suppress(aiohttp.ClientError, TimeoutError):
+        async with self.http.get("/health", timeout=aiohttp.ClientTimeout(total=1)) as res:
+          if res.ok:
+            break
+      await asyncio.sleep(0.2)
+    else:
+      raise RuntimeError(f"vllm serve exited with {self.server.returncode}")
 
   async def ready(self, restore_weights: bool = False) -> VLLM:
     try:
-      while self.server.poll() is None:
-        with contextlib.suppress(aiohttp.ClientError, TimeoutError):
-          async with self.http.get("/health", timeout=aiohttp.ClientTimeout(total=1)) as res:
-            if res.ok:
-              break
-        await asyncio.sleep(0.2)
-      else:
-        raise RuntimeError(f"vllm serve exited with {self.server.returncode}")
+      await self.wait_healthy()
       if restore_weights:
         await self.post("/wake_up", params={"tags": "weights"})
         await self.post("/collective_rpc", json={"method": "reload_weights"})

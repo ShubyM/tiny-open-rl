@@ -230,6 +230,19 @@ class TestLedger(BusTest):
     self.assertEqual(self.bus.live_nodes().get("n1"), 1)
     await self.bus.take("n1", "replacement", NodeStatus(1))
 
+  async def test_node_churn_cannot_reauthorize_an_old_heartbeat(self):
+    await self.bus.take("node", "old", NodeStatus(1))
+    run = self.new_run()
+    request = self.bus.submit_command(run, Op.CREATE_MODEL, b"{}")
+    worker, _ = await self.take_one("node", "current", 1)
+    self.bus.finish("node", "current", worker, request, ok(), revision=request)
+    for generation in range(1026):
+      await self.bus.take("another-node", str(generation), NodeStatus(0))
+
+    with self.assertRaises(FencedError):
+      await self.bus.take("node", "old", NodeStatus(1))
+    self.assertEqual(self.bus.get_run(run)["owner"], [worker, "node", "current"])
+
   async def test_detach_saves_parked_snapshot_and_mutating_step_clears_it(self):
     run_id = self.new_run()
     req1 = self.bus.submit_command(run_id, Op.OPTIM_STEP, b"{}")

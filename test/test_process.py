@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from tinyrl.workers.process import Process, launch, reap, target_pid
+from tinyrl.workers.process import Process, launch, reap
 
 SERVER = """
 import os, sys, time
@@ -108,48 +108,6 @@ class TestProcess(unittest.IsolatedAsyncioTestCase):
 
 
 class TestProcessOwnership(unittest.TestCase):
-  def test_only_a_checkpointable_target_omits_its_parent_death_signal(self):
-    cmd = """
-import ctypes, time
-sig = ctypes.c_int()
-if ctypes.CDLL(None).prctl(2, ctypes.byref(sig)) != 0: raise OSError('PR_GET_PDEATHSIG failed')
-print(sig.value, flush=True)
-time.sleep(60)
-"""
-    for checkpointable in (False, True):
-      with self.subTest(checkpointable=checkpointable):
-        proc = launch(
-          [sys.executable, "-c", cmd],
-          dict(os.environ),
-          checkpointable=checkpointable,
-          stdout=subprocess.PIPE,
-          bufsize=0,
-        )
-        try:
-          self.assertEqual(int(read_line(proc)), 0 if checkpointable else signal.SIGKILL)
-        finally:
-          reap(proc)
-          proc.wait()
-          proc.stdout.close()
-
-  def test_target_pid_is_the_command_not_its_supervisor(self):
-    proc = launch(
-      [sys.executable, "-c", "import os,time; print(os.getpid(),flush=True); time.sleep(60)"],
-      dict(os.environ),
-      stdout=subprocess.PIPE,
-      bufsize=0,
-    )
-    try:
-      command_pid = int(read_line(proc))
-      if not os.path.exists(f"/proc/{proc.pid}/task/{proc.pid}/children"):
-        self.skipTest("this runtime's virtual PIDs are absent from /proc")
-      self.assertEqual(target_pid(proc), command_pid)
-      self.assertNotEqual(command_pid, proc.pid)
-    finally:
-      reap(proc)
-      proc.wait()
-      proc.stdout.close()
-
   def test_killing_the_group_reaps_uninstrumented_checkpoint_children(self):
     code = """
 import os, signal, subprocess, sys, time
@@ -158,9 +116,7 @@ p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
 print(p.pid, flush=True)
 time.sleep(60)
 """
-    proc = launch(
-      [sys.executable, "-c", code], dict(os.environ), checkpointable=True, stdout=subprocess.PIPE, bufsize=0
-    )
+    proc = launch([sys.executable, "-c", code], dict(os.environ), stdout=subprocess.PIPE, bufsize=0)
     pid = None
     try:
       pid = int(read_line(proc))
@@ -177,13 +133,8 @@ time.sleep(60)
       proc.stdout.close()
 
   def test_parent_death_cleans_the_group_and_detached_ranks(self):
-    cases = [
-      (checkpointable, detached, delayed)
-      for checkpointable in (False, True)
-      for detached, delayed in ((False, False), (True, False), (True, True))
-    ]
-    for checkpointable, detached, delayed in cases:
-      with self.subTest(checkpointable=checkpointable, detached=detached, delayed=delayed):
+    for detached, delayed in ((False, False), (True, False), (True, True)):
+      with self.subTest(detached=detached, delayed=delayed):
         rank_code = f"""
 import os, time
 if {delayed!r}:
@@ -203,7 +154,7 @@ time.sleep(60)
         owner_code = f"""
 import os, sys, time
 from tinyrl.workers.process import launch
-proc = launch([sys.executable,'-c',{target_code!r}], dict(os.environ), checkpointable={checkpointable!r})
+proc = launch([sys.executable,'-c',{target_code!r}], dict(os.environ))
 print('owner',proc.pid,flush=True)
 time.sleep(60)
 """

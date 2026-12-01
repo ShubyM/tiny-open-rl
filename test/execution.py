@@ -70,16 +70,16 @@ class TestNode(NodeDaemon):
       class NamedWorkers(base):
         def open_slot(match, node, run):
           slot = super().open_slot(node, run)
-          slot.id = match.ledger.named_slots.get(run, slot.id)
+          slot.id = match.ledger.named_slots.get(run.id, slot.id)
           return slot
 
         def workers_for(match, run):
           workers = super().workers_for(run)
-          name = match.ledger.named_slots.get(run)
+          name = match.ledger.named_slots.get(run.id)
           return [w for w in workers if not name or w.id == name]
 
         def can_start_worker(match, run):
-          existing = match.state.procs.get(match.ledger.named_slots.get(run))
+          existing = match.state.procs.get(match.ledger.named_slots.get(run.id))
           return super().can_start_worker(run) and (existing is None or bool(existing.observed.bound))
 
       self.control.schedule = lambda ledger, node: NamedWorkers(ledger, node).plan()

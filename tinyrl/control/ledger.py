@@ -641,7 +641,6 @@ class Ledger:
     with self.db:
       self.sql("DELETE FROM live_nodes WHERE id=? AND boot=?", (node_id, boot_id))
       self.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgspec.msgpack.encode((node_id, boot_id)),))
-      self.sql("DELETE FROM fenced WHERE seq<=(SELECT max(seq)-1024 FROM fenced)")
       self.lose_trainers(node_id, boot_id)
     if (cur := self.nodes.get(node_id)) and cur.boot_id == boot_id:
       for wid in cur.status.workers:

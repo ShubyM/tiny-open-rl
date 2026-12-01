@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import functools
@@ -11,12 +12,10 @@ import importlib.metadata
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-
-from tinyrl.workers.process import launch_with_parent_signal
+from pathlib import Path
 
 RUN = "/run/tinyrl-vllm"  # each server's socket and log, private to every restored copy
 # CRIU can't save an io_uring, and uvloop's bundled libuv opens one for every loop: run vLLM's server on asyncio instead
@@ -125,15 +124,20 @@ def restore_criu(folder, legacy):
 
 
 def save(pid: int, folder: str, name: str, env: dict[str, str]) -> None:
-  """Save the asleep server whose root process is `pid`, and whose socket and log are `name`.sock and `name`.log, to `folder`. This ends the server."""
+  """Publish an image of the asleep server and its socket and log. Concurrent captures share the first complete image."""
   version, _ = runtime()
   native = tuple(map(int, version.split(".")[:2])) >= (4, 3)
-  tmp = f"{folder}.{pid}"
-  try:
-    os.makedirs(f"{tmp}/keep")
-    # One dump at a time, through publication: remap files and concurrent saves of the same configuration cannot collide.
-    with open(f"{os.path.dirname(folder)}/.lock", "w") as lock:
-      fcntl.flock(lock, fcntl.LOCK_EX)
+  parent = os.path.dirname(folder)
+  os.makedirs(parent, exist_ok=True)
+  with open(f"{parent}/.lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if os.path.isdir(folder):
+      return
+    # The lock owns this scratch directory. A killed capture leaves only this unpublished image to discard.
+    tmp = f"{folder}.partial"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+      os.makedirs(f"{tmp}/keep")
       before = set(glob.glob("/dev/shm/link_remap.*"))
       try:
         legacy = None
@@ -153,22 +157,51 @@ def save(pid: int, folder: str, name: str, env: dict[str, str]) -> None:
         run("fallocate", "--dig-holes", f)  # about a third of the image is zero pages
       with open(f"{tmp}/meta.json", "w") as f:
         json.dump({"legacy": legacy, "sock": f"{os.path.basename(name)}.sock"}, f)
-      if not os.path.isdir(folder):  # another sampler on this node may have saved the same configuration first
-        os.rename(tmp, folder)
+      os.rename(tmp, folder)
+    finally:
+      shutil.rmtree(tmp, ignore_errors=True)
+
+
+def namespace(mode, *args):
+  return [*UNSHARE, sys.executable, "-m", __package__ + ".snapshot", mode, *args]
+
+
+async def capture(folder, command):
+  """The pristine source lives in a disposable PID namespace, with its own sockets and shared memory."""
+  from tinyrl.workers.vllm import VLLM
+
+  private_mounts()
+  name = f"{RUN}/seed"
+  env = os.environ | ENV | {"PYTHONPATH": os.pathsep.join(filter(None, (site(), os.environ.get("PYTHONPATH"))))}
+  with open(f"{name}.log", "ab") as log:
+    # CRIU must see the session leader in this PID namespace. The namespace still owns detached children.
+    source = subprocess.Popen(
+      [*command, "--uds", f"{name}.sock"],
+      env=env,
+      stdin=subprocess.DEVNULL,
+      stdout=log,
+      stderr=subprocess.STDOUT,
+      start_new_session=True,
+    )
+  engine = VLLM(f"unix://{name}.sock", "", False, source)
+  try:
+    await engine.wait_healthy()
+    await engine.post("/sleep", params={"level": 2})
   finally:
-    shutil.rmtree(tmp, ignore_errors=True)
+    await engine.http.close()  # remove every live connection from the image
+  save(source.pid, folder, name, env)
 
 
-async def restore(folder: str, env: dict[str, str]) -> tuple[subprocess.Popen, str]:
-  """Restore onto the engine's GPU. The node owns the namespace process even while waiting for it to start."""
-  alias = f"ready-{os.urandom(6).hex()}.sock"
-  # unshare owns all processes in the private PID namespace, and shares its child's mount namespace.
-  ns = launch_with_parent_signal([*UNSHARE, sys.executable, "-m", __name__, folder, alias], env, signal.SIGKILL)
-  return ns, f"/proc/{ns.pid}/root{RUN}/{alias}"
+def bootstrap(cache, command):
+  visible = os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+  folder = os.path.join(cache, key(command, visible))
+  if not os.path.isdir(folder):
+    os.makedirs(cache, exist_ok=True)  # a new cache under /tmp must exist before the private mount is made
+    subprocess.run(namespace("capture", folder, *command), check=True)
+  restore_here(folder, "ready.sock")
 
 
-def restore_here(folder: str, alias: str) -> None:
-  """Runs as the init of fresh namespaces: give the copy its own loopback and private /tmp, /dev/shm and RUN, restore onto its assigned GPU, then reap."""
+def private_mounts():
   run("ip", "link", "set", "lo", "up")
   # private /tmp and /dev/shm, so copies don't collide on the files the snapshot recreates there, with the node's folders bound back in: the snapshot, checkpoints and models live there
   for d in ("/tmp", "/dev/shm"):
@@ -187,10 +220,21 @@ def restore_here(folder: str, alias: str) -> None:
           os.rmdir(f"{d}/{e.name}")
   os.makedirs(RUN, exist_ok=True)
   run("mount", "-t", "tmpfs", "tmpfs", RUN)
+
+
+def restore_here(folder, alias):
+  private_mounts()
   for f in glob.glob(f"{folder}/keep/*"):
     shutil.copy2(f, "/dev/shm" if os.path.basename(f).startswith("link_remap.") else RUN)
   with open(f"{folder}/meta.json") as f:
     meta = json.load(f)
+  # Keep CRIU and its helpers out of the TIDs it must recreate, including images captured in a small PID namespace.
+  tids = [int(p.stem.removeprefix("core-")) for p in Path(folder).glob("core-*.img")]
+  last_pid = Path("/proc/sys/kernel/ns_last_pid")
+  if tids and os.access(last_pid, os.W_OK):
+    limits = sorted([1, *tids, int(Path("/proc/sys/kernel/pid_max").read_text())])
+    start, _ = max(zip(limits, limits[1:]), key=lambda gap: gap[1] - gap[0])
+    last_pid.write_text(str(start))
   restore_criu(folder, meta["legacy"])
   # Publish the endpoint only after every CUDA restore succeeded. The normal vLLM health check waits for it.
   os.symlink(meta["sock"], f"{RUN}/{alias}")
@@ -203,4 +247,7 @@ def restore_here(folder: str, alias: str) -> None:
 
 
 if __name__ == "__main__":
-  restore_here(*sys.argv[1:])
+  if sys.argv[1] == "capture":
+    asyncio.run(capture(sys.argv[2], sys.argv[3:]))
+  else:
+    bootstrap(sys.argv[2], sys.argv[3:])

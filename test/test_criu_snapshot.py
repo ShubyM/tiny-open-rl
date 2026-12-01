@@ -1,10 +1,15 @@
+import asyncio
+import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 from tinyrl.workers import snapshot
 from tinyrl.workers.vllm import VLLM
@@ -121,22 +126,212 @@ cuda-checkpoint --action unlock --pid 123
     self.assertFalse((self.folder / "cache.12").exists())
     self.assertEqual(run.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "2")
 
-  async def test_missing_criu_cold_starts_vllm(self):
-    class Engine(VLLM):
-      def __init__(self, url, base, lora, server):
-        self.server = server
-
-      async def ready(self):
-        return self
-
-    vllm = "tinyrl.workers.vllm"
+  async def test_concurrent_captures_with_the_same_namespace_pid_publish_one_complete_image(self):
+    parent = self.folder / "cache"
+    parent.mkdir()
+    folder = str(parent / "image")
+    stale = parent / "image.partial"
+    stale.mkdir()
+    (stale / "old").touch()
+    source = self.folder / "model"
+    source.with_suffix(".log").write_text("source log")
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="0")
     with (
-      patch(vllm + ".models.local", return_value="/model"),
-      patch(vllm + ".launch") as launch,
-      patch.object(snapshot, "key", side_effect=FileNotFoundError("criu")),
-      patch.object(Engine, "save_image", new_callable=AsyncMock) as save,
+      concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor,
+      patch.object(snapshot, "runtime", return_value=("4.3.1", "/lib")),
+      patch.object(
+        snapshot, "criu", side_effect=lambda _, tmp, *args, **kwargs: Path(tmp, "cuda-gpu-inventory.img").touch()
+      ) as dump,
+      patch.object(snapshot.glob, "glob", return_value=[]),
     ):
-      engine = await Engine.start("base", False, env={"TINYRL_SNAPSHOTS": "/cache"})
-    self.assertIs(engine.server, launch.return_value)
-    self.assertIn("--uds", launch.call_args.args[0])
-    save.assert_not_awaited()
+      captures = [executor.submit(snapshot.save, 2, folder, str(source), env) for _ in range(2)]
+      for task in captures:
+        task.result(timeout=2)
+    self.assertEqual(dump.call_count, 1)
+    self.assertFalse((Path(folder) / "old").exists())
+    self.assertEqual({p.name for p in parent.iterdir()}, {"image", ".lock"})
+    self.assertEqual((Path(folder) / "keep/model.log").read_text(), "source log")
+    self.assertEqual(json.loads((Path(folder) / "meta.json").read_text()), {"legacy": None, "sock": "model.sock"})
+
+  def fake_vllm(self):
+    path = self.folder / "vllm"
+    path.write_text(f"#!{sys.executable}\n" + FAKE_SERVER)
+    path.chmod(0o700)
+    return dict(
+      os.environ,
+      PATH=f"{self.folder}:{os.environ['PATH']}",
+      TINYRL_SNAPSHOTS=str(self.folder / "cache"),
+      MARKERS=str(self.folder),
+    )
+
+  async def test_missing_criu_cold_starts_vllm(self):
+    env = self.fake_vllm()
+    self.executable("criu", "exit 1\n")
+    with patch("tinyrl.workers.vllm.models.local", return_value="/model"):
+      engine = await asyncio.wait_for(VLLM.start("base", False, env=env), 15)
+    try:
+      self.assertEqual(await engine.post("/echo", data=b"served"), b"served")
+      # A real cold target, unlike the source of a snapshot, still has its parent-death signal.
+      self.assertEqual(json.loads((self.folder / "source").read_text())[1], 9)
+    finally:
+      await engine.close()
+
+  async def test_cancel_and_hard_node_loss_reap_the_capture_and_detached_cuda_helper(self):
+    env = self.fake_vllm()
+    self.require_namespaces()
+    self.enterContext(patch("tinyrl.workers.vllm.models.local", return_value="/model"))
+    self.enterContext(patch("tinyrl.workers.vllm.launch", side_effect=fixture_launch))
+    for hard_loss in (False, True):
+      with self.subTest(hard_loss=hard_loss):
+        marker = self.folder / "capture"
+        marker.unlink(missing_ok=True)
+        owner = task = None
+        if hard_loss:
+          owner = subprocess.Popen([sys.executable, "-m", __name__, "owner"], env=env)
+        else:
+          task = asyncio.create_task(VLLM.start("base", False, env=env))
+        try:
+          await until(marker.exists)
+          self.assertEqual(json.loads((self.folder / "source").read_text()), [int(marker.read_text()), 0])
+          locks = self.folder / "source.lock", self.folder / "helper.lock"
+          self.assertTrue(all(map(locked, locks)))
+          if owner:
+            owner.kill()
+            await asyncio.to_thread(owner.wait)
+          else:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+              await task
+          await until(lambda files=locks: not any(map(locked, files)))
+        finally:
+          if owner and owner.poll() is None:
+            owner.kill()
+            owner.wait()
+          if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+  def require_namespaces(self):
+    if subprocess.run([*snapshot.UNSHARE, "true"], capture_output=True).returncode:
+      self.skipTest("requires private mount, PID and network namespaces")
+    self.enterContext(patch.object(snapshot, "RUN", str(self.folder / "run")))
+
+  async def test_restored_endpoint_and_detached_descendant_belong_to_the_same_namespace(self):
+    env = self.fake_vllm()
+    self.require_namespaces()
+    image = self.folder / "cache" / "image"
+    (image / "keep").mkdir(parents=True)
+    (image / "meta.json").write_text(json.dumps({"legacy": None, "sock": "saved.sock"}))
+    lock = self.folder / "helper.lock"
+    with (
+      patch("tinyrl.workers.vllm.models.local", return_value="/model"),
+      patch("tinyrl.workers.vllm.launch", side_effect=fixture_launch),
+    ):
+      engine = await asyncio.wait_for(VLLM.start("base", False, env=env), 15)
+    try:
+      self.assertEqual(await engine.post("/echo", data=b"restored"), b"restored")
+      self.assertEqual(
+        (self.folder / "routes").read_text().splitlines(),
+        ["/wake_up?tags=weights", "/collective_rpc", "/wake_up?tags=kv_cache", "/reset_prefix_cache", "/echo"],
+      )
+      self.assertTrue(locked(lock))
+    finally:
+      await engine.close()
+    await until(lambda: not locked(lock))
+
+
+async def until(predicate):
+  async with asyncio.timeout(15):
+    while not predicate():
+      await asyncio.sleep(0.02)
+
+
+def locked(path):
+  with path.open() as f:
+    try:
+      fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      return True
+    return False
+
+
+def fixture_command(mode, *args):
+  return [*snapshot.UNSHARE, sys.executable, "-m", "test.test_criu_snapshot", mode, *args]
+
+
+def fixture_launch(cmd, env, **options):
+  from tinyrl.workers.process import launch
+
+  if options.get("pid_namespace"):
+    cmd = fixture_command("boot", *cmd[cmd.index("boot") + 1 :])
+  return launch(cmd, env, **options)
+
+
+def detached_helper(folder):
+  with (folder / "helper.lock").open("w") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return subprocess.Popen(["sleep", "60"], start_new_session=True, pass_fds=(f.fileno(),))
+
+
+def fixture(mode, *args):
+  from tinyrl.workers import vllm
+
+  folder = Path(os.environ["MARKERS"])
+  snapshot.RUN = str(folder / "run")
+  snapshot.key = lambda *args: "image"
+  snapshot.namespace = fixture_command
+  snapshot.site = lambda: ""
+  # Only these two host directories are needed inside the real mount namespace.
+  original = os.scandir
+
+  def scan(path):
+    if path in ("/mnt/tinyrl/tmp", "/mnt/tinyrl/dev/shm"):
+      return [e for e in original(path) if e.name in (folder.name, Path.cwd().name)]
+    return original(path)
+
+  snapshot.os.scandir = scan
+
+  def capture(pid, *args):
+    helper = detached_helper(folder)
+    marker = folder / "ready"
+    marker.write_text(str(pid))
+    marker.replace(folder / "capture")
+    helper.wait()
+
+  def restore(*args):
+    detached_helper(folder)
+    server = subprocess.Popen([str(folder / "vllm"), "--uds", snapshot.RUN + "/saved.sock"])
+    (Path(snapshot.RUN) / "root.pid").write_text(str(server.pid))
+
+  snapshot.save, snapshot.restore_criu = capture, restore
+  if mode == "capture":
+    asyncio.run(snapshot.capture(args[0], args[1:]))
+  elif mode == "boot":
+    snapshot.bootstrap(args[0], args[1:])
+  elif mode == "owner":
+    vllm.launch, vllm.models.local = fixture_launch, lambda name: name
+    asyncio.run(vllm.VLLM.start("base", False))
+
+
+FAKE_SERVER = """
+import ctypes, fcntl, json, os, sys
+from pathlib import Path
+from aiohttp import web
+root = Path(os.environ["MARKERS"])
+lock = (root / "source.lock").open("w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+sig = ctypes.c_int()
+ctypes.CDLL(None).prctl(2, ctypes.byref(sig))
+(root / "source").write_text(json.dumps([os.getpid(),sig.value]))
+async def reply(req):
+  if req.path != "/health":
+    with (root / "routes").open("a") as f: print(str(req.rel_url), file=f)
+  return web.Response(body=await req.read())
+app = web.Application()
+app.router.add_route("*", "/{path:.*}", reply)
+web.run_app(app, path=sys.argv[-1], print=None)
+"""
+
+
+if __name__ == "__main__":
+  fixture(*sys.argv[1:])
