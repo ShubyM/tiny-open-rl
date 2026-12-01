@@ -236,6 +236,10 @@ class TestStore(unittest.TestCase):
     self.assertTrue(torch.equal(loader.get(version)[0]["w"], torch.ones(4)))
 
   def test_another_node_copies_a_save_from_the_node_that_made_it_before_it_uploads(self):
+    from unittest.mock import patch
+
+    from fsspec.implementations.http import HTTPStreamFile
+
     root = f"memory://tinyrl-test/{uuid.uuid4()}"
     saver, loader = Store(root, cache=tempfile.mkdtemp()), Store(root, cache=tempfile.mkdtemp())
     saver.start()
@@ -246,7 +250,10 @@ class TestStore(unittest.TestCase):
     meta["labels"] = "x" * (64 * 1024)  # The metadata spans several normal range blocks.
     versions = [saver.put({"w": w * step}, meta) for step in range(2)]
     self.assertFalse(saver.fs.exists(f"{saver.base}/objects"))
-    self.assertEqual(loader.read_meta(versions[0]), meta)
+    # Streaming HTTP may return a short read even when the connection is healthy.
+    read = HTTPStreamFile.read
+    with patch.object(HTTPStreamFile, "read", lambda src, n=-1: read(src, min(n, 4096))):
+      self.assertEqual(loader.read_meta(versions[0]), meta)
     self.assertIsNone(loader.cached_folder(versions[0]))
     folder, version = loader.local_folder(versions[1])
     self.assertEqual(version, versions[1].partition("@")[0])

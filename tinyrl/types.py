@@ -182,6 +182,7 @@ class LocalWorker:
   loaded: dict[str, Residency] = field(default_factory=dict)
   pid: int | None = None
   spec: WorkerSpec | None = None
+  offering: str | None = None  # The loaded run whose snapshot is ready for the controller to take.
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,6 @@ class NodeStatus:
   staged: tuple[str, ...] = ()
   want_sweep: bool = False
   completed: tuple[tuple[str, str, Completion], ...] = ()
-  detaching: tuple[tuple[str, str, Residency], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -222,6 +222,7 @@ class Release(StrEnum):
 @dataclass(frozen=True)
 class DetachRun:
   run: str
+  discard: Residency | None = None  # Authorizes dropping this exact physical revision.
 
 
 @dataclass(frozen=True)
@@ -232,7 +233,6 @@ class NodePlan:
   sweep: list[str] | None = None
   wake_after: float | None = None
   cancel: tuple[tuple[str, str, int], ...] = ()
-  retry_detach: tuple[tuple[str, str], ...] = ()
 
 
 def entry_sort_key(entry_id: str) -> tuple[int, int]:

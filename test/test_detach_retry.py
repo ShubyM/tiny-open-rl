@@ -8,6 +8,21 @@ from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.types import DetachRun, NodePlan, Release, Residency, Run, WorkerSpec
 
 
+def offers(status):
+  return tuple((wid, w.offering, w.loaded[w.offering]) for wid, w in status.workers.items() if w.offering)
+
+
+def acknowledge(action):
+  def take(node, boot, status, wait_ms):
+    worker = status.workers.get("w")
+    release = (
+      DetachRun(worker.offering, discard=worker.loaded[worker.offering]) if worker and worker.offering else action
+    )
+    return NodePlan(release={"w": release})
+
+  return take
+
+
 class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
   def setUp(self):
     self.control = SimpleNamespace(take=AsyncMock(return_value=NodePlan()))
@@ -29,7 +44,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
         return result
 
     self.model.call.side_effect = physical
-    self.control.take.return_value = NodePlan(release={"w": Release.STOP})
+    self.control.take.side_effect = acknowledge(Release.STOP)
     with patch("tinyrl.node.TICK", 0):
       async with asyncio.timeout(1):
         while "b" in self.worker.loaded:
@@ -40,9 +55,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
         while self.node.workers:
           await self.node.step_once()
           await asyncio.sleep(0)
-    physical = [
-      (w, rid, image) for call in self.control.take.await_args_list for w, rid, image in call.args[2].detaching
-    ]
+    physical = [(w, rid, image) for call in self.control.take.await_args_list for w, rid, image in offers(call.args[2])]
     self.assertEqual(
       physical, [("w", "b", Residency(False, "b/1", "snapshot-b")), ("w", "a", Residency(False, "a/1", "snapshot-a"))]
     )
@@ -67,7 +80,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
     async def take(node, boot, state, wait_ms):
       plan = await ledger.take(node, boot, state, wait_ms)
-      reports.append(state.detaching)
+      reports.append(offers(state))
       if len(reports) == 1:
         raise ConnectionResetError("reply lost after commit")
       return plan
@@ -88,24 +101,72 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
   async def test_transient_drop_failure_reuses_the_committed_snapshot_and_keeps_its_sibling(self):
     self.model.call.side_effect = ["image", OSError("model drop unavailable"), None]
-    self.control.take.return_value = NodePlan(release={"w": DetachRun("a")})
+    self.control.take.side_effect = acknowledge(DetachRun("a"))
     with patch("tinyrl.node.TICK", 0):
       async with asyncio.timeout(1):
         while "a" in self.worker.loaded:
           await self.node.step_once()
           await asyncio.sleep(0)
-    reports = [c.args[2].detaching for c in self.control.take.await_args_list if c.args[2].detaching]
+    reports = [offers(c.args[2]) for c in self.control.take.await_args_list if offers(c.args[2])]
     self.assertEqual(reports, [(("w", "a", Residency(False, "a/1", "image")),)] * 2)
     self.assertEqual(self.worker.loaded, {"b": Residency(revision="b/1")})
     self.assertEqual([c.args[0] for c in self.model.call.await_args_list], ["save_run", "drop_run", "drop_run"])
     self.model.close.assert_not_awaited()
 
+  async def test_an_old_drop_authorization_cannot_release_a_newer_offered_image(self):
+    self.model.call.return_value = "latest"
+    self.node.apply(NodePlan(release={"w": DetachRun("a")}))
+    await self.worker.tasks[None]
+    old = Residency(False, "a/0", "older")
+    self.node.apply(NodePlan(release={"w": DetachRun("a", discard=old)}))
+    await self.worker.tasks[None]
+    self.assertEqual(self.worker.loaded["a"], Residency(False, "a/1", "latest"))
+    self.assertEqual(self.worker.offering, "a")
+    self.model.call.assert_awaited_once()
+
+  async def test_read_only_work_during_handoff_keeps_the_saved_revision(self):
+    import tempfile
+
+    from test.execution import TestNode
+    from test.test_api import proto_body
+    from tinyrl import wire
+    from tinyrl.storage.store import Store
+    from tinyrl.types import Op
+
+    folder = self.enterContext(tempfile.TemporaryDirectory())
+    ledger = Ledger(":memory:")
+    self.addAsyncCleanup(ledger.aclose)
+    node = TestNode(ledger, store=Store(folder), node="physical", gpus=1)
+    self.addAsyncCleanup(node.aclose)
+    run = Run("run", "tiny", 4)
+    revision = ledger.submit_command(run, Op.CREATE_MODEL, {})
+    worker = await node.drain(run.id)
+    self.assertEqual(worker.loaded[run.id].revision, revision)
+
+    read = wire.parse(proto_body(run.id))
+    read.forward_only = True
+    req = ledger.submit_command(run.id, Op.FORWARD_BACKWARD, read.SerializeToString())
+    ledger.claim(ledger.inbox.head(run.id), (worker.id, node.id, node.boot_id), (0,))
+    node.apply(NodePlan(release={worker.id: DetachRun(run.id)}))
+    await worker.tasks[None]
+    image = worker.loaded[run.id].snapshot
+    await node.drain(run.id)
+    self.assertTrue((await ledger.wait_for_reply(req, 0)).ok)
+    self.assertEqual(worker.loaded[run.id], Residency(False, revision, image))
+
+    node.apply(NodePlan(release={worker.id: DetachRun(run.id)}))
+    await worker.tasks[None]
+    await node.tick()
+    await worker.tasks[None]
+    self.assertNotIn(run.id, worker.loaded)
+    self.assertEqual((ledger.record(run.id).status, ledger.record(run.id).snapshot), ("saved", image))
+
   async def test_permanent_save_error_never_publishes_a_snapshot_during_forced_drain(self):
     self.model.call.side_effect = OSError("storage unavailable")
-    self.control.take.return_value = NodePlan(release={"w": Release.STOP})
+    self.control.take.side_effect = acknowledge(Release.STOP)
     self.node.begin_drain()
     with patch("tinyrl.node.TICK", 0.01), patch("tinyrl.node.DRAIN_S", 0.08):
       await asyncio.wait_for(self.node.serve(), 2)
     self.assertGreater(self.model.call.await_count, 2)
-    self.assertFalse(any(call.args[2].detaching for call in self.control.take.await_args_list))
+    self.assertFalse(any(offers(call.args[2]) for call in self.control.take.await_args_list))
     self.model.close.assert_awaited_once()

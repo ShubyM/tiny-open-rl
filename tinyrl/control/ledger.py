@@ -24,6 +24,7 @@ from tinyrl.types import (
   LORA_TARGETS,
   Checkpoint,
   Completion,
+  DetachRun,
   Ev,
   Event,
   FencedError,
@@ -679,11 +680,12 @@ class Ledger:
       for wid, rid, result in st.completed:
         self.settle(rid, (wid, node, boot_id), result)
       st = replace(st, completed=())  # Inventory never retains response bodies after acknowledgement.
-    retry = tuple(
-      (wid, rid)
-      for wid, rid, image in st.detaching
-      if self.detach(node, boot_id, wid, rid, image.snapshot, revision=image.revision) is None
-    )
+    commits = {}
+    for wid, worker in st.workers.items():
+      rid = worker.offering
+      if rid and (image := worker.loaded.get(rid)):
+        if self.detach(node, boot_id, wid, rid, image.snapshot, revision=image.revision) is not None:
+          commits[wid] = DetachRun(rid, discard=image)
     with self.db:
       # A first delivery can be retried without a reported process. A vanished
       # trainer or its last dirty revision cannot be recreated from initial weights.
@@ -706,8 +708,7 @@ class Ledger:
       if now >= self.plan_due:
         self.reconcile()
       plan = self.dispatch(node, boot_id, st)
-      if retry:
-        plan = replace(plan, retry_detach=retry)
+      plan.release.update(commits)
       if st.want_sweep and now >= self.sweep_due:
         self.sweep_due = now + SWEEP_S
         plan = replace(plan, sweep=self.live_versions())
@@ -718,7 +719,6 @@ class Ledger:
       plan = self.observe(node, boot_id, st, previous)
     if wait_ms > 0 and not (
       plan.sweep is not None
-      or st.detaching
       or st.draining
       or set(plan.stage).difference(st.staged)
       or plan.release

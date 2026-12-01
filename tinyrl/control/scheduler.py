@@ -375,6 +375,8 @@ class Allocator:
   def claim_turn(self, run, placement):
     node, block = placement.node, placement.block
     worker = placement.worker or self.open_slot(node, run)
+    if placement.worker is None and worker.id in self.state.procs:
+      return  # The previous process must retire before this name can receive a new block.
     spec = worker.spec
     requests = self.state.runs[run].heads
     if spec.role == Role.SAMPLER:

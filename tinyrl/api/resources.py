@@ -135,7 +135,7 @@ def install_resources(api: FastAPI, ledger, *, store=None):
   async def session(session_id: str, access_scope: str = "owned"):
     if (s := ledger.get_session(session_id)) is None:
       raise HTTPException(404, f"no session {session_id}")
-    return s | {"user_metadata": user_metadata(s)}
+    return s | {"user_metadata": user_metadata(s["user_metadata"], s["metadata"])}
 
   @api.put("/api/v1/sessions/{session_id}/project")
   async def project(session_id: str, project_id: str = Body(embed=True)):

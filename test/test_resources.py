@@ -56,7 +56,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     changed = []
 
     def remove_after_count(query):
-      if not changed and query.startswith("SELECT json_object") and "FROM checkpoints" in query:
+      if not changed and query.startswith("SELECT") and "FROM checkpoints" in query and "ORDER BY" in query:
         changed.append(other.delete_checkpoint(checkpoint.uri))
 
     self.db.db.set_trace_callback(remove_after_count)
@@ -68,6 +68,28 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(page["cursor"]["total_count"], 1)
     self.assertEqual([r["tinker_path"] for r in page["checkpoints"]], [checkpoint.uri])
     self.assertEqual((await self.http.get("checkpoints")).json()["checkpoints"], [])
+
+  async def test_training_page_reads_its_latest_checkpoint_from_the_same_snapshot(self):
+    other = Ledger(str(self.path / "ledger.db"))
+    self.addAsyncCleanup(other.aclose)
+    self.db.create_run(Run("r", "base", 2))
+    saved = Checkpoint("tinker://r/weights/last", "old", 7, 100)
+    self.db.put_checkpoint(saved)
+    changes = []
+
+    def overwrite_before_reading_weights(query):
+      if not changes and "FROM checkpoints c WHERE c.uri IN" in query:
+        changes.append(other.put_checkpoint(replace(saved, version="new", size=21)))
+
+    self.db.db.set_trace_callback(overwrite_before_reading_weights)
+    try:
+      before = (await self.http.get("training_runs")).json()["training_runs"]
+    finally:
+      self.db.db.set_trace_callback(None)
+    self.assertEqual(len(changes), 1)
+    self.assertEqual(before[0]["last_checkpoint"]["size_bytes"], 7)
+    after = (await self.http.get("training_runs/r")).json()
+    self.assertEqual(after["last_checkpoint"]["size_bytes"], 21)
 
   async def test_sampler_uses_the_copied_weights_definition_even_when_the_destination_run_exists(self):
     producer = Run("original", "adapter-base", 4, lora={"rank": 4})
@@ -136,6 +158,19 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         self.db.put_checkpoint(checkpoint)
     run = (await self.http.get("training_runs/r")).json()
     self.assertEqual(run["last_checkpoint"]["checkpoint_id"], "weights/first")
+
+  async def test_search_cursors_page_through_legacy_epoch_timestamps(self):
+    for name in ("a", "b"):
+      self.db.put_checkpoint(Checkpoint(f"tinker://r/weights/{name}", name, 1))
+      self.db.sql("INSERT INTO sessions(id,active,seen,created) VALUES(?,1,0,0)", (name,))
+    for resource, key in (("sessions", "session_id"), ("checkpoints", "checkpoint_id")):
+      first = (await self.http.post(f"{resource}/search", json={"limit": 1})).json()
+      cursor = first["next_cursor"]
+      self.assertEqual(cursor["last_created_at"], "1970-01-01T00:00:00+00:00")
+      second = (await self.http.post(f"{resource}/search", json={"limit": 1, "cursor": cursor})).json()
+      self.assertTrue(first[resource][0][key].endswith("b"))
+      self.assertTrue(second[resource][0][key].endswith("a"))
+      self.assertIsNone(second["next_cursor"])
 
   async def test_legacy_session_search_and_equal_timestamp_cursors(self):
     with self.db.db:

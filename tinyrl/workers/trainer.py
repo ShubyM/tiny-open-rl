@@ -129,7 +129,7 @@ class Trainer:
   def save_run(self, run: str, version: str) -> str | None:
     if state := self.model.runs.get(run):
       ref, _, _ = self.checkpoint(run, version)
-      state.observe(snapshot=ref)
+      state.observe(revision=state.receipt.revision if state.receipt else None, snapshot=ref)
       return ref
     return None
 

@@ -1,13 +1,13 @@
 # Paged Control-Plane Model (TLA+)
 
-These specifications model and exhaustively verify the `tinyrl` control plane across arbitrary split-brain plans, process crashes, stale-fencing races, multi-GPU gangs, stateless sampler replicas, and concurrent worker service updates.
+These TLA+ specifications model process crashes, stale node reports, multi-GPU gangs, sampler replicas and concurrent service accounting. TLC checks the properties below for the finite configurations in this directory.
 
 ## Separation of Mechanism and Policy
 
 | Module | Truth / Hint | Code mapping |
 | --- | --- | --- |
-| `PagedFleet.tla` | Ground truth: `on` (node GPU table), `run` (`owner`, `status`, `snap`), `nodes[node].until` + `fenced`. Pure hints: `procs`, `home`. | `db.py`, `samples.py`, `controller.py`, `node.py` |
-| `ConvPaged.tla` | Finite termination rank proving deadlock-free convergence to any well-formed `(procs, home)` once crashes/plan edits stop. | `pager.py`, `NodeDaemon.serve_socket`, `WorkerHandle` |
+| `PagedFleet.tla` | Ground truth: `on` (node GPU table), `run` (`owner`, `status`, `snap`), `nodes[node].until` + `fenced`. Pure hints: `procs`, `home`. | `control/db.py`, `control/ledger.py`, `control/scheduler.py`, `node.py` |
+| `ConvPaged.tla` | Finite termination rank proving deadlock-free convergence to any well-formed `(procs, home)` once crashes/plan edits stop. | `Allocator.plan`, `NodeDaemon.apply`, `WorkerHandle.place` |
 | `Lag.tla` | The model tracks account credit from newly billed GPU milliseconds and amortizes the cost of switching workers. | `control/fairness.py` computes physical entitlements in `entitlements` and advances credit in `Budget.charge` and `Budget.owed`. In `control/scheduler.py`, `Allocator.turns` orders requests by credit and `Allocator.lease` protects an active GPU turn. |
 
 ## Verified Properties and Rule Necessity

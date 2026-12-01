@@ -11,6 +11,7 @@ import contextlib
 import functools
 import hashlib
 import http.server
+import io
 import json
 import math
 import os
@@ -368,7 +369,7 @@ class Store:
       first = sorted(n for n in names if n.endswith(".safetensors"))[0]
       # The node HTTP server streams files. Read its header in one stream even when it exceeds a range block.
       block_size = 0 if prefix.startswith(("http://", "https://")) else 8192
-      with fs.open(f"{prefix}/{first}", "rb", block_size=block_size) as f:
+      with io.BufferedReader(fs.open(f"{prefix}/{first}", "rb", block_size=block_size)) as f:
         return read_header(f)
 
     return self.read_files(reference, lambda folder: header(sorted(folder.glob("*.safetensors"))[0]), read)

@@ -149,3 +149,11 @@ class TestFleetService(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(moves, 0)
       self.assertGreater(util, 0.98)
       self.assertAlmostEqual(service["c"] / sum(service.values()), 0.5, delta=0.03)
+
+  async def test_heavy_accounts_initially_share_one_gpu_while_light_accounts_share_the_other(self):
+    with patch("tinyrl.control.scheduler.REBALANCE_MS", 5000):
+      service, moves, util = await exercise(list("abcdefg"), {"a": 9, "b": 9}, owners=(0, 0, 1, 1, 1, 1, 1))
+    self.assertGreater(util, 0.98)
+    for account, billed in service.items():
+      self.assertAlmostEqual(billed / sum(service.values()), (9 if account in "ab" else 1) / 23, delta=0.025)
+    self.assertLessEqual(moves, 8)

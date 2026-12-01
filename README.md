@@ -46,7 +46,7 @@ Each GPU node sends its physical inventory, completed calls and saved run revisi
 The gateway reads and extends PR #139’s SQLite tables in place on first startup. Training commands, replies and checkpoint references retain their original IDs and contents. Drain and upgrade the gateway and daemons together when switching to the pull protocol.
 
 - **Training and sampling state.** SQLite owns the training FIFO, its current worker claim and the published result. Each sampling session owns its in-memory queue. Sampling returns HTTP 429 when the queue is full and HTTP 410 when a reply has been evicted. [Ledger](tinyrl/control/ledger.py) · [Inbox](tinyrl/control/inbox.py)
-- **Fleet scheduling.** Each pull assigns backlogged trainers to hosts by their accounts’ measured GPU-time shares. The requesting host receives grants for its available GPU blocks. A trainer can publish its snapshot and change hosts when local capacity changes or its account has waited for service. The scheduling API lists a sampling session as soon as it is created. Its worker list stays empty until a compatible sampler is observed or receives a grant. Idle sessions list compatible workers already in the fleet. [Scheduler](tinyrl/control/scheduler.py)
+- **Fleet scheduling.** On each pull the scheduler matches queued work to GPU blocks across the fleet, using measured GPU time to order accounts and runs. The requesting node receives its grants and any checkpoint or parking instructions. A trainer can publish its snapshot and change hosts when local capacity changes or its account has waited for service. The scheduling API lists a sampling session as soon as it is created. Its worker list stays empty until a compatible sampler is observed or receives a grant. Idle sessions list compatible workers already in the fleet. [Scheduler](tinyrl/control/scheduler.py)
 - **Trainers, samplers, and store:** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward, fp32 master weights + AdamW state, `cispo`/`dro`/`gspo`/`stable_reinforce` losses, and pinned host-memory parking. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) handles immutable `safetensors` checkpoints across local cache, peer HTTP, and async bucket uploads. SQLite records top-k inputs from the accepted sample and pins them when a `stable_reinforce` command is queued.
 
 ## Code layout
@@ -55,10 +55,9 @@ The gateway reads and extends PR #139’s SQLite tables in place on first startu
 
 | File | Responsibility |
 |---|---|
-| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Sessions, runs, checkpoints, and fenced node exchanges |
+| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Sessions, runs, checkpoints, node leases, and fenced exchanges |
 | [tinyrl/control/inbox.py](tinyrl/control/inbox.py) | Model queues, physical claims, replies and request deduplication |
 | [tinyrl/control/samples.py](tinyrl/control/samples.py) | Bounded sampling replies and per-client completion cursors |
-| [tinyrl/control/nodes.py](tinyrl/control/nodes.py) | Live-node registry, lease expiry, and durable `boot_id` fencing |
 | [tinyrl/control/db.py](tinyrl/control/db.py) | Native SQLite schema, transactions, and indexed access to durable records |
 | [tinyrl/control/scheduler.py](tinyrl/control/scheduler.py) | Match run heads to physical GPUs and plan checkpoint staging and handoffs |
 | [tinyrl/control/fairness.py](tinyrl/control/fairness.py) | Account service shares, run ordering, and admission to sampler slots |
