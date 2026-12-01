@@ -9,13 +9,13 @@ import numpy as np
 from aiohttp import web
 
 from test.execution import TestNode
-from test.helpers import BusTest, FakeEngine, tiny
+from test.helpers import ControllerTest, FakeEngine, tiny
 from tinyrl import wire
 from tinyrl.api.gateway import app
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Charge, Cmd, Op, Role, Run
-from tinyrl.workers.accounting import Wave
+from tinyrl.workers.accounting import GpuTimer
 from tinyrl.workers.sampler import Out, Sampler, Seq, encode
 from tinyrl.workers.vllm import VLLM
 
@@ -35,7 +35,7 @@ JOB = {
 }
 
 
-class TestSampler(BusTest):
+class TestSampler(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()
     self.nodes, self.tasks = [], []
@@ -49,7 +49,7 @@ class TestSampler(BusTest):
     await super().asyncTearDown()
 
   def node(self, store=None, **kwargs):
-    node = TestNode(self.bus, store=store, **kwargs)
+    node = TestNode(self.controller, store=store, **kwargs)
     self.nodes.append(node)
     return node
 
@@ -108,7 +108,7 @@ class TestSampler(BusTest):
     await sampler.close()
 
   async def test_throttled_native_reply_releases_its_gpu_before_converting_the_wire(self):
-    wave, charge = Wave(1), Charge()
+    gpu_timer, charge = GpuTimer(1), Charge()
     arrived, resume = asyncio.Event(), asyncio.Event()
     payload = json.dumps(
       {
@@ -151,14 +151,14 @@ class TestSampler(BusTest):
     parse = vllm.parse
 
     def decode(*args):
-      self.assertEqual(wave.active, 0)
+      self.assertEqual(gpu_timer.active, 0)
       return parse(*args)
 
     with mock.patch.object(vllm, "parse", decode):
-      task = asyncio.create_task(sampler.execute(Cmd("s", "1", Op.SAMPLE, raw), wave=wave, charge=charge))
+      task = asyncio.create_task(sampler.execute(Cmd("s", "1", Op.SAMPLE, raw), gpu_timer=gpu_timer, charge=charge))
       try:
         await asyncio.wait_for(arrived.wait(), 5)
-        self.assertEqual(wave.active, 1)
+        self.assertEqual(gpu_timer.active, 1)
       finally:
         resume.set()
       reply = await task
@@ -194,7 +194,7 @@ class TestSampler(BusTest):
     store = Store(tempfile.mkdtemp())
     node = self.node(store)
     self.pump(node)
-    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app(self.bus)), base_url="http://test")
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app(self.controller)), base_url="http://test")
     self.addAsyncCleanup(client.aclose)
 
     async def call(path: str, body: dict) -> dict:
@@ -207,11 +207,11 @@ class TestSampler(BusTest):
       request_id = (await call("save_weights_for_sampler", {"model_id": run, "sampling_session_seq_id": 0}))[
         "request_id"
       ]
-      sid = json.loads((await self.bus.wait_for_reply(request_id, 5)).body)["sampling_session_id"]
+      sid = json.loads((await self.controller.wait_for_reply(request_id, 5)).body)["sampling_session_id"]
       request_id = (await call("asample", {"sampling_session_id": sid, "prompt": prompt, "prompt_logprobs": True}))[
         "request_id"
       ]
-      self.assertTrue((await self.bus.wait_for_reply(request_id, 5)).ok)
+      self.assertTrue((await self.controller.wait_for_reply(request_id, 5)).ok)
       raw = await client.post("/api/v1/retrieve_future", json={"request_id": request_id})
       reply = pb.SampleResponse.FromString(raw.content)
       samplers.append(await node.worker_for(sid))
@@ -223,23 +223,25 @@ class TestSampler(BusTest):
 
     request_id = (await call("asample", {"base_model": base, "prompt": prompt}))["request_id"]
     self.assertEqual(await node.worker_for(request_id.split("/")[0]), samplers[0])
-    self.assertTrue((await self.bus.wait_for_reply(request_id, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(request_id, 5)).ok)
     raw = await client.post("/api/v1/retrieve_future", json={"request_id": request_id})
     self.assertEqual(len(pb.SampleResponse.FromString(raw.content).sequences), 1)
 
   async def test_a_tensor_parallel_sampler_takes_turns_on_both_its_gpus(self):
-    self.bus.create_run(Run("t1", "base", 0))
-    self.bus.create_run(Run("samp-1", "base", 1, role=Role.SAMPLER, gpus=2))
+    self.controller.create_run(Run("t1", "base", 0))
+    self.controller.create_run(Run("samp-1", "base", 1, role=Role.SAMPLER, gpus=2))
     node = self.node(gpus=2)
     self.pump(node, sched=True)
-    create = self.bus.submit_command("t1", Op.CREATE_MODEL, b'{"base_model":"base","rank":0,"lora":{}}')
-    self.assertTrue((await self.bus.wait_for_reply(create, 5)).ok)
+    create = self.controller.submit_command("t1", Op.CREATE_MODEL, b'{"base_model":"base","rank":0,"lora":{}}')
+    self.assertTrue((await self.controller.wait_for_reply(create, 5)).ok)
     for run, op, body in [
       ("t1", Op.OPTIM_STEP, {"adam_params": {}}),
       ("samp-1", Op.SAMPLE, JOB),
       ("t1", Op.OPTIM_STEP, {"adam_params": {}}),
     ]:
-      reply = await self.bus.wait_for_reply(self.bus.submit_command(run, op, json.dumps(body).encode()), 5)
+      reply = await self.controller.wait_for_reply(
+        self.controller.submit_command(run, op, json.dumps(body).encode()), 5
+      )
       self.assertIsNotNone(reply)
       self.assertTrue(reply.ok, reply.body)
 
@@ -248,7 +250,7 @@ class TestSampler(BusTest):
     for i in range(4):
       uri = f"tinker://r{i}/sampler_weights/s0"
       self.seed_checkpoint(uri, 0, version=store.put({}, {"base": "base", "lora": True, "config": {}}))
-      self.bus.create_run(Run(f"s{i}", "base", 4, role=Role.SAMPLER, model_path=uri, account="alice"))
+      self.controller.create_run(Run(f"s{i}", "base", 4, role=Role.SAMPLER, model_path=uri, account="alice"))
     active, peak, parallel = {}, 0, 0
 
     class WaveEngine(FakeEngine):
@@ -267,12 +269,12 @@ class TestSampler(BusTest):
 
     node = self.node(store, gpus=1, engine=WaveEngine)
     requests = [
-      self.bus.submit_command(f"s{i}", Op.SAMPLE, json.dumps(JOB).encode()) for i in range(4) for _ in range(2)
+      self.controller.submit_command(f"s{i}", Op.SAMPLE, json.dumps(JOB).encode()) for i in range(4) for _ in range(2)
     ]
     with mock.patch("tinyrl.types.MAX_LORAS", 3):
       await node.bind("sampler", "s0", "s1", "s2", "s3")
       self.pump(node)
-      self.assertTrue(all([(await self.bus.wait_for_reply(request, 5)).ok for request in requests]))
+      self.assertTrue(all([(await self.controller.wait_for_reply(request, 5)).ok for request in requests]))
     self.assertLessEqual(peak, 3)
     self.assertGreater(parallel, 1)
 
@@ -280,8 +282,8 @@ class TestSampler(BusTest):
     store = Store(tempfile.mkdtemp())
     uri = "tinker://r/sampler_weights/new"
     self.seed_checkpoint(uri, 0, version=store.put({}, {"base": "base", "lora": True, "config": {}}))
-    self.bus.create_run(Run("first", "base", 4, role=Role.SAMPLER))
-    self.bus.create_run(Run("later", "base", 4, role=Role.SAMPLER, model_path=uri))
+    self.controller.create_run(Run("first", "base", 4, role=Role.SAMPLER))
+    self.controller.create_run(Run("later", "base", 4, role=Role.SAMPLER, model_path=uri))
     booting, finish_boot = asyncio.Event(), asyncio.Event()
 
     class Broken(FakeEngine):
@@ -292,35 +294,35 @@ class TestSampler(BusTest):
         raise RuntimeError("engine boot failed")
 
     node = self.node(store, gpus=1, engine=Broken)
-    first = self.bus.submit_command("first", Op.SAMPLE, json.dumps(JOB).encode())
+    first = self.controller.submit_command("first", Op.SAMPLE, json.dumps(JOB).encode())
     await node.bind("sampler", "first", "later")
     try:
       await asyncio.wait_for(booting.wait(), 5)
-      later = self.bus.submit_command("later", Op.SAMPLE, json.dumps(JOB).encode())
-      self.assertEqual(self.bus.queued_and_in_flight("later"), {"live": True, "queued": 1, "in_flight": []})
+      later = self.controller.submit_command("later", Op.SAMPLE, json.dumps(JOB).encode())
+      self.assertEqual(self.controller.queued_and_in_flight("later"), {"live": True, "queued": 1, "in_flight": []})
       finish_boot.set()
       await asyncio.gather(*node.tasks())
       await node.tick()
       if ts := node.tasks():
         await asyncio.gather(*ts)
-      reply = await self.bus.wait_for_reply(first, 5)
+      reply = await self.controller.wait_for_reply(first, 5)
       self.assertIsNotNone(reply)
       self.assertFalse(reply.ok)
       self.assertIn("engine boot failed", json.loads(reply.body)["error"])
       self.assertNotIn("sampler", node.workers)
-      self.assertIsNone(await self.bus.wait_for_reply(later, 0))
+      self.assertIsNone(await self.controller.wait_for_reply(later, 0))
     finally:
       finish_boot.set()
     node.engine_type = FakeEngine
     self.pump(node)
-    self.assertTrue((await self.bus.wait_for_reply(later, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(later, 5)).ok)
 
   async def test_fft_sessions_do_not_overlap_and_reload_changed_checkpoints(self):
     store = Store(tempfile.mkdtemp())
     paths = {f"s{i}": f"tinker://r{i}/sampler_weights/s0" for i in (1, 2)}
     for run, uri in paths.items():
       self.seed_checkpoint(uri, 0, version=store.put({}, {"base": "base", "lora": False, "config": {}}))
-      self.bus.create_run(Run(run, "base", 0, role=Role.SAMPLER, model_path=uri))
+      self.controller.create_run(Run(run, "base", 0, role=Role.SAMPLER, model_path=uri))
     case = self
 
     class UnmixedEngine(FakeEngine):
@@ -331,24 +333,26 @@ class TestSampler(BusTest):
         return await super().sample(job, name)
 
     node = self.node(store, engine=UnmixedEngine, gpus=1)
-    requests = [self.bus.submit_command(run, Op.SAMPLE, json.dumps(JOB).encode()) for run in ("s1", "s2", "s1", "s2")]
+    requests = [
+      self.controller.submit_command(run, Op.SAMPLE, json.dumps(JOB).encode()) for run in ("s1", "s2", "s1", "s2")
+    ]
     await node.bind("sampler:fft:base", "s1", "s2")
     self.pump(node)
-    self.assertTrue(all([(await self.bus.wait_for_reply(request, 5)).ok for request in requests]))
+    self.assertTrue(all([(await self.controller.wait_for_reply(request, 5)).ok for request in requests]))
     engine = node.samplers["sampler:fft:base"].running
-    request = self.bus.submit_command("s1", Op.SAMPLE, json.dumps(JOB).encode())
-    self.assertTrue((await self.bus.wait_for_reply(request, 5)).ok)
+    request = self.controller.submit_command("s1", Op.SAMPLE, json.dumps(JOB).encode())
+    self.assertTrue((await self.controller.wait_for_reply(request, 5)).ok)
     before = set(engine.loaded)
     self.seed_checkpoint(paths["s1"], 0, version=store.put({}, {"base": "base", "lora": False, "config": {}}))
-    request = self.bus.submit_command("s1", Op.SAMPLE, json.dumps(JOB).encode())
-    self.assertTrue((await self.bus.wait_for_reply(request, 5)).ok)
+    request = self.controller.submit_command("s1", Op.SAMPLE, json.dumps(JOB).encode())
+    self.assertTrue((await self.controller.wait_for_reply(request, 5)).ok)
     self.assertNotEqual(engine.loaded, before)
 
   async def test_a_new_preparation_error_replies_while_its_process_is_waiting_for_gpu(self):
     store = Store(tempfile.mkdtemp())
-    self.bus.create_run(Run("busy", "busy-base", 4, role=Role.SAMPLER))
+    self.controller.create_run(Run("busy", "busy-base", 4, role=Role.SAMPLER))
     for run, path in (("ready", None), ("broken", "tinker://r/sampler_weights/missing")):
-      self.bus.create_run(Run(run, "base", 4, role=Role.SAMPLER, model_path=path))
+      self.controller.create_run(Run(run, "base", 4, role=Role.SAMPLER, model_path=path))
     sampling, finish = asyncio.Event(), asyncio.Event()
 
     class Occupied(FakeEngine):
@@ -362,25 +366,25 @@ class TestSampler(BusTest):
     await node.bind("busy", "busy")
     await node.bind("waiting", "ready", "broken")
     self.pump(node)
-    holding = self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode())
+    holding = self.controller.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode())
     try:
       await asyncio.wait_for(sampling.wait(), 5)
-      ready = self.bus.submit_command("ready", Op.SAMPLE, json.dumps(JOB).encode())
-      broken = self.bus.submit_command("broken", Op.SAMPLE, json.dumps(JOB).encode())
-      reply = await self.bus.wait_for_reply(broken, 3)
+      ready = self.controller.submit_command("ready", Op.SAMPLE, json.dumps(JOB).encode())
+      broken = self.controller.submit_command("broken", Op.SAMPLE, json.dumps(JOB).encode())
+      reply = await self.controller.wait_for_reply(broken, 3)
       self.assertIsNotNone(reply, "a healthy head waiting for GPU must not hold up a preparation error")
       self.assertFalse(reply.ok)
       self.assertIn("no checkpoint at", json.loads(reply.body)["error"])
-      self.assertEqual(self.bus.queued_and_in_flight("ready"), {"live": True, "queued": 1, "in_flight": []})
-      self.assertIsNone(await self.bus.wait_for_reply(holding, 0))
+      self.assertEqual(self.controller.queued_and_in_flight("ready"), {"live": True, "queued": 1, "in_flight": []})
+      self.assertIsNone(await self.controller.wait_for_reply(holding, 0))
     finally:
       finish.set()
-    self.assertTrue((await self.bus.wait_for_reply(holding, 5)).ok)
-    self.assertTrue((await self.bus.wait_for_reply(ready, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(holding, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(ready, 5)).ok)
 
   async def test_a_busy_holder_yields_its_gpu_after_its_quantum(self):
-    self.bus.create_run(Run("busy", "base-a", 4, role=Role.SAMPLER, account="a"))
-    self.bus.create_run(Run("ready", "base-b", 4, role=Role.SAMPLER, account="b"))
+    self.controller.create_run(Run("busy", "base-a", 4, role=Role.SAMPLER, account="a"))
+    self.controller.create_run(Run("ready", "base-b", 4, role=Role.SAMPLER, account="b"))
     order, sampling, finish = [], asyncio.Event(), asyncio.Event()
 
     class Recording(FakeEngine):
@@ -398,41 +402,43 @@ class TestSampler(BusTest):
       mock.patch("tinyrl.control.scheduler.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 1),
     ):
-      first = self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode(), cost=10)
+      first = self.controller.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode(), cost=10)
       self.pump(node, sched=True)
       await asyncio.wait_for(sampling.wait(), 5)
-      ready = self.bus.submit_command("ready", Op.SAMPLE, json.dumps(JOB | {"prompt": [22]}).encode(), cost=10)
+      ready = self.controller.submit_command("ready", Op.SAMPLE, json.dumps(JOB | {"prompt": [22]}).encode(), cost=10)
       tail = [
-        self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [p]}).encode(), cost=10)
+        self.controller.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [p]}).encode(), cost=10)
         for p in (33, 44, 55)
       ]
       await asyncio.sleep(0.03)  # let busy's 15ms quantum expire
       finish.set()
       for req in (first, ready, *tail):
-        self.assertTrue((await self.bus.wait_for_reply(req, 5)).ok)
+        self.assertTrue((await self.controller.wait_for_reply(req, 5)).ok)
     self.assertEqual(order[0], [11])
     self.assertLess(order.index([22]), order.index([55]))
 
   async def test_missing_checkpoint_is_rejected_before_healthy_sibling_uses_gpu(self):
-    self.bus.create_run(Run("broken", "base", 4, role=Role.SAMPLER, model_path="tinker://x/sampler_weights/gone"))
-    self.bus.create_run(Run("ready", "base", 4, role=Role.SAMPLER))
-    requests = [self.bus.submit_command("broken", Op.SAMPLE, json.dumps(JOB).encode()) for _ in range(32)]
-    ready = self.bus.submit_command("ready", Op.SAMPLE, json.dumps(JOB).encode())
-    self.assertEqual(self.bus.queued_and_in_flight("broken"), {"live": True, "queued": 0, "in_flight": []})
+    self.controller.create_run(
+      Run("broken", "base", 4, role=Role.SAMPLER, model_path="tinker://x/sampler_weights/gone")
+    )
+    self.controller.create_run(Run("ready", "base", 4, role=Role.SAMPLER))
+    requests = [self.controller.submit_command("broken", Op.SAMPLE, json.dumps(JOB).encode()) for _ in range(32)]
+    ready = self.controller.submit_command("ready", Op.SAMPLE, json.dumps(JOB).encode())
+    self.assertEqual(self.controller.queued_and_in_flight("broken"), {"live": True, "queued": 0, "in_flight": []})
     for request in requests:
-      reply = await self.bus.wait_for_reply(request, 0)
+      reply = await self.controller.wait_for_reply(request, 0)
       self.assertFalse(reply.ok)
       self.assertIn("no checkpoint at", json.loads(reply.body)["error"])
-    self.assertEqual(self.bus.get_run("broken")["failed"], len(requests))
+    self.assertEqual(self.controller.get_run("broken")["failed"], len(requests))
 
     node = self.node(gpus=1)
     await node.bind("sampler", "broken", "ready")
     self.pump(node)
-    self.assertTrue((await self.bus.wait_for_reply(ready, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(ready, 5)).ok)
 
   async def test_high_priority_sampler_account_runs_before_overserved_sibling(self):
-    self.bus.create_run(Run("high", "base", 4, role=Role.SAMPLER, account="alice"))
-    self.bus.create_run(Run("low", "base", 4, role=Role.SAMPLER, account="bob"))
+    self.controller.create_run(Run("high", "base", 4, role=Role.SAMPLER, account="alice"))
+    self.controller.create_run(Run("low", "base", 4, role=Role.SAMPLER, account="bob"))
     order = []
 
     class OrderEngine(FakeEngine):
@@ -442,12 +448,12 @@ class TestSampler(BusTest):
 
     node = self.node(gpus=1, engine=OrderEngine)
     await node.bind("sampler", "high", "low")
-    req_low = self.bus.submit_command("low", Op.SAMPLE, json.dumps(JOB | {"prompt": [1]}).encode())
-    req_high = self.bus.submit_command("high", Op.SAMPLE, json.dumps(JOB | {"prompt": [2]}).encode())
-    self.bus.sql("INSERT INTO accounts(id,service) VALUES(?,?)", ("bob", 1000.0))
+    req_low = self.controller.submit_command("low", Op.SAMPLE, json.dumps(JOB | {"prompt": [1]}).encode())
+    req_high = self.controller.submit_command("high", Op.SAMPLE, json.dumps(JOB | {"prompt": [2]}).encode())
+    self.controller.db.sql("INSERT INTO accounts(id,service) VALUES(?,?)", ("bob", 1000.0))
     self.pump(node)
-    self.assertTrue((await self.bus.wait_for_reply(req_high, 5)).ok)
-    self.assertTrue((await self.bus.wait_for_reply(req_low, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(req_high, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(req_low, 5)).ok)
     self.assertEqual(order, [2, 1])
 
 

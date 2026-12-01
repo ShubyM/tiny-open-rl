@@ -63,7 +63,7 @@ class WorkerSlot:
 
 
 @dataclass(slots=True)
-class FleetRun:
+class ScheduledRun:
   model: Run
   row: Record | SamplingSession
   account: str
@@ -86,25 +86,25 @@ class FleetRun:
     return next((head for head in self.heads if not head.sample or head.version in versions), None)
 
 
-class State:
+class SchedulerState:
   """A request-scoped view of live models, observed processes, and the claims their nodes still owe."""
 
-  def __init__(self, ledger, *, planning=False):
-    self.nodes = ledger.available_gpus()
-    records = {rid: s for rid, s in ledger.inbox.sessions.items() if not s.deleted_at}
-    heads = list(ledger.inbox.ready_heads()) if planning else []
-    claims = list(ledger.inbox.owned())
+  def __init__(self, controller, *, planning=False):
+    self.nodes = controller.available_gpus()
+    records = {rid: s for rid, s in controller.queue.sampling_sessions.items() if not s.deleted_at}
+    heads = list(controller.queue.ready_heads()) if planning else []
+    claims = list(controller.queue.owned())
     queued = {cmd.run for cmd in chain(heads, claims)}
     if planning:
-      loaded = {rid for n in ledger.nodes.values() for worker in n.status.workers.values() for rid in worker.loaded}
+      loaded = {rid for n in controller.nodes.values() for worker in n.status.workers.values() for rid in worker.loaded}
       parents = {s.model.train_run for s in records.values() if s.model.train_run}
-      rows = ledger.sql(
+      rows = controller.db.sql(
         """SELECT r.*,0 AS sample FROM training_runs r WHERE status!='deleted' AND id IN (
           SELECT id FROM training_runs WHERE owner_wid IS NOT NULL UNION ALL SELECT value FROM json_each(?))""",
         (json.dumps(list(queued | loaded | parents)),),
       )
     else:
-      rows = ledger.sql("SELECT * FROM trainers WHERE status!='deleted' ORDER BY id")
+      rows = controller.db.sql("SELECT * FROM trainers WHERE status!='deleted' ORDER BY id")
     records.update((r.id, r) for r in rows)
 
     def lookup(rid):
@@ -116,22 +116,22 @@ class State:
       model = row.model
       if not model.spec.train_run or model.spec.train_run in records:
         depth = int(rid in queued) if planning and not row.sample else row.depth
-        self.runs[rid] = FleetRun(model, row, model.billing_account(lookup), depth, row.fair_ms)
+        self.runs[rid] = ScheduledRun(model, row, model.billing_account(lookup), depth, row.fair_ms)
     for head in heads:
       if run := self.runs.get(head.run):
         run.heads.append(head)
     self.procs = {}
     account_filter = " WHERE lag!=0 OR service!=seen OR weight!=1" if planning else ""
-    self.accounts = list(ledger.sql("SELECT id,service,lag,seen,weight FROM accounts" + account_filter))
+    self.accounts = list(controller.db.sql("SELECT id,service,lag,seen,weight FROM accounts" + account_filter))
 
     def slot(node_id, wid, spec):
       if wid not in self.procs:
-        node = ledger.nodes.get(node_id)
+        node = controller.nodes.get(node_id)
         view = (node.status.workers.get(wid) if node else None) or LocalWorker()
         self.procs[wid] = WorkerSlot(node_id, wid, spec, view)
       return self.procs[wid]
 
-    for n, node in ledger.nodes.items():
+    for n, node in controller.nodes.items():
       for wid, obs in node.status.workers.items():
         if obs.spec:
           slot(n, wid, obs.spec)
@@ -183,7 +183,7 @@ class State:
     return [run.worker.id] if run and run.worker else []
 
 
-def service_budget(ledger, state, workers):
+def service_budget(controller, state, workers):
   used = {r.id: r.service - r.seen for r in state.accounts if r.service > r.seen}
   weights, opening = state.account_column("weight", 1), state.account_column("lag")
   biggest = max(state.nodes.values(), default=0)
@@ -201,7 +201,7 @@ def service_budget(ledger, state, workers):
   measured = Budget(rates, opening).after(used, weights)
   credit = measured.credit
   changed = used.keys() | {a for a in opening.keys() | credit.keys() if opening.get(a, 0) != credit.get(a, 0)}
-  ledger.db.many(
+  controller.db.many(
     "INSERT INTO accounts(id,lag) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET lag=excluded.lag,seen=accounts.service",
     ((a, credit.get(a, 0)) for a in changed),
   )
@@ -253,16 +253,16 @@ class WorkerPool:
 class Allocator:
   """Assign a cluster-wide sequence of GPU turns and issue only the next physical action for each turn."""
 
-  def __init__(self, ledger, node):
-    self.ledger = ledger
+  def __init__(self, controller, node):
+    self.controller = controller
     self.requesting_node = node
-    self.state = State(ledger, planning=True)
+    self.state = SchedulerState(controller, planning=True)
     self.response = NodePlan()
     workers = [w for w in self.state.procs.values() if w.node in self.state.nodes]
-    ledger.start_demand(self.state.runs.values())
+    controller.start_demand(self.state.runs.values())
     self.capacity = sum(self.state.nodes.values())
-    self.measured_credit, self.budget = service_budget(ledger, self.state, workers)
-    self.cache = {n: set(ledger.nodes[n].status.staged) | {None} for n in self.state.nodes}
+    self.measured_credit, self.budget = service_budget(controller, self.state, workers)
+    self.cache = {n: set(controller.nodes[n].status.staged) | {None} for n in self.state.nodes}
     samplers = defaultdict(list)
     self.reserved_gpus, self.wake_delays = set(), []
     self.occupants = {(w.node, g): w for w in workers for g in w.gpus}
@@ -383,7 +383,7 @@ class Allocator:
       heads = (head for job in self.pools[spec].samplers if (head := job.staged_head(self.cache[node])))
       requests = admit_samples(
         heads,
-        self.ledger.inbox.queued,
+        self.controller.queue.queued,
         self.state.account,
         self.budget,
         self.state.run_service,
@@ -391,14 +391,14 @@ class Allocator:
         worker.claims,
         QUANTUM_MS * spec.gpus,
       )
-    owner = worker.id, node, self.ledger.nodes[node].boot_id
-    batch = [claim for req in requests if (claim := self.ledger.reserve(req, owner, block))]
+    owner = worker.id, node, self.controller.nodes[node].boot_id
+    batch = [claim for req in requests if (claim := self.controller.reserve(req, owner, block))]
     if not batch:
       return
     if not worker.observed.spec and not worker.claims:
-      self.ledger.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
+      self.controller.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
     if spec.role == Role.TRAINER and run.worker is not worker:
-      self.ledger.record_event(Ev.ASSIGNED, {"run": run.id, "proc": worker.id})
+      self.controller.record_event(Ev.ASSIGNED, {"run": run.id, "proc": worker.id})
     worker.claims.extend(batch)
     if placement.worker is None:
       self.state.procs[worker.id] = worker
@@ -456,7 +456,7 @@ class Allocator:
       if w.claims:
         owed = [c for c in w.claims if c.id not in w.observed.holding]
         if owed:
-          work = tuple(self.ledger.inbox.work(c, None if c.sample else self.state.runs[c.run].model) for c in owed)
+          work = tuple(self.controller.queue.work(c, None if c.sample else self.state.runs[c.run].model) for c in owed)
           self.response.grants.append(Grant(w.id, w.spec, w.gpus, work))
       elif invalid := w.observed.loaded.keys() - self.state.runs.keys():
         self.response.release[w.id] = DetachRun(min(invalid))
@@ -470,5 +470,5 @@ class Allocator:
     return replace(self.response, stage=tuple(sorted(versions)), wake_after=min(self.wake_delays, default=None))
 
 
-def schedule(db, node):
-  return Allocator(db, node).plan()
+def schedule(controller, node):
+  return Allocator(controller, node).plan()

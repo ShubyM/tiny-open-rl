@@ -8,7 +8,7 @@ import uuid
 
 import torch
 
-from test.helpers import BusTest, new_id
+from test.helpers import ControllerTest, new_id
 from tinyrl.storage.store import SHARD_BYTES, Store
 from tinyrl.types import Checkpoint, FencedError, NodeStatus, Op, Reply, Run
 
@@ -383,40 +383,40 @@ class TestStore(unittest.TestCase):
     self.assertTrue(os.path.isdir(f"{store.cache}/{pending}"))
 
 
-class TestRegistry(BusTest):
+class TestRegistry(ControllerTest):
   async def test_preexisting_checkpoint_indexes_support_reads_and_expiry(self):
     # Populate the persisted checkpoint table directly, without using the writer under test.
     saved = Checkpoint("tinker://r/weights/saved", "saved", 1, time=1.0)
     other = Checkpoint("tinker://r/weights/keep", "keep", 1, time=1.0)
-    with self.bus.db:
+    with self.controller.db:
       for row in (saved, other):
-        self.bus.catalog.put_checkpoint(row)
-    self.assertEqual(self.bus.catalog.get_checkpoint(saved.uri).version, "saved")
-    self.assertEqual(self.bus.catalog.get_checkpoint(other.uri).version, "keep")
-    self.assertTrue(self.bus.catalog.set_checkpoint_ttl(saved.uri, -1))
-    self.bus.maintain()
-    self.assertIsNone(self.bus.catalog.get_checkpoint(saved.uri))
-    self.assertEqual(self.bus.catalog.get_checkpoint(other.uri), other)
+        self.controller.db.put_checkpoint(row)
+    self.assertEqual(self.controller.db.get_checkpoint(saved.uri).version, "saved")
+    self.assertEqual(self.controller.db.get_checkpoint(other.uri).version, "keep")
+    self.assertTrue(self.controller.db.set_checkpoint_ttl(saved.uri, -1))
+    self.controller.maintain()
+    self.assertIsNone(self.controller.db.get_checkpoint(saved.uri))
+    self.assertEqual(self.controller.db.get_checkpoint(other.uri), other)
 
   async def test_deletion_wins_over_concurrent_ttl_updates(self):
     run = new_id()
-    self.bus.create_run(Run(id=run, base="base", rank=8))
+    self.controller.create_run(Run(id=run, base="base", rank=8))
     uri = f"tinker://{run}/sampler_weights/session"
     self.seed_checkpoint(uri, 1, ttl=60, owned=True)
-    self.bus.submit_command(run, Op.DELETE_MODEL, b"{}")
-    [a] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
+    self.controller.submit_command(run, Op.DELETE_MODEL, b"{}")
+    [a] = (await self.controller.take("n1", "b1", NodeStatus(1))).grants
     [w] = a.work
     for _ in range(20):
-      self.bus.catalog.set_checkpoint_ttl(uri, 600)
-    self.bus.finish("n1", "b1", a.worker, w.request_id, Reply(True, "application/json", b"{}"))
-    self.assertFalse(self.bus.catalog.set_checkpoint_ttl(uri, 600))
-    self.assertIsNone(self.bus.catalog.get_checkpoint(uri))
+      self.controller.db.set_checkpoint_ttl(uri, 600)
+    self.controller.finish("n1", "b1", a.worker, w.request_id, Reply(True, "application/json", b"{}"))
+    self.assertFalse(self.controller.db.set_checkpoint_ttl(uri, 600))
+    self.assertIsNone(self.controller.db.get_checkpoint(uri))
 
   async def test_stale_writer_cannot_replace_published_bytes_on_disk_or_in_bucket(self):
 
     def sweep(store: Store, grace: float) -> None:
       unused = store.versions()
-      unused.difference_update(self.bus.catalog.live_versions())
+      unused.difference_update(self.controller.live_versions())
       store.sweep(unused, grace)
 
     for root in (tempfile.mkdtemp(), f"file://{tempfile.mkdtemp()}"):
@@ -424,46 +424,46 @@ class TestRegistry(BusTest):
         old, new = (Store(root, cache=tempfile.mkdtemp()) for _ in range(2))
         run, b1, b2 = new_id(), uuid.uuid4().hex[:8], uuid.uuid4().hex[:8]
         uri = f"tinker://{run}/weights/final"
-        self.bus.create_run(Run(run, "base", 4))
-        self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [a1] = (await self.bus.take("n1", b1, NodeStatus(1))).grants
+        self.controller.create_run(Run(run, "base", 4))
+        self.controller.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
+        [a1] = (await self.controller.take("n1", b1, NodeStatus(1))).grants
         [w1] = a1.work
         abandoned = w1.version
-        self.bus.nodes["n1"].until = 0.0
-        self.bus.maintain()
+        self.controller.nodes["n1"].until = 0.0
+        self.controller.maintain()
 
-        self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [a2] = (await self.bus.take("n2", b2, NodeStatus(1))).grants
+        self.controller.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
+        [a2] = (await self.controller.take("n2", b2, NodeStatus(1))).grants
         [w2] = a2.work
         version = w2.version
         winner = new.put({"w": torch.ones(2)}, version=version)
         sweep(new, grace=0)  # protected even before the reply publishes it
         reply = Reply(True, "application/json", b"{}")
-        self.bus.finish("n2", b2, a2.worker, w2.request_id, reply, checkpoint=Checkpoint(uri, winner, 8, 1.0))
+        self.controller.finish("n2", b2, a2.worker, w2.request_id, reply, checkpoint=Checkpoint(uri, winner, 8, 1.0))
         new.upload_pending_saves()
         late = old.put({"w": torch.zeros(2)}, version=abandoned)
         old.upload_pending_saves()
         with self.assertRaises(FencedError):
-          self.bus.finish("n1", b1, a1.worker, w1.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
+          self.controller.finish("n1", b1, a1.worker, w1.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
         reader = Store(root, cache=tempfile.mkdtemp())
-        published = self.bus.catalog.get_checkpoint(uri).version
+        published = self.controller.db.get_checkpoint(uri).version
         self.assertEqual(published, winner)
         torch.testing.assert_close(reader.get(published)[0]["w"], torch.ones(2))
         sweep(reader, grace=600)
         self.assertEqual(reader.versions(), {abandoned, version})
         sweep(reader, grace=0)
         self.assertEqual(reader.versions(), {version})
-        self.bus.catalog.delete_checkpoint(uri)
+        self.controller.db.delete_checkpoint(uri)
         sweep(reader, grace=0)
         self.assertEqual(reader.versions(), set())
-        self.bus.expire_node("n2", b2)
+        self.controller.expire_node("n2", b2)
 
   async def test_sweep_removes_only_unregistered_staged_uploads(self):
     store = Store(f"memory://tinyrl-test/{uuid.uuid4()}", cache=tempfile.mkdtemp())
     kept, dropped = (store.put({"w": torch.ones(1)}) for _ in range(2))
     self.seed_checkpoint("tinker://r/weights/kept", 1, version=kept)
     unused = store.versions()
-    unused.difference_update(self.bus.catalog.live_versions())
+    unused.difference_update(self.controller.live_versions())
     store.sweep(unused, 0)
     self.assertTrue(os.path.isdir(f"{store.cache}/{kept}"))
     self.assertTrue(os.path.exists(f"{store.cache}/{kept}.upload"))

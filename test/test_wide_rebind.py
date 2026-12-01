@@ -6,47 +6,49 @@ from unittest.mock import patch
 import torch
 
 from test.execution import TestNode
-from test.helpers import BusTest, new_id
+from test.helpers import ControllerTest, new_id
 from test.test_api import proto_body
 from tinyrl.storage.store import Store
 from tinyrl.types import Op, Run
 
 
-class TestWideRebind(BusTest):
+class TestWideRebind(ControllerTest):
   async def test_trainer_waits_on_its_original_block_when_no_other_block_fits(self):
     with tempfile.TemporaryDirectory() as folder:
-      node = TestNode(self.bus, gpus=2, store=Store(root=folder))
+      node = TestNode(self.controller, gpus=2, store=Store(root=folder))
       try:
         run, exclusive = new_id(), new_id()
         for name, width in ((run, 2), (exclusive, 1)):
-          self.bus.create_run(Run(name, "tiny", 0, gpus=width, exclusive=name == exclusive))
+          self.controller.create_run(Run(name, "tiny", 0, gpus=width, exclusive=name == exclusive))
           await node.bind(name, name)
-          request = self.bus.submit_command(name, Op.CREATE_MODEL, b'{"base_model":"tiny","rank":0,"lora":{}}')
+          request = self.controller.submit_command(name, Op.CREATE_MODEL, b'{"base_model":"tiny","rank":0,"lora":{}}')
           await node.drain(name)
-          self.assertTrue((await self.bus.wait_for_reply(request, 5)).ok)
+          self.assertTrue((await self.controller.wait_for_reply(request, 5)).ok)
         self.assertEqual(node.workers[exclusive].resident, (0,))
-        request = self.bus.submit_command(run, Op.OPTIM_STEP, b'{"adam_params":{}}')
+        request = self.controller.submit_command(run, Op.OPTIM_STEP, b'{"adam_params":{}}')
         await node.tick()
-        self.assertIsNone(await self.bus.wait_for_reply(request, 0))
-        self.bus.delete_run(exclusive)
+        self.assertIsNone(await self.controller.wait_for_reply(request, 0))
+        self.controller.delete_run(exclusive)
         await node.drain(run)
-        self.assertTrue((await self.bus.wait_for_reply(request, 5)).ok)
+        self.assertTrue((await self.controller.wait_for_reply(request, 5)).ok)
         self.assertEqual({k: h.resident for k, h in node.workers.items() if h.resident}, {run: (0, 1)})
       finally:
         await node.aclose()
 
   async def test_parked_trainer_restores_dirty_state_on_the_other_block(self):
     with tempfile.TemporaryDirectory() as folder:
-      node = TestNode(self.bus, gpus=4, store=Store(root=folder))
+      node = TestNode(self.controller, gpus=4, store=Store(root=folder))
       try:
         run, neighbor, exclusive = new_id(), new_id(), new_id()
         for name, width in ((run, 2), (neighbor, 2), (exclusive, 1)):
-          self.bus.create_run(Run(name, "tiny", 0, gpus=width, exclusive=name == exclusive))
+          self.controller.create_run(Run(name, "tiny", 0, gpus=width, exclusive=name == exclusive))
 
         async def command(name, op, body):
-          request = self.bus.submit_command(name, op, body if isinstance(body, bytes) else json.dumps(body).encode())
+          request = self.controller.submit_command(
+            name, op, body if isinstance(body, bytes) else json.dumps(body).encode()
+          )
           async with asyncio.timeout(10):
-            while (reply := await self.bus.wait_for_reply(request, 0)) is None:
+            while (reply := await self.controller.wait_for_reply(request, 0)) is None:
               await node.tick()
               await asyncio.sleep(0.005)
           self.assertTrue(reply.ok, reply.body)
@@ -76,9 +78,9 @@ class TestWideRebind(BusTest):
           if method == "save_run":
             self.assertEqual(node.workers["wide"].resident, ())
             self.assertEqual(node.workers["exclusive"].resident, (0,))
-            queued.append(self.bus.submit_command(exclusive, Op.OPTIM_STEP, b'{"adam_params":{}}'))
+            queued.append(self.controller.submit_command(exclusive, Op.OPTIM_STEP, b'{"adam_params":{}}'))
             body = json.dumps({"uri": f"tinker://{run}/weights/queued"}).encode()
-            queued.append(self.bus.submit_command(run, Op.SAVE_WEIGHTS, body))
+            queued.append(self.controller.submit_command(run, Op.SAVE_WEIGHTS, body))
           return await old_call(method, *args)
 
         with patch.object(child, "call", check_admission):
@@ -87,7 +89,7 @@ class TestWideRebind(BusTest):
         self.assertEqual(len(queued), 2)
         for request in queued:
           async with asyncio.timeout(10):
-            while (reply := await self.bus.wait_for_reply(request, 0)) is None:
+            while (reply := await self.controller.wait_for_reply(request, 0)) is None:
               await node.tick()
               await asyncio.sleep(0.005)
           self.assertTrue(reply.ok, reply.body)

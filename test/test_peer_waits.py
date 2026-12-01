@@ -1,20 +1,20 @@
 import asyncio
 
-from test.helpers import BusTest
-from tinyrl.control.ledger import Ledger
+from test.helpers import ControllerTest
+from tinyrl.control.controller import Controller
 from tinyrl.types import NodeStatus, Op, Reply, Run
 
 
-class TestPeerWaits(BusTest):
+class TestPeerWaits(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()
     self.start_maintenance()
-    self.writer = Ledger(self.db_path)
+    self.writer = Controller(self.db_path)
     self.addAsyncCleanup(self.writer.aclose)
     self.ok = Reply(True, "application/json", b"{}")
 
   async def wait(self, key):
-    future = asyncio.create_task(self.bus.wait_for_reply(key, 3))
+    future = asyncio.create_task(self.controller.wait_for_reply(key, 3))
     await asyncio.sleep(0)
     return future
 
@@ -23,12 +23,12 @@ class TestPeerWaits(BusTest):
     for remove in (False, True):
       with self.writer.db:
         self.writer.put_reply(key, self.ok)
-        self.writer.sql("UPDATE replies SET expires=0 WHERE id=?", (key,))
+        self.writer.db.sql("UPDATE replies SET expires=0 WHERE id=?", (key,))
       waiter = await self.wait(key)
       self.assertFalse(waiter.done())
       with self.writer.db:
         if remove:
-          self.writer.sql("DELETE FROM replies")
+          self.writer.db.sql("DELETE FROM replies")
         self.writer.put_reply(key, self.ok)
       self.assertEqual(await asyncio.wait_for(waiter, 0.5), self.ok)
 
@@ -38,18 +38,18 @@ class TestPeerWaits(BusTest):
       for i in range(600):
         self.writer.put_reply(str(i), self.ok)
     self.assertEqual(await asyncio.wait_for(asyncio.gather(*waiting), 0.5), [self.ok] * 3)
-    await self.bus.aclose()
-    self.bus = Ledger(self.db_path)
-    self.assertEqual(await self.bus.wait_for_reply("599", 3), self.ok)
+    await self.controller.aclose()
+    self.controller = Controller(self.db_path)
+    self.assertEqual(await self.controller.wait_for_reply("599", 3), self.ok)
 
   async def test_remote_work_wakes_parked_nodes_and_ignores_unrelated_writes(self):
     status = NodeStatus(1)
     for node in ("east", "west"):
-      await self.bus.take(node, "boot", status)
-    parked = [asyncio.create_task(self.bus.take(n, "boot", status, wait_ms=2000)) for n in ("east", "west")]
+      await self.controller.take(node, "boot", status)
+    parked = [asyncio.create_task(self.controller.take(n, "boot", status, wait_ms=2000)) for n in ("east", "west")]
     try:
       await asyncio.sleep(0.05)
-      self.writer.catalog.heartbeat_session("unrelated")
+      self.writer.db.heartbeat_session("unrelated")
       await asyncio.sleep(0.05)
       self.assertFalse(any(p.done() for p in parked))
       self.writer.submit_command(Run("model", "base", 4), Op.CREATE_MODEL, {})
@@ -63,8 +63,8 @@ class TestPeerWaits(BusTest):
   async def test_remote_submit_between_dispatch_and_wait_rechecks_the_node(self):
     from unittest.mock import patch
 
-    await self.bus.take("host", "boot", NodeStatus(1))
-    observe = self.bus.observe
+    await self.controller.take("host", "boot", NodeStatus(1))
+    observe = self.controller.observe
 
     def submit_after_read(*args):
       plan = observe(*args)
@@ -72,6 +72,6 @@ class TestPeerWaits(BusTest):
       self.writer.submit_command(Run("model", "base", 4), Op.CREATE_MODEL, {})
       return plan
 
-    with patch.object(self.bus, "observe", side_effect=submit_after_read):
-      plan = await asyncio.wait_for(self.bus.take("host", "boot", NodeStatus(1), wait_ms=2500), 0.5)
+    with patch.object(self.controller, "observe", side_effect=submit_after_read):
+      plan = await asyncio.wait_for(self.controller.take("host", "boot", NodeStatus(1), wait_ms=2500), 0.5)
     self.assertEqual(len(plan.grants), 1)

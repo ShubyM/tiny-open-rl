@@ -8,15 +8,17 @@ from unittest.mock import patch
 
 import httpx
 
-from test.helpers import BusTest
+from test.helpers import ControllerTest
 from tinyrl.api import gateway
 from tinyrl.control import estimator
 
 
-class TestGatewayDedupe(BusTest):
+class TestGatewayDedupe(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()
-    self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app(self.bus)), base_url="http://tinyrl")
+    self.http = httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=gateway.app(self.controller)), base_url="http://tinyrl"
+    )
 
   async def asyncTearDown(self):
     await self.http.aclose()
@@ -31,7 +33,7 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(r2.status_code, 200)
     self.assertEqual(r1.json()["model_id"], r2.json()["model_id"])
 
-    runs = self.bus.state().runs
+    runs = self.controller.state().runs
     self.assertEqual(len(runs), 1)
 
   async def test_b2_save_weights_for_sampler_dedupes(self):
@@ -47,7 +49,7 @@ class TestGatewayDedupe(BusTest):
     self.assertEqual(s2.status_code, 200)
     self.assertEqual(s1.json()["request_id"], s2.json()["request_id"])
 
-    runs = self.bus.state().runs
+    runs = self.controller.state().runs
     samplers = [r for r in runs if r.startswith("samp-")]
     self.assertEqual(len(samplers), 1)
 

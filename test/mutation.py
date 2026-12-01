@@ -12,13 +12,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEDULER = "tinyrl/control/scheduler.py"
-LEDGER = "tinyrl/control/ledger.py"
+CONTROLLER = "tinyrl/control/controller.py"
 FAIRNESS = "tinyrl/control/fairness.py"
 ACCOUNTING = "tinyrl/workers/accounting.py"
 ORDER = "test.test_scheduler.TestLocalQuantum"
 BILLING = "test.test_accounting.TestAccounting"
-CLAIM = "test.test_ledger.TestLedger.test_reaped_boot_id_is_fenced_and_gets_reset_without_overwriting_checkpoint"
-DEDUP = "test.test_ledger.TestLedger.test_competing_sampler_replicas_answer_and_charge_exactly_once"
+CLAIM = (
+  "test.test_controller.TestController.test_reaped_boot_id_is_fenced_and_gets_reset_without_overwriting_checkpoint"
+)
+DEDUP = "test.test_controller.TestController.test_competing_sampler_replicas_answer_and_charge_exactly_once"
 RECOVERY = "test.test_trainer.TestTrainer.test_parked_gradients_and_the_recovery_warning_cannot_replay_after_a_failure"
 
 # (source, function, original expression, faulty replacement, tests that should detect it)
@@ -35,14 +37,14 @@ CASES = [
   (SCHEDULER, "service_budget", "r.service - r.seen", "r.service - r.service", ORDER),
   (ACCOUNTING, "_change_active", "1_000_000 * self.active", "1_000_000", BILLING),
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
-  (LEDGER, "settle", "if gpu:", "if gpu and reply.ok:", BILLING),
-  (LEDGER, "fence", "if denied or (", "if (", CLAIM),
+  (CONTROLLER, "complete_command", "if gpu:", "if gpu and reply.ok:", BILLING),
+  (CONTROLLER, "fence", "if denied or (", "if (", CLAIM),
   (
-    LEDGER,
+    CONTROLLER,
     "fence",
     "incumbent != process or current >= generation",
     "incumbent == process and current >= generation",
-    "test.test_ledger.TestLedger.test_delayed_recovery_cannot_supersede_newer_incarnations_or_another_daemon",
+    "test.test_controller.TestController.test_delayed_recovery_cannot_supersede_newer_incarnations_or_another_daemon",
   ),
   (
     "tinyrl/control/db.py",
@@ -51,10 +53,16 @@ CASES = [
     "if False and not self.one",
     "test.test_pull_recovery.TestEpochFencing.test_remote_fence_wins_over_a_heartbeat_receipt_waiting_to_commit",
   ),
-  ("tinyrl/control/inbox.py", "consume", "(c.owner, c.attempt) == (owner, attempt)", "c.attempt == attempt", DEDUP),
   (
-    LEDGER,
-    "settle",
+    "tinyrl/control/queue.py",
+    "claimed_sample",
+    "(c.owner, c.attempt) == (owner, attempt)",
+    "c.attempt == attempt",
+    DEDUP,
+  ),
+  (
+    CONTROLLER,
+    "complete_command",
     "elif result.residency and result.residency.revision == key and owner:",
     "elif reply.ok and result.residency and result.residency.revision == key and owner:",
     RECOVERY,

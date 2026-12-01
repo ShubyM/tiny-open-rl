@@ -5,34 +5,36 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from test.execution import TestNode
-from test.helpers import BusTest
-from tinyrl.node import WorkerHandle
+from test.helpers import ControllerTest
+from tinyrl.node import Worker
 from tinyrl.storage.store import Store
 from tinyrl.types import Completion, Op, Reply, Residency, Role, Run
 
 
 def measuring(sample):
-  async def execute(cmd, name, *, wave, charge):
-    return await wave.run(sample(cmd, name), charge)
+  async def execute(cmd, name, *, gpu_timer, charge):
+    return await gpu_timer.run(sample(cmd, name), charge)
 
   return execute
 
 
-class TestAccounting(BusTest):
+class TestAccounting(ControllerTest):
   async def setup_node(self, role, **accounts):
-    self.receipts = self.enterContext(patch.object(self.bus, "settle", wraps=self.bus.settle))
+    self.receipts = self.enterContext(
+      patch.object(self.controller, "complete_command", wraps=self.controller.complete_command)
+    )
     folder = tempfile.TemporaryDirectory()
     self.addCleanup(folder.cleanup)
     store = Store(root=folder.name)
     runs = list(accounts)
     for run, account in accounts.items():
-      self.bus.create_run(Run(run, "base", 4, role=role, account=account, gpus=2))
-    node = TestNode(self.bus, store=store, gpus=2, node="node")
+      self.controller.create_run(Run(run, "base", 4, role=role, account=account, gpus=2))
+    node = TestNode(self.controller, store=store, gpus=2, node="node")
     self.addAsyncCleanup(node.aclose)
     await node.bind("worker", *runs)
     if ts := node.tasks():
       await asyncio.gather(*ts)
-    spec = self.bus.model(runs[0]).spec
+    spec = self.controller.model(runs[0]).spec
     return node, spec
 
   def gpu_ms(self, run):
@@ -63,16 +65,16 @@ class TestAccounting(BusTest):
     model = SimpleNamespace(
       execute=measuring(sample), resume=AsyncMock(), park=AsyncMock(), close=AsyncMock(), proc=None
     )
-    node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
+    node.workers["worker"] = Worker("worker", spec, model, resident=(0, 1), bound=(0, 1))
     for run in ("short", "long"):
-      self.bus.submit_command(run, Op.SAMPLE, b"{}", cost=999)
+      self.controller.submit_command(run, Op.SAMPLE, b"{}", cost=999)
     with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 0, 10_000_000, 30_000_000]):
       await self.step_turn(node)
     w = node.workers["worker"]
     self.assertEqual({r: self.gpu_ms(r) for r in ("short", "long")}, {"short": 10, "long": 50})
     self.assertEqual(w.gpu_ms, 60)
-    self.assertEqual(self.bus.service, {"alice": 60})
-    short, long = self.bus.get_run("short"), self.bus.get_run("long")
+    self.assertEqual(self.controller.service, {"alice": 60})
+    short, long = self.controller.get_run("short"), self.controller.get_run("long")
     self.assertEqual((short["busy_ms"], short["failed"], short["tokens"]), (10, 1, 0))
     self.assertEqual((long["busy_ms"], long["failed"], long["tokens"]), (30, 0, 999))
 
@@ -80,7 +82,7 @@ class TestAccounting(BusTest):
     import msgspec
 
     from tinyrl.types import Charge, Cmd
-    from tinyrl.workers.accounting import Wave
+    from tinyrl.workers.accounting import GpuTimer
     from tinyrl.workers.sampler import Sampler
     from tinyrl.workers.vllm import VLLM
 
@@ -105,7 +107,9 @@ class TestAccounting(BusTest):
     sampler.running.post = reply
     charge = Charge()
     with patch("tinyrl.workers.accounting.monotonic_ns", lambda: now), patch("msgspec.json.decode", measured):
-      result = await sampler.execute(Cmd("s", "1-1", Op.SAMPLE, b'{"prompt":[1]}'), wave=Wave(1), charge=charge)
+      result = await sampler.execute(
+        Cmd("s", "1-1", Op.SAMPLE, b'{"prompt":[1]}'), gpu_timer=GpuTimer(1), charge=charge
+      )
     self.assertTrue(result.ok, result.body)
     self.assertEqual(charge.gpu_ms, 20)
 
@@ -115,7 +119,7 @@ class TestAccounting(BusTest):
     self.seed_checkpoint(uri, 100, version="version")
 
     for run in ("a1", "a2"):
-      s = self.bus.inbox.sessions[run]
+      s = self.controller.queue.sampling_sessions[run]
       s.model = replace(s.model, model_path=uri)
     cache_dir = tempfile.TemporaryDirectory()
     self.addCleanup(cache_dir.cleanup)
@@ -145,11 +149,11 @@ class TestAccounting(BusTest):
       close=AsyncMock(),
       proc=None,
     )
-    node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
+    node.workers["worker"] = Worker("worker", spec, model, resident=(0, 1), bound=(0, 1))
     with patch("tinyrl.workers.accounting.monotonic_ns", lambda: now):
       for _ in range(2):
         for run in ("a1", "a1", "a2", "b"):
-          self.bus.submit_command(run, Op.SAMPLE, b"{}")
+          self.controller.submit_command(run, Op.SAMPLE, b"{}")
         # First tick prefetches version off-GPU; wait for prefetch then run waves for alice & bob.
         await node.tick()
         if node.staging:
@@ -160,28 +164,28 @@ class TestAccounting(BusTest):
     self.assertEqual(model.execute.await_count, 5)
     self.assertAlmostEqual(self.gpu_ms("a1"), 80 / 3)
     self.assertAlmostEqual(self.gpu_ms("a2"), 40 / 3)
-    self.assertAlmostEqual(self.bus.service["alice"], 40)
-    self.assertEqual((self.bus.get_run("a1"))["failed"], 2)
+    self.assertAlmostEqual(self.controller.service["alice"], 40)
+    self.assertEqual((self.controller.get_run("a1"))["failed"], 2)
 
   async def test_three_sampler_sessions_get_the_same_gpu_time_as_one(self):
     accounts = {"a1": "alice", "a2": "alice", "a3": "alice", "b": "bob"}
     node, spec = await self.setup_node(Role.SAMPLER, **accounts)
     for run in accounts:
       for _ in range(6):
-        self.bus.submit_command(run, Op.SAMPLE, b"{}")
+        self.controller.submit_command(run, Op.SAMPLE, b"{}")
 
     now = 0
 
     async def sample(cmd, *_):
       nonlocal now
-      await asyncio.sleep(0)  # All calls in this wave overlap for 12 ms.
+      await asyncio.sleep(0)  # All calls overlap for 12 ms.
       now = end
       return Reply(True, "application/json", b"{}")
 
     model = SimpleNamespace(
       execute=measuring(sample), resume=AsyncMock(), park=AsyncMock(), close=AsyncMock(), proc=None
     )
-    node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
+    node.workers["worker"] = Worker("worker", spec, model, resident=(0, 1), bound=(0, 1))
     with (
       patch("tinyrl.types.MAX_SEQS", 2),
       patch("tinyrl.workers.accounting.monotonic_ns", lambda: now),
@@ -190,7 +194,7 @@ class TestAccounting(BusTest):
         end = now + 12_000_000
         await self.step_turn(node)
 
-    self.assertEqual(self.bus.service, {"alice": 72, "bob": 72})
+    self.assertEqual(self.controller.service, {"alice": 72, "bob": 72})
     self.assertEqual({r: self.gpu_ms(r) for r in accounts}, {"a1": 24, "a2": 24, "a3": 24, "b": 72})
 
   async def test_backlogged_training_runs_of_one_account_alternate_equal_cost_steps(self):
@@ -202,10 +206,10 @@ class TestAccounting(BusTest):
       return Completion(Reply(True, "application/json", b"{}"))
 
     model = SimpleNamespace(call=execute, resume=AsyncMock(), park=AsyncMock(), close=AsyncMock(), proc=None)
-    node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
+    node.workers["worker"] = Worker("worker", spec, model, resident=(0, 1), bound=(0, 1))
     for run in ("first", "second"):  # All "first" heads arrive before all "second" heads.
       for _ in range(4):
-        self.bus.submit_command(run, Op.OPTIM_STEP, b"{}")
+        self.controller.submit_command(run, Op.OPTIM_STEP, b"{}")
       await asyncio.sleep(0.002)
     with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=range(0, 16_000_000, 1_000_000)):
       for _ in range(8):
@@ -222,21 +226,21 @@ class TestAccounting(BusTest):
       close=AsyncMock(),
       proc=None,
     )
-    node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
+    node.workers["worker"] = Worker("worker", spec, model, resident=(0, 1), bound=(0, 1))
     node.workers["worker"].loaded["run"] = Residency()
-    self.bus.submit_command(
+    self.controller.submit_command(
       "run", Op.LOAD_WEIGHTS, b'{"uri":"tinker://run/weights/missing"}', uri="tinker://run/weights/missing"
     )
     await self.step_turn(node)
     model.call.assert_not_awaited()
     w = node.workers["worker"]
     self.assertEqual(w.gpu_ms, 0)
-    self.assertEqual(self.bus.service, {})
-    self.bus.submit_command("run", Op.OPTIM_STEP, b"{}")
+    self.assertEqual(self.controller.service, {})
+    self.controller.submit_command("run", Op.OPTIM_STEP, b"{}")
     with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 250_000]):
       await self.step_turn(node)
     self.assertEqual(self.gpu_ms("run"), 0.5)
     self.assertEqual(w.gpu_ms, 0.5)
-    self.assertEqual(self.bus.service, {"run-account": 0.5})
-    run = self.bus.get_run("run")
+    self.assertEqual(self.controller.service, {"run-account": 0.5})
+    run = self.controller.get_run("run")
     self.assertEqual((run["cmds"], run["failed"], run["steps"], run["tokens"]), (1, 2, 0, 0))

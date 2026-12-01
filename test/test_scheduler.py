@@ -9,7 +9,7 @@ from unittest import mock
 import torch
 
 from test.execution import InlineProcess, TestNode
-from test.helpers import BusTest, FakeEngine, new_id, tiny
+from test.helpers import ControllerTest, FakeEngine, new_id, tiny
 from test.test_api import proto_body
 from test.test_grants import inventory
 from test.test_sampler import JOB
@@ -42,17 +42,17 @@ class TestLocalQuantum(unittest.TestCase):
   def test_account_lag_precedes_run_service_and_arrival(self):
     from tinyrl.control.scheduler import Allocator
 
-    ledger = inventory(self, nodes={"node": 1}, accounts={"current": "alice", "save": "alice", "waiting": "bob"})
+    controller = inventory(self, nodes={"node": 1}, accounts={"current": "alice", "save": "alice", "waiting": "bob"})
     for run in ("current", "save", "waiting"):
-      ledger.submit_command(run, Op.OPTIM_STEP, {})
-    ledger.sql("UPDATE training_runs SET fair_ms=1000 WHERE id='waiting'")
-    ledger.sql("INSERT INTO accounts(id,service,seen,lag) VALUES('alice',110,100,10),('bob',0,0,5)")
-    allocator = Allocator(ledger, "node")
+      controller.submit_command(run, Op.OPTIM_STEP, {})
+    controller.db.sql("UPDATE training_runs SET fair_ms=1000 WHERE id='waiting'")
+    controller.db.sql("INSERT INTO accounts(id,service,seen,lag) VALUES('alice',110,100,10),('bob',0,0,5)")
+    allocator = Allocator(controller, "node")
     self.assertEqual(next(allocator.turns(Counter())).id, "waiting")
-    self.assertEqual(ledger.state().describe(ledger.nodes)["lag"], {"alice": 5, "bob": 10})
+    self.assertEqual(controller.state().describe(controller.nodes)["lag"], {"alice": 5, "bob": 10})
     # Drift smaller than the scheduler's precision still breaks ties by run service and numeric arrival.
-    ledger.sql("UPDATE accounts SET lag=CASE WHEN id='bob' THEN 1e-12 ELSE 0 END")
-    self.assertEqual(next(Allocator(ledger, "node").turns(Counter())).id, "current")
+    controller.db.sql("UPDATE accounts SET lag=CASE WHEN id='bob' THEN 1e-12 ELSE 0 END")
+    self.assertEqual(next(Allocator(controller, "node").turns(Counter())).id, "current")
 
   def test_continuous_sampler_saves_share_a_trainer_with_training_work(self):
     heads = [Cmd("saving", "1-0", Op.SAVE_WEIGHTS_FOR_SAMPLER, b""), Cmd("training", "2-0", Op.OPTIM_STEP, b"")]
@@ -66,7 +66,7 @@ class TestLocalQuantum(unittest.TestCase):
     queues = {
       run: [Cmd(run, f"{i}-{j}", Op.SAMPLE, b"{}") for j in range(3)] for i, run in enumerate(("a1", "a2", "a3", "b1"))
     }
-    from tinyrl.control.inbox import Sample
+    from tinyrl.control.queue import Sample
     from tinyrl.types import WorkerSpec
 
     versions = {"a1": "v1", "a2": "v1", "a3": "v2", "b1": "v1"}
@@ -150,7 +150,7 @@ class TestMultiNodeFairness(unittest.TestCase):
     self.assertEqual(settle(start, {"b": 30}, equal), {"a": -85, "b": 85})
 
 
-class TestMultiNodeExecution(BusTest):
+class TestMultiNodeExecution(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()
     self.bucket = f"file://{tempfile.mkdtemp()}"
@@ -167,7 +167,7 @@ class TestMultiNodeExecution(BusTest):
 
   async def add_node(self, name: str, gpus: int = 1, engine=FakeEngine) -> TestNode:
     store = Store(self.bucket, cache=tempfile.mkdtemp())
-    node = TestNode(self.bus, store=store, gpus=gpus, node=name, engine=engine)
+    node = TestNode(self.controller, store=store, gpus=gpus, node=name, engine=engine)
     self.nodes.append(node)
     await node.tick()
 
@@ -183,18 +183,18 @@ class TestMultiNodeExecution(BusTest):
     self.start_maintenance(0.01)
 
   async def submit(self, run: str, op: Op, body: bytes = b"", cost: int = 100) -> str:
-    req = self.bus.submit_command(run, op, body, cost=cost)
+    req = self.controller.submit_command(run, op, body, cost=cost)
     assert req is not None
     return req
 
   async def run_cmd(self, run: str, op: Op, body: bytes = b"", cost: int = 100) -> bytes:
-    reply = await self.bus.wait_for_reply(await self.submit(run, op, body, cost), 10)
+    reply = await self.controller.wait_for_reply(await self.submit(run, op, body, cost), 10)
     self.assertTrue(reply.ok, reply.body)
     return reply.body
 
   async def create(self, run: str, rank: int = 0, lora: dict | None = None, **kw) -> None:
     cfg = {} if lora is None else lora
-    self.bus.create_run(Run(run, "tiny", rank, lora=cfg, **kw))
+    self.controller.create_run(Run(run, "tiny", rank, lora=cfg, **kw))
     await self.submit(run, Op.CREATE_MODEL, json.dumps({"base_model": "tiny", "rank": rank, "lora": cfg}).encode())
 
   async def until(self, pred, timeout: float = 10.0) -> None:
@@ -212,29 +212,33 @@ class TestMultiNodeExecution(BusTest):
   async def test_the_plan_is_written_only_when_it_changes(self):
     from tinyrl.types import NodeStatus
 
-    await self.bus.take("n", "bn", NodeStatus(1))
-    self.bus.create_run(Run("r", "tiny", 4, lora=LORA, account="acct"))
+    await self.controller.take("n", "bn", NodeStatus(1))
+    self.controller.create_run(Run("r", "tiny", 4, lora=LORA, account="acct"))
     writes = []
-    self.bus.db.set_trace_callback(lambda stmt: writes.append(stmt) if "INSERT INTO accounts(id,lag)" in stmt else None)
+    self.controller.db.set_trace_callback(
+      lambda stmt: writes.append(stmt) if "INSERT INTO accounts(id,lag)" in stmt else None
+    )
     try:
-      self.bus.maintain()
-      self.bus.maintain()
+      self.controller.maintain()
+      self.controller.maintain()
       self.assertFalse(writes)
       for expected in (1, 2):
-        self.bus.sql(
+        self.controller.db.sql(
           "INSERT INTO accounts(id,service) VALUES('acct',5) ON CONFLICT(id) DO UPDATE SET service=service+5"
         )
-        self.bus.maintain()
+        self.controller.maintain()
         self.assertEqual(len(writes), expected)
-        self.bus.maintain()
-      self.bus.create_run(Run("r2", "tiny", 4, lora=LORA, account="acct"))
-      self.bus.maintain()
-      self.bus.nodes.pop("n", None)
-      await self.bus.take("m", "bm", NodeStatus(1))
+        self.controller.maintain()
+      self.controller.create_run(Run("r2", "tiny", 4, lora=LORA, account="acct"))
+      self.controller.maintain()
+      self.controller.nodes.pop("n", None)
+      await self.controller.take("m", "bm", NodeStatus(1))
       self.assertEqual(len(writes), 2)
     finally:
-      self.bus.db.set_trace_callback(None)
-    self.assertTrue({"home", "procs", "made"}.isdisjoint(r.name for r in self.bus.sql("PRAGMA table_info(accounts)")))
+      self.controller.db.set_trace_callback(None)
+    self.assertTrue(
+      {"home", "procs", "made"}.isdisjoint(r.name for r in self.controller.db.sql("PRAGMA table_info(accounts)"))
+    )
 
   async def test_new_node_rebalances_mid_accumulation_with_exact_model_parameters(self):
     opt = json.dumps({"adam_params": {"learning_rate": 1e-2}}).encode()
@@ -253,10 +257,10 @@ class TestMultiNodeExecution(BusTest):
       for r in (r1, r2)
     ]
     for a, b in reqs:
-      self.assertTrue((await self.bus.wait_for_reply(a, 10)).ok)
-      self.assertTrue((await self.bus.wait_for_reply(b, 10)).ok)
+      self.assertTrue((await self.controller.wait_for_reply(a, 10)).ok)
+      self.assertTrue((await self.controller.wait_for_reply(b, 10)).ok)
 
-    state = self.bus.state()
+    state = self.controller.state()
     self.assertEqual({state.procs[state.home[r]].node for r in (r1, r2)}, {"node-a", "node-b"})
 
     ref = Model(tiny)
@@ -269,7 +273,7 @@ class TestMultiNodeExecution(BusTest):
     for r in (r1, r2):
       uri = f"tinker://{r}/weights/after-rebalance"
       await self.run_cmd(r, Op.SAVE_WEIGHTS, json.dumps({"uri": uri}).encode())
-      version = self.bus.catalog.get_checkpoint(uri).version
+      version = self.controller.db.get_checkpoint(uri).version
       actual, _ = await asyncio.to_thread(self.nodes[0].store.get, version)
       torch.testing.assert_close(actual, expected)
 
@@ -291,7 +295,7 @@ class TestMultiNodeExecution(BusTest):
       self.start_scheduler()
       await self.create("train", account="team")
       await self.run_cmd("train", Op.FORWARD_BACKWARD, proto_body("train", 6))
-      self.bus.create_run(Run("sample", "tiny", 4, role=Role.SAMPLER, account="team"))
+      self.controller.create_run(Run("sample", "tiny", 4, role=Role.SAMPLER, account="team"))
       for _ in range(64):
         await self.submit("sample", Op.SAMPLE, json.dumps(JOB).encode())
       try:
@@ -300,8 +304,8 @@ class TestMultiNodeExecution(BusTest):
       finally:
         release.set()
       for request in requests:
-        self.assertTrue((await self.bus.wait_for_reply(request, 5)).ok)
-      self.assertGreater((self.bus.queued_and_in_flight("sample"))["queued"], 0)
+        self.assertTrue((await self.controller.wait_for_reply(request, 5)).ok)
+      self.assertGreater((self.controller.queued_and_in_flight("sample"))["queued"], 0)
 
   async def test_shared_trainer_splits_gpu_time_by_account_not_run_count(self):
     node = await self.add_node("single-gpu")
@@ -323,12 +327,12 @@ class TestMultiNodeExecution(BusTest):
 
     self.start_scheduler()
     for run, account in accounts.items():
-      self.bus.create_run(Run(run, "tiny", 4, lora=LORA, account=account))
+      self.controller.create_run(Run(run, "tiny", 4, lora=LORA, account=account))
       await self.run_cmd(run, Op.CREATE_MODEL, json.dumps({"base_model": "tiny", "rank": 4, "lora": LORA}).encode())
     with mock.patch.object(InlineProcess, "call", timed_call):
       for run in accounts:
         for _ in range(100):
-          self.bus.submit_command(run, Op.OPTIM_STEP, b'{"adam_params":{}}')
+          self.controller.submit_command(run, Op.OPTIM_STEP, b'{"adam_params":{}}')
       async with asyncio.timeout(30):
         while len(completed) < 80:
           await asyncio.sleep(0.005)
@@ -344,7 +348,7 @@ class TestMultiNodeExecution(BusTest):
     for rid in runs:
       await self.create(rid, rank=4, lora=LORA)
       await self.run_cmd(rid, Op.FORWARD_BACKWARD, proto_body(rid, 10))
-    self.assertEqual(len(set(self.bus.state().home.values())), 1)
+    self.assertEqual(len(set(self.controller.state().home.values())), 1)
     node.gpus = 2
     adam = {"learning_rate": 1e-2}
     requests = []
@@ -352,9 +356,9 @@ class TestMultiNodeExecution(BusTest):
       requests.append(await self.submit(rid, Op.FORWARD_BACKWARD, proto_body(rid, 9)))
       requests.append(await self.submit(rid, Op.OPTIM_STEP, json.dumps({"adam_params": adam}).encode()))
     for req in requests:
-      reply = await self.bus.wait_for_reply(req, 10)
+      reply = await self.controller.wait_for_reply(req, 10)
       self.assertTrue(reply.ok, reply.body)
-    placed = self.bus.state().home
+    placed = self.controller.state().home
     self.assertNotEqual(placed[runs[0]], placed[runs[1]])
     self.assertEqual({node.workers[placed[r]].resident for r in runs}, {(0,), (1,)})
     ref = Model(tiny)
@@ -374,7 +378,7 @@ class TestMultiNodeExecution(BusTest):
       await self.create(r, rank=4, lora=LORA)
       await self.run_cmd(r, Op.FORWARD_BACKWARD, proto_body(r, 10))
       await self.run_cmd(r, Op.OPTIM_STEP, opt)
-    s0 = self.bus.state()
+    s0 = self.controller.state()
     self.assertEqual(s0.home[r1], s0.home[r2])
 
     await self.add_node("node-b", gpus=1)
@@ -383,9 +387,9 @@ class TestMultiNodeExecution(BusTest):
       for r in (r1, r2)
     ]
     for a, b in futs:
-      self.assertTrue((await self.bus.wait_for_reply(a, 10)).ok)
-      self.assertTrue((await self.bus.wait_for_reply(b, 10)).ok)
-    s1 = self.bus.state()
+      self.assertTrue((await self.controller.wait_for_reply(a, 10)).ok)
+      self.assertTrue((await self.controller.wait_for_reply(b, 10)).ok)
+    s1 = self.controller.state()
     self.assertNotEqual(s1.home[r1], s1.home[r2])
     self.assertEqual({s1.procs[s1.home[r]].node for r in (r1, r2)}, {"node-a", "node-b"})
 
@@ -394,7 +398,7 @@ class TestMultiNodeExecution(BusTest):
     await self.run_cmd(excl, Op.FORWARD_BACKWARD, proto_body(excl, 6))
 
     async def merged() -> bool:
-      st = self.bus.state()
+      st = self.controller.state()
       return st.home.get(r1) == st.home.get(r2)
 
     for r in (r1, r2):
@@ -424,39 +428,39 @@ class TestMultiNodeExecution(BusTest):
     self.start_scheduler()
 
     sid = new_id()
-    self.bus.create_run(Run(sid, "tiny", 4, role=Role.SAMPLER, account="team-s"))
+    self.controller.create_run(Run(sid, "tiny", 4, role=Role.SAMPLER, account="team-s"))
     total_cmds = 12
     payload = json.dumps(JOB).encode()
     with mock.patch("tinyrl.types.MAX_SEQS", 2), mock.patch("tinyrl.control.scheduler.MAX_SEQS", 4):
       reqs = [await self.submit(sid, Op.SAMPLE, payload, cost=50) for _ in range(total_cmds)]
 
       async def scaled_out() -> bool:
-        st = self.bus.state()
+        st = self.controller.state()
         return len(st.procs_of(sid)) >= 2 and len(set(served_by)) >= 2
 
       await self.until(scaled_out)
       for req in reqs:
-        reply = await self.bus.wait_for_reply(req, 10)
+        reply = await self.controller.wait_for_reply(req, 10)
         self.assertTrue(reply.ok)
         self.assertEqual(len(pb.SampleResponse.FromString(reply.body).sequences), 1)
 
-    self.assertEqual((self.bus.get_run(sid))["tokens"], total_cmds * 50)
-    svc_before = self.bus.service["team-s"]
+    self.assertEqual((self.controller.get_run(sid))["tokens"], total_cmds * 50)
+    svc_before = self.controller.service["team-s"]
     self.assertGreaterEqual(svc_before, total_cmds * 20.0)
 
     async def scaled_in() -> bool:
-      return len(self.bus.state().procs_of(sid)) == 1
+      return len(self.controller.state().procs_of(sid)) == 1
 
     await self.until(scaled_in)
 
     # Simulate the active sampler's node dying mid-sample -> surviving node reclaims and answers.
-    st = self.bus.state()
+    st = self.controller.state()
     active_node = st.procs[st.procs_of(sid)[0]].node
-    req = self.bus.submit_command(sid, Op.SAMPLE, payload, cost=50)
-    self.bus.nodes[active_node].until = 0.0
-    self.assertTrue((await self.bus.wait_for_reply(req, 5)).ok)
-    self.assertEqual((self.bus.get_run(sid))["tokens"], (total_cmds + 1) * 50)
-    self.assertGreater(self.bus.service["team-s"], svc_before)
+    req = self.controller.submit_command(sid, Op.SAMPLE, payload, cost=50)
+    self.controller.nodes[active_node].until = 0.0
+    self.assertTrue((await self.controller.wait_for_reply(req, 5)).ok)
+    self.assertEqual((self.controller.get_run(sid))["tokens"], (total_cmds + 1) * 50)
+    self.assertGreater(self.controller.service["team-s"], svc_before)
 
   async def test_controller_enforces_gpu_exclusivity_oversized_rejection_and_single_writer(self):
     node_a = await self.add_node("node-a", gpus=1)
@@ -475,7 +479,7 @@ class TestMultiNodeExecution(BusTest):
 
     for req in futs:
       async with asyncio.timeout(10):
-        while (await self.bus.wait_for_reply(req, 0)) is None:
+        while (await self.controller.wait_for_reply(req, 0)) is None:
           for node in (node_a, node_b):
             flat = [g for h in node.workers.values() for g in h.resident]
             self.assertEqual(len(flat), len(set(flat)))  # GpuExclusive
@@ -483,7 +487,7 @@ class TestMultiNodeExecution(BusTest):
           holders = [f"{n.id}:{p}" for n in (node_a, node_b) for p, h in n.workers.items() if r1 in h.loaded]
           self.assertLessEqual(len(holders), 1)  # SingleWriter
           await asyncio.sleep(0.005)
-      self.assertTrue((await self.bus.wait_for_reply(req, 5)).ok)
+      self.assertTrue((await self.controller.wait_for_reply(req, 5)).ok)
 
     ref, ctrl = Model(tiny), new_id()
     ref.create_run(ctrl, "tiny", 0, {})
@@ -499,7 +503,7 @@ class TestMultiNodeExecution(BusTest):
     before = time.monotonic()
     await self.create(a, account="alice")
     await self.run_cmd(a, Op.FORWARD_BACKWARD, proto_body(a, 6))
-    pa = self.bus.state().home[a]
+    pa = self.controller.state().home[a]
     w_a = self.nodes[0].workers[pa]
     # Push `a` past its minimum quantum (into OVERTIME) without touching `b` yet.
     self.assertGreaterEqual(w_a.resumed_at, before)
@@ -512,11 +516,11 @@ class TestMultiNodeExecution(BusTest):
     t0 = time.monotonic()
     fa = [await self.submit(a, Op.FORWARD_BACKWARD, proto_body(a, 6)) for _ in range(2)]
     fb = await self.submit(b, Op.FORWARD_BACKWARD, proto_body(b, 6))
-    self.assertTrue((await self.bus.wait_for_reply(fb, 5)).ok)
+    self.assertTrue((await self.controller.wait_for_reply(fb, 5)).ok)
     self.assertLess(time.monotonic() - t0, 1.5)
     for req in fa:
-      self.assertTrue((await self.bus.wait_for_reply(req, 5)).ok)
-    svc = self.bus.service
+      self.assertTrue((await self.controller.wait_for_reply(req, 5)).ok)
+    svc = self.controller.service
     self.assertGreater(svc["alice"], 0.0)
     self.assertGreater(svc["bob"], 0.0)
 

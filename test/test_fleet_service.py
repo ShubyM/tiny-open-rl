@@ -2,35 +2,35 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
-from tinyrl.control.ledger import Ledger
+from tinyrl.control.controller import Controller
 from tinyrl.types import Charge, DetachRun, LocalWorker, NodeStatus, Op, Release, Reply, Residency, Run
 
 
 async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owners=()):
-  db = Ledger(":memory:")
+  controller = Controller(":memory:")
   nodes = [{} for _ in gpus]
   for n, width in enumerate(gpus):
-    await db.take(str(n), "b", NodeStatus(width))
+    await controller.take(str(n), "b", NodeStatus(width))
   for i, a in enumerate(accounts):
     rid = f"r{i}"
-    db.create_run(Run(rid, f"base{i}", 4, account=a, gpus=widths[i] if widths else 1))
+    controller.create_run(Run(rid, f"base{i}", 4, account=a, gpus=widths[i] if widths else 1))
     for _ in range(2):
-      db.submit_command(rid, Op.FORWARD_BACKWARD, b"x")
-  with db.db:
-    db.db.many("INSERT INTO accounts(id,weight) VALUES(?,?)", weights.items())
+      controller.submit_command(rid, Op.FORWARD_BACKWARD, b"x")
+  with controller.db:
+    controller.db.many("INSERT INTO accounts(id,weight) VALUES(?,?)", weights.items())
   restores = 0
   last = {}
   for i, node in enumerate(owners):
     run, worker = f"r{i}", f"existing-{i}"
     owner = (worker, str(node), "b")
-    work = db.claim(db.inbox.head(run), owner, (0,))
+    work = controller.claim(controller.queue.head(run), owner, (0,))
     req = work.request_id
-    assert db.finish(str(node), "b", worker, req, Reply(True, "json", b"{}"), revision=req)
-    nodes[node][worker] = LocalWorker(spec=db.model(run).spec, loaded={run: Residency(revision=req)})
-    db.submit_command(run, Op.FORWARD_BACKWARD, b"x")
+    assert controller.finish(str(node), "b", worker, req, Reply(True, "json", b"{}"), revision=req)
+    nodes[node][worker] = LocalWorker(spec=controller.model(run).spec, loaded={run: Residency(revision=req)})
+    controller.submit_command(run, Op.FORWARD_BACKWARD, b"x")
     last[run] = node
   for n, view in enumerate(nodes):
-    db.nodes[str(n)].status = NodeStatus(gpus[n], workers=view.copy())
+    controller.nodes[str(n)].status = NodeStatus(gpus[n], workers=view.copy())
   full = 0
   for t in range(steps):
     for obs in nodes:
@@ -42,14 +42,16 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
     for _ in range(6):
       progress = False
       for n, obs in enumerate(nodes):
-        plan = await db.take(str(n), "b", NodeStatus(gpus[n], workers=obs.copy()))
+        plan = await controller.take(str(n), "b", NodeStatus(gpus[n], workers=obs.copy()))
         for wid, act in plan.release.items():
           if wid not in obs or (n, wid) in running:
             continue
           if isinstance(act, DetachRun):
             run = act.run
             versions = obs[wid].loaded.copy()
-            if run in versions and db.detach(str(n), "b", wid, run, f"v{t}", revision=obs[wid].loaded[run].revision):
+            if run in versions and controller.detach(
+              str(n), "b", wid, run, f"v{t}", revision=obs[wid].loaded[run].revision
+            ):
               del versions[run]
               obs[wid] = replace(obs[wid], loaded=versions)
               progress = True
@@ -86,7 +88,7 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
       if not progress:
         break
     for (n, wid), (g, i) in running.items():
-      assert db.finish(
+      assert controller.finish(
         str(n),
         "b",
         wid,
@@ -95,12 +97,12 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
         Charge(gpu_ms=500 * len(g.gpus)),
         revision=i.request_id,
       )
-      db.submit_command(i.run, Op.FORWARD_BACKWARD, b"x")
+      controller.submit_command(i.run, Op.FORWARD_BACKWARD, b"x")
       full += len(g.gpus)
       w = nodes[n][wid]
       nodes[n][wid] = replace(w, holding=())
-  result = dict(db.service), restores, full / (steps * sum(gpus))
-  await db.aclose()
+  result = dict(controller.service), restores, full / (steps * sum(gpus))
+  await controller.aclose()
   return result
 
 

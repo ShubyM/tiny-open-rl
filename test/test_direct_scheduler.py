@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import patch
 
-from tinyrl.control.ledger import Ledger
+from tinyrl.control.controller import Controller
 from tinyrl.control.scheduler import Allocator
 from tinyrl.types import (
   Checkpoint,
@@ -23,55 +23,55 @@ from tinyrl.types import (
 
 class TestDirectScheduler(unittest.IsolatedAsyncioTestCase):
   async def test_custom_fifo_policy_produces_real_training_and_sampling_grants(self):
-    def fifo(ledger, node):
-      if not ledger.nodes[node].status.gpus or any(ledger.inbox.owned()):
+    def fifo(controller, node):
+      if not controller.nodes[node].status.gpus or any(controller.queue.owned()):
         return NodePlan()
       call = min(
-        ledger.inbox.ready_heads(),
+        controller.queue.ready_heads(),
         key=lambda c: entry_sort_key(c.entry_id),
         default=None,
       )
       if not call:
         return NodePlan()
-      owner = ("custom-worker", node, ledger.nodes[node].boot_id)
-      run = ledger.model(call.run)
-      work = [item] if (item := ledger.claim(call, owner, (0,))) else []
+      owner = ("custom-worker", node, controller.nodes[node].boot_id)
+      run = controller.model(call.run)
+      work = [item] if (item := controller.claim(call, owner, (0,))) else []
       return NodePlan([Grant(owner[0], run.spec, (0,), tuple(work))])
 
-    ledger = Ledger(":memory:", scheduler=fifo)
-    self.addAsyncCleanup(ledger.aclose)
-    ledger.create_run(Run("trainer", "base", 4))
-    ledger.create_run(Run("sampler", "base", 4, role=Role.SAMPLER))
-    training = ledger.submit_command("trainer", Op.OPTIM_STEP, b"{}")
-    sample = ledger.submit_command("sampler", Op.SAMPLE, b"{}")
+    controller = Controller(":memory:", scheduler=fifo)
+    self.addAsyncCleanup(controller.aclose)
+    controller.create_run(Run("trainer", "base", 4))
+    controller.create_run(Run("sampler", "base", 4, role=Role.SAMPLER))
+    training = controller.submit_command("trainer", Op.OPTIM_STEP, b"{}")
+    sample = controller.submit_command("sampler", Op.SAMPLE, b"{}")
     status = NodeStatus(1)
     for request in (training, sample):
-      [grant] = (await ledger.take("node", "boot", status)).grants
+      [grant] = (await controller.take("node", "boot", status)).grants
       [work] = grant.work
       self.assertEqual((work.request_id, grant.worker), (request, "custom-worker"))
-      self.assertTrue(ledger.finish("node", "boot", grant.worker, request, Reply(True, "json", b"{}")))
-      self.assertTrue((await ledger.wait_for_reply(request, 0)).ok)
+      self.assertTrue(controller.finish("node", "boot", grant.worker, request, Reply(True, "json", b"{}")))
+      self.assertTrue((await controller.wait_for_reply(request, 0)).ok)
 
 
 class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
   async def asyncSetUp(self):
-    self.ledger = Ledger(":memory:")
-    self.addAsyncCleanup(self.ledger.aclose)
+    self.controller = Controller(":memory:")
+    self.addAsyncCleanup(self.controller.aclose)
 
   async def pull(self, node, capacity, workers=None, versions=()):
-    return await self.ledger.take(node, "boot", NodeStatus(capacity, workers=workers or {}, staged=versions))
+    return await self.controller.take(node, "boot", NodeStatus(capacity, workers=workers or {}, staged=versions))
 
   def submit(self, run, op=Op.OPTIM_STEP):
-    if self.ledger.model(run.id) is None:
-      self.ledger.create_run(run)
-    return self.ledger.submit_command(run.id, op, b"{}")
+    if self.controller.model(run.id) is None:
+      self.controller.create_run(run)
+    return self.controller.submit_command(run.id, op, b"{}")
 
   async def test_cold_sampler_sessions_share_one_staging_request(self):
     uri = "tinker://source/sampler_weights/named"
     runs = [Run(f"samp-{i}", "base", 1, model_path=uri, role=Role.SAMPLER) for i in range(48)]
     await self.pull("node", 1)
     for version in ("early", "late"):
-      self.ledger.catalog.put_checkpoint(Checkpoint(uri, version, 8, meta={"base": "base", "rank": 1}))
+      self.controller.db.put_checkpoint(Checkpoint(uri, version, 8, meta={"base": "base", "rank": 1}))
       for run in runs:
         self.submit(run, Op.SAMPLE)
 
@@ -84,7 +84,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
           visits += 1
           yield head
 
-    allocator = Allocator(self.ledger, "node")
+    allocator = Allocator(self.controller, "node")
     for run in allocator.state.runs.values():
       run.heads = CountedHeads(run.heads)
     plan = allocator.plan()
@@ -94,8 +94,8 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
 
   async def test_wide_job_parks_the_resident_worker_and_waits_for_its_release(self):
     reader, idle = Run("reader", "small", 1), Run("idle", "other", 1)
-    self.ledger.create_run(reader)
-    self.ledger.create_run(idle)
+    self.controller.create_run(reader)
+    self.controller.create_run(idle)
     active = LocalWorker(spec=reader.spec, current=(0,), loaded={reader.id: Residency()}, resident_s=30)
     parked = LocalWorker(spec=idle.spec, bound=(1,), loaded={idle.id: Residency()})
     wide = self.submit(Run("wide", "big", 0, gpus=2))
@@ -116,7 +116,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     await self.pull("zeta", 1)
 
     uri = "tinker://trainer/sampler_weights/step"
-    self.ledger.catalog.put_checkpoint(Checkpoint(uri, "v", 10, meta={"base": "base", "rank": 1}))
+    self.controller.db.put_checkpoint(Checkpoint(uri, "v", 10, meta={"base": "base", "rank": 1}))
     sample = self.submit(Run("sampler", "base", 1, model_path=uri, role=Role.SAMPLER), Op.SAMPLE)
     self.assertEqual((await self.pull("alpha", 1, busy)).stage, ())
     self.assertEqual((await self.pull("zeta", 1)).stage, ("v",))
@@ -124,15 +124,15 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(work.request_id, sample)
 
   async def test_workers_are_born_on_grant_and_gangs_wait_for_a_capable_node(self):
-    self.ledger.create_run(run := Run("wide", "m", 0, gpus=2))
-    self.assertFalse(self.ledger.state().procs)
+    self.controller.create_run(run := Run("wide", "m", 0, gpus=2))
+    self.assertFalse(self.controller.state().procs)
     self.submit(run)
     self.assertFalse((await self.pull("small", 1)).grants)
-    self.assertFalse(self.ledger.state().procs)
+    self.assertFalse(self.controller.state().procs)
     [grant] = (await self.pull("wide", 2)).grants
     self.assertEqual(grant.gpus, (0, 1))
-    self.assertEqual(self.ledger.state().home, {"wide": grant.worker})
-    self.assertFalse(self.ledger.one("SELECT 1 FROM sqlite_master WHERE name='home'"))
+    self.assertEqual(self.controller.state().home, {"wide": grant.worker})
+    self.assertFalse(self.controller.db.one("SELECT 1 FROM sqlite_master WHERE name='home'"))
 
   async def test_published_adapter_waits_for_the_new_host_after_the_source_polls_again(self):
     await self.pull("source", 1)
@@ -140,9 +140,9 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     loaded = {}
     for run in runs:
       req = self.submit(run)
-      call = self.ledger.inbox.head(run.id)
-      self.assertIsNotNone(self.ledger.claim(call, ("shared", "source", "boot"), (0,)))
-      self.assertTrue(self.ledger.finish("source", "boot", "shared", req, Reply(True, "json", b"{}"), revision=req))
+      call = self.controller.queue.head(run.id)
+      self.assertIsNotNone(self.controller.claim(call, ("shared", "source", "boot"), (0,)))
+      self.assertTrue(self.controller.finish("source", "boot", "shared", req, Reply(True, "json", b"{}"), revision=req))
       loaded[run.id] = Residency(open_grad=True, revision=req)
     active = LocalWorker(spec=runs[0].spec, current=(0,), loaded=loaded)
     await self.pull("source", 1, {"shared": active})
@@ -153,7 +153,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     initial = await self.pull("source", 1, {"shared": active})
     moved = initial.release["shared"].run
     revision = loaded[moved].revision
-    self.assertTrue(self.ledger.detach("source", "boot", "shared", moved, "saved", revision=revision))
+    self.assertTrue(self.controller.detach("source", "boot", "shared", moved, "saved", revision=revision))
     retained = replace(
       active,
       loaded={r: v for r, v in loaded.items() if r != moved},
@@ -170,7 +170,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     req = self.submit(Run("train", "base", 0))
     self.assertFalse((await self.pull("a", 1)).grants)
     [trainer] = (await self.pull("b", 2)).grants
-    self.ledger.finish("b", "boot", trainer.worker, req, Reply(True, "json", b"{}"), revision=req)
+    self.controller.finish("b", "boot", trainer.worker, req, Reply(True, "json", b"{}"), revision=req)
     resident = LocalWorker(
       current=trainer.gpus, bound=trainer.gpus, spec=trainer.spec, loaded={"train": Residency(revision=req)}
     )
@@ -183,19 +183,19 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
   async def test_replicas_follow_sequence_and_adapter_limits_and_exclusive_sessions_stay_single(self):
     await self.pull("a", 1)
     await self.pull("b", 1)
-    self.ledger.create_run(Run("parent", "m", 4))
+    self.controller.create_run(Run("parent", "m", 4))
     exclusive = Run("exclusive", "m", 4, role=Role.SAMPLER, exclusive=True, train_run="parent")
     with patch("tinyrl.types.MAX_SEQS", 1):
       for _ in range(4):
         self.submit(exclusive, Op.SAMPLE)
       [first] = (await self.pull("a", 1)).grants
       self.assertFalse((await self.pull("b", 1)).grants)
-      self.assertEqual(self.ledger.state().procs_of(exclusive.id), [first.worker])
-      self.ledger.delete_run(exclusive.id)
+      self.assertEqual(self.controller.state().procs_of(exclusive.id), [first.worker])
+      self.controller.delete_run(exclusive.id)
       for r in ("x", "y"):
         uri = f"tinker://parent/sampler_weights/{r}"
-        with self.ledger.db:
-          self.ledger.catalog.put_checkpoint(Checkpoint(uri, r, 0))
+        with self.controller.db:
+          self.controller.db.put_checkpoint(Checkpoint(uri, r, 0))
         self.submit(Run(r, "m", 0, role=Role.SAMPLER, model_path=uri), Op.SAMPLE)
       [one] = (await self.pull("a", 1, versions=("x", "y"))).grants
       [two] = (await self.pull("b", 1, versions=("x", "y"))).grants
@@ -217,7 +217,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
         worker = LocalWorker(current=grant.gpus, spec=grant.spec)
         result = Completion(Reply(True, "json", b"{}"), attempt=work.attempt)
         status = NodeStatus(1, workers={grant.worker: worker}, completed=((grant.worker, work.request_id, result),))
-        plan = await self.ledger.take(node, "boot", status)
+        plan = await self.controller.take(node, "boot", status)
         releases.extend(plan.release)
     self.assertEqual(releases, [second.worker])
 
@@ -226,7 +226,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     req = self.submit(wide)
     [g] = (await self.pull("n", 4)).grants
     self.assertEqual(g.gpus, (0, 1))
-    self.ledger.finish("n", "boot", g.worker, req, Reply(True, "json", b"{}"), revision=req)
+    self.controller.finish("n", "boot", g.worker, req, Reply(True, "json", b"{}"), revision=req)
     parked = LocalWorker(spec=g.spec, bound=g.gpus, loaded={"wide": Residency(revision=req)})
     self.submit(Run("ex", "ex", 0, exclusive=True))
     [ex] = (await self.pull("n", 4, {g.worker: parked})).grants
@@ -245,14 +245,14 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     run = Run("run", "m", 4)
     req = self.submit(run)
     [g] = (await self.pull("src", 1)).grants
-    self.ledger.finish("src", "boot", g.worker, req, Reply(True, "json", b"{}"), revision=req)
-    self.assertTrue(self.ledger.detach("src", "boot", g.worker, run.id, "snapshot", revision=req))
+    self.controller.finish("src", "boot", g.worker, req, Reply(True, "json", b"{}"), revision=req)
+    self.assertTrue(self.controller.detach("src", "boot", g.worker, run.id, "snapshot", revision=req))
     old = LocalWorker(spec=g.spec, current=g.gpus, loaded={run.id: Residency(revision=req)})
     await self.pull("src", 1, {g.worker: old})
-    self.assertNotIn(run.id, self.ledger.state().home)
+    self.assertNotIn(run.id, self.controller.state().home)
     matching = replace(old, loaded={run.id: Residency(snapshot="snapshot")})
     await self.pull("src", 1, {g.worker: matching})
-    self.assertEqual(self.ledger.state().home[run.id], g.worker)
+    self.assertEqual(self.controller.state().home[run.id], g.worker)
     self.submit(run)
     stale_peer = replace(old, current=(1,))
     [restored] = (await self.pull("src", 2, {"a-stale": stale_peer, g.worker: matching})).grants
@@ -262,7 +262,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     run = Run("gang", "m", 4, gpus=2)
     first = self.submit(run)
     [g] = (await self.pull("a", 2)).grants
-    self.assertTrue(self.ledger.finish("a", "boot", g.worker, first, Reply(True, "json", b"{}"), revision=first))
+    self.assertTrue(self.controller.finish("a", "boot", g.worker, first, Reply(True, "json", b"{}"), revision=first))
     observed = {g.worker: LocalWorker(spec=g.spec, bound=g.gpus, loaded={run.id: Residency(revision=first)})}
     await self.pull("a", 1, observed)
     await self.pull("b", 2)
@@ -270,7 +270,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     self.assertFalse((await self.pull("b", 2)).grants)
     release = await self.pull("a", 1, observed)
     self.assertEqual(release.release[g.worker].run, run.id)
-    self.assertTrue(self.ledger.detach("a", "boot", g.worker, run.id, "v", revision=first))
+    self.assertTrue(self.controller.detach("a", "boot", g.worker, run.id, "v", revision=first))
     [moved] = (await self.pull("b", 2)).grants
     self.assertEqual((moved.gpus, moved.work[0].request_id, moved.work[0].snapshot), ((0, 1), second, "v"))
 
@@ -281,10 +281,10 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     small = Run("small", "small", 0)
     e = self.submit(exclusive)
     [x] = (await self.pull("n", 4)).grants
-    self.assertTrue(self.ledger.finish("n", "boot", x.worker, e, Reply(True, "json", b"{}"), revision=e))
+    self.assertTrue(self.controller.finish("n", "boot", x.worker, e, Reply(True, "json", b"{}"), revision=e))
     ex = LocalWorker(spec=x.spec, current=(0,), bound=(0,), loaded={exclusive.id: Residency(revision=e)})
     request = self.submit(busy)
-    b = self.ledger.claim(self.ledger.inbox.head(busy.id), ("busy", "n", "boot"), (3,))
+    b = self.controller.claim(self.controller.queue.head(busy.id), ("busy", "n", "boot"), (3,))
     self.assertEqual(b.request_id, request)
     running = LocalWorker(spec=busy.spec, current=(3,), bound=(3,), holding=(request,))
     self.submit(gang)
@@ -292,7 +292,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     observing = {x.worker: ex, "busy": running}
     [narrow] = (await self.pull("n", 4, observing)).grants
     self.assertEqual((narrow.gpus, narrow.work[0].run), ((1,), small.id))
-    self.assertTrue(self.ledger.finish("n", "boot", "busy", request, Reply(True, "json", b"{}")))
+    self.assertTrue(self.controller.finish("n", "boot", "busy", request, Reply(True, "json", b"{}")))
     observing["busy"] = replace(running, current=(), holding=())
     observing[narrow.worker] = LocalWorker(spec=narrow.spec, current=narrow.gpus, holding=(narrow.work[0].request_id,))
     [wide] = (await self.pull("n", 4, observing)).grants
@@ -311,4 +311,4 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     local = LocalWorker(spec=wave.spec, current=wave.gpus, holding={w.request_id: w.attempt for w in wave.work})
     [topup] = (await self.pull("a", 1, {wave.worker: local})).grants
     self.assertEqual(topup.worker, wave.worker)
-    self.assertEqual(self.ledger.state().procs_of(runs[1].id), [wave.worker])
+    self.assertEqual(self.controller.state().procs_of(runs[1].id), [wave.worker])

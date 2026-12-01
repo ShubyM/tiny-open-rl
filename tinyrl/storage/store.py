@@ -241,7 +241,7 @@ class Store:
     if self.remote:
       dest = f"{self.base}/objects/{version}"
       if self.fs.exists(f"{dest}/manifest.json"):
-        return  # Another gateway may have committed the files before its catalog transaction failed.
+        return  # Another gateway may have committed the files before its database transaction failed.
       if source.stat().st_dev != self.objects.stat().st_dev:
         self.write_bucket(dest, source, json.dumps(sorted(names)).encode())
         return

@@ -40,14 +40,14 @@ class Sampler:
     async with self.loading:
       await self.running.load_checkpoint(checkpoint[1], checkpoint[0])
 
-  async def execute(self, cmd: Cmd, name: str | None = None, *, wave=None, charge=None) -> Reply:
+  async def execute(self, cmd: Cmd, name: str | None = None, *, gpu_timer=None, charge=None) -> Reply:
     try:
       raw = msgspec.json.decode(cmd.body)
       job = msgspec.convert(raw, type=wire.SampleJob)
       params = msgspec.structs.asdict(job) | raw
       deferred = getattr(getattr(type(self.running), "sample", None), "deferred", None)
       call = deferred(self.running, params, name) if deferred else self.running.sample(params, name)
-      out = await wave.run(call, charge) if wave is not None else await call
+      out = await gpu_timer.run(call, charge) if gpu_timer is not None else await call
 
       def encode_reply() -> Reply:
         chunks = [] if job.record_stability_info else None

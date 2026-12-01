@@ -1,4 +1,3 @@
-import asyncio
 import os
 import pathlib
 import socket
@@ -8,10 +7,10 @@ import tempfile
 import time
 import unittest
 import urllib.request
+from contextlib import closing
 
 from test.helpers import tiny
-from tinyrl.control.ledger import Ledger
-from tinyrl.types import Checkpoint
+from tinyrl.control.db import DB
 
 EXAMPLE = pathlib.Path(__file__).parent.parent / "examples" / "tinker_sdk.py"
 
@@ -67,14 +66,8 @@ class TestTinkerSDK(unittest.TestCase):
         line.removeprefix("sampler ") for line in out.stdout.splitlines() if line.startswith("sampler ")
       )
 
-      async def published() -> Checkpoint | None:
-        db = Ledger(env["TINYRL_DB"])
-        try:
-          return db.catalog.get_checkpoint(sampler_path)
-        finally:
-          await db.aclose()
-
-      record = asyncio.run(published())
+      with closing(DB(env["TINYRL_DB"])) as db:
+        record = db.get_checkpoint(sampler_path)
       self.assertIsNotNone(record)
       version = record.version.partition("@")[0]
       final = pathlib.Path(tmp, "ckpt", "objects", version)

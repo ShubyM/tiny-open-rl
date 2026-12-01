@@ -12,8 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tinyrl.control.ledger import Ledger
-from tinyrl.node import NodeDaemon, WorkerHandle
+from tinyrl.control.controller import Controller
+from tinyrl.node import NodeDaemon, Worker
 from tinyrl.types import (
   Charge,
   Cmd,
@@ -56,7 +56,7 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     self.control.take = AsyncMock(side_effect=blocked)
     old = self.node.boot_id
     process = SimpleNamespace(close=AsyncMock(), proc=None)
-    self.node.workers["old"] = WorkerHandle("old", WorkerSpec(), process, resident=(0,))
+    self.node.workers["old"] = Worker("old", WorkerSpec(), process, resident=(0,))
     with patch("tinyrl.node.LEASE_MS", 50):
       self.assertFalse(await asyncio.wait_for(self.node.step_once(), 1))
     self.assertNotEqual(old, self.node.boot_id)
@@ -77,10 +77,10 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       close_started.set()
       await finish_close.wait()
 
-    a = self.node.workers["cancel"] = WorkerHandle("cancel", held, SimpleNamespace(close=AsyncMock()))
+    a = self.node.workers["cancel"] = Worker("cancel", held, SimpleNamespace(close=AsyncMock()))
     a.tasks["job", 1] = asyncio.create_task(slow_cancel())
-    self.node.workers["close"] = WorkerHandle("close", held, SimpleNamespace(close=slow_close))
-    self.node.workers["other"] = WorkerHandle("other", held, SimpleNamespace(close=AsyncMock(side_effect=stopped.set)))
+    self.node.workers["close"] = Worker("close", held, SimpleNamespace(close=slow_close))
+    self.node.workers["other"] = Worker("other", held, SimpleNamespace(close=AsyncMock(side_effect=stopped.set)))
     await asyncio.sleep(0)
     reset = asyncio.create_task(self.node.reset())
     try:
@@ -104,7 +104,7 @@ time.sleep(60)
 """
     model = Process([sys.executable, "-c", child], dict(os.environ))
     self.addAsyncCleanup(model.close)
-    worker = self.node.workers["w"] = WorkerHandle("w", WorkerSpec(), model, resident=(0,))
+    worker = self.node.workers["w"] = Worker("w", WorkerSpec(), model, resident=(0,))
     worker.loaded["run"] = Residency(revision="run/1")
     with patch("tinyrl.node.TICK", 0):
       self.node.apply(NodePlan(release={"w": Release.STOP}))
@@ -128,7 +128,7 @@ time.sleep(60)
     self.control.take = blocked
     old = self.node.boot_id
     process = SimpleNamespace(close=AsyncMock(), proc=None)
-    self.node.workers["old"] = WorkerHandle("old", WorkerSpec(), process, resident=(0,))
+    self.node.workers["old"] = Worker("old", WorkerSpec(), process, resident=(0,))
     with patch("tinyrl.node.LEASE_MS", 50):
       self.assertFalse(await asyncio.wait_for(self.node.step_once(), 1))
     process.close.assert_awaited_once()
@@ -142,7 +142,7 @@ time.sleep(60)
       await ready.wait()
 
     model = SimpleNamespace(resume=AsyncMock(side_effect=resume), close=AsyncMock())
-    worker = self.node.workers["s"] = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
+    worker = self.node.workers["s"] = Worker("s", WorkerSpec(Role.SAMPLER), model)
     first, second = [asyncio.create_task(worker.place((0,))) for _ in range(2)]
     try:
       await entered.wait()
@@ -160,7 +160,7 @@ time.sleep(60)
     other = self.grant("other", (0,))
     parked = asyncio.Event()
     first_model = SimpleNamespace(park=AsyncMock(side_effect=parked.wait), close=AsyncMock(), proc=None)
-    worker = self.node.workers["first"] = WorkerHandle("first", first.spec, first_model, resident=(0,))
+    worker = self.node.workers["first"] = Worker("first", first.spec, first_model, resident=(0,))
     self.node.open_model = Mock(side_effect=AssertionError("overlapping process opened"))
     self.node.apply(NodePlan([other], {"first": Release.PARK}))
     await asyncio.sleep(0)
@@ -222,14 +222,14 @@ time.sleep(60)
   async def test_lost_heartbeat_response_replays_every_receipt_and_charges_once(self):
     from tinyrl.types import Completion
 
-    ledger = Ledger(":memory:")
-    self.addAsyncCleanup(ledger.aclose)
-    ledger.create_run(Run("s", "base", 2, role=Role.SAMPLER, account="team"))
-    requests = [ledger.submit_command("s", Op.SAMPLE, {}) for _ in range(3)]
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    controller.create_run(Run("s", "base", 2, role=Role.SAMPLER, account="team"))
+    requests = [controller.submit_command("s", Op.SAMPLE, {}) for _ in range(3)]
     node, boot = self.node.id, self.node.boot_id
-    [grant] = (await ledger.take(node, boot, NodeStatus(1))).grants
+    [grant] = (await controller.take(node, boot, NodeStatus(1))).grants
     child = SimpleNamespace(close=AsyncMock(), proc=None)
-    worker = self.node.workers[grant.worker] = WorkerHandle(grant.worker, grant.spec, child, resident=(0,))
+    worker = self.node.workers[grant.worker] = Worker(grant.worker, grant.spec, child, resident=(0,))
     response = Reply(True, "application/octet-stream", b"x" * 1024)
 
     async def finish(work):
@@ -241,7 +241,7 @@ time.sleep(60)
     payloads = []
 
     async def take(*args, **kw):
-      plan = await ledger.take(*args, **kw)
+      plan = await controller.take(*args, **kw)
       payloads.append(args[2].completed)
       if len(payloads) == 1:
         raise ConnectionResetError("lost reply after commit")
@@ -255,15 +255,15 @@ time.sleep(60)
     self.assertEqual(payloads[0], payloads[1])
     self.assertEqual([key for _, key, _ in payloads[0]], requests)
     self.assertFalse(worker.tasks)
-    self.assertFalse(ledger.node_status()[node].completed)
-    self.assertEqual(ledger.service["team"], 3)
-    self.assertEqual([await ledger.wait_for_reply(req, 0) for req in requests], [response] * 3)
+    self.assertFalse(controller.node_status()[node].completed)
+    self.assertEqual(controller.service["team"], 3)
+    self.assertEqual([await controller.wait_for_reply(req, 0) for req in requests], [response] * 3)
 
   async def test_large_results_keep_the_exact_unreported_attempts_until_their_next_pull(self):
     spec = WorkerSpec(Role.SAMPLER, "base", True)
     reply = Reply(True, "application/octet-stream", b"a" * (5 * 2**20))
     model = SimpleNamespace(execute=AsyncMock(return_value=reply), close=AsyncMock(), proc=None)
-    worker = self.node.workers["sampler"] = WorkerHandle("sampler", spec, model, resident=(0,))
+    worker = self.node.workers["sampler"] = Worker("sampler", spec, model, resident=(0,))
     work = tuple(Cmd("s", str(i), Op.SAMPLE, b"{}", attempt=i + 1) for i in range(3))
     self.node.apply(NodePlan([Grant("sampler", spec, (0,), work)]))
     await asyncio.gather(*worker.tasks.values())
@@ -303,15 +303,15 @@ time.sleep(60)
 
   async def test_detach_during_a_claim_preserves_resident_revision_for_replay(self):
     model = SimpleNamespace(call=AsyncMock(return_value="snap"), close=AsyncMock(), proc=None)
-    local = self.node.workers["w"] = WorkerHandle("w", WorkerSpec(), model, resident=(0,))
+    local = self.node.workers["w"] = Worker("w", WorkerSpec(), model, resident=(0,))
     local.loaded["a"] = Residency(revision="a/1")
-    ledger = Ledger(":memory:")
-    self.addAsyncCleanup(ledger.aclose)
-    ledger.create_run(Run("a", "base", 0))
-    ledger.submit_command("a", Op.OPTIM_STEP, {})
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    controller.create_run(Run("a", "base", 0))
+    controller.submit_command("a", Op.OPTIM_STEP, {})
     owner = "w", self.node.id, self.node.boot_id
-    self.assertTrue(ledger.claim(ledger.inbox.head("a"), owner, (0,)))
-    self.control.take = ledger.take
+    self.assertTrue(controller.claim(controller.queue.head("a"), owner, (0,)))
+    self.control.take = controller.take
     self.node.swept = float("inf")
     self.node.apply(NodePlan(release={"w": DetachRun("a")}))
     with patch("tinyrl.node.TICK", 0):
@@ -320,7 +320,7 @@ time.sleep(60)
         await self.node.step_once()
         self.assertNotIn(None, local.tasks)
     model.call.assert_awaited_once()
-    [held] = ledger.state().procs["w"].claims
+    [held] = controller.state().procs["w"].claims
     self.assertEqual((held.run, held.block), ("a", (0,)))
     self.assertEqual(local.loaded["a"].revision, "a/1")
 
@@ -343,26 +343,26 @@ time.sleep(60)
       await release.wait()
 
     model = SimpleNamespace(load=AsyncMock(side_effect=load), close=AsyncMock())
-    worker = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
+    worker = Worker("s", WorkerSpec(Role.SAMPLER), model)
     ref = ("/tmp/checkpoint", "version")
     first, second = [asyncio.create_task(worker.share(ref, lambda: worker.model.load(ref), Charge())) for _ in range(2)]
     await started.wait()
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
-    self.assertEqual(worker.wave.active, 1)
+    self.assertEqual(worker.gpu_timer.active, 1)
     third = asyncio.create_task(worker.share(ref, lambda: worker.model.load(ref), Charge()))
     await asyncio.sleep(0)
     release.set()
     await asyncio.gather(second, third)
     model.load.assert_awaited_once()
-    self.assertEqual((worker.wave.active, worker.shared_calls), (0, {}))
+    self.assertEqual((worker.gpu_timer.active, worker.shared_calls), (0, {}))
     release.clear()
     started.clear()
     last = asyncio.create_task(worker.share(ref, lambda: worker.model.load(ref), Charge()))
     await started.wait()
     last.cancel()
     await asyncio.gather(last, return_exceptions=True)
-    self.assertEqual((worker.wave.active, worker.shared_calls), (0, {}))
+    self.assertEqual((worker.gpu_timer.active, worker.shared_calls), (0, {}))
 
   async def test_new_worker_start_waits_for_a_cancelled_start_to_finish_reaping(self):
     entered, reaping, leave = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -381,7 +381,7 @@ time.sleep(60)
       self.assertTrue(leave.is_set())
 
     model = SimpleNamespace(resume=resume, close=AsyncMock())
-    worker = self.node.workers["s"] = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
+    worker = self.node.workers["s"] = Worker("s", WorkerSpec(Role.SAMPLER), model)
     first = asyncio.create_task(worker.place((0,)))
     await entered.wait()
     first.cancel()
@@ -401,16 +401,16 @@ time.sleep(60)
     stages = []
 
     async def sample(job, name):
-      stages.append(("gpu", worker.wave.active))
+      stages.append(("gpu", worker.gpu_timer.active))
       return Out([Seq([7], [-0.5], [{7: -0.5}], True)], [])
 
     def write_blob(data, *, durable):
-      stages.append(("blob", worker.wave.active))
+      stages.append(("blob", worker.gpu_timer.active))
       return "version"
 
     sampler = Sampler("base", True, engine=Mock(), store=SimpleNamespace(put_blob=write_blob))
     sampler.running = SimpleNamespace(sample=sample)
-    worker = WorkerHandle("s", WorkerSpec(Role.SAMPLER, lora=True), sampler, resident=(0,))
+    worker = Worker("s", WorkerSpec(Role.SAMPLER, lora=True), sampler, resident=(0,))
     cmd = Cmd("s", "1-1", Op.SAMPLE, b'{"prompt":[1],"record_stability_info":true}')
     result = await worker.sample(cmd, sampler.store, None, Charge())
     self.assertTrue(result.ok, result.body)
@@ -422,78 +422,80 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     directory = tempfile.TemporaryDirectory()
     self.addCleanup(directory.cleanup)
     self.path = str(Path(directory.name, "state.db"))
-    self.bus = Ledger(self.path)
+    self.controller = Controller(self.path)
 
   async def asyncTearDown(self):
-    await self.bus.aclose()
+    await self.controller.aclose()
 
   async def test_lost_mutated_worker_fails_its_next_command_without_a_grant(self):
-    self.bus.create_run(Run("r", "tiny", 8))
-    first = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
-    [grant] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
+    self.controller.create_run(Run("r", "tiny", 8))
+    first = self.controller.submit_command("r", Op.OPTIM_STEP, b"{}")
+    [grant] = (await self.controller.take("east", "boot", NodeStatus(1))).grants
     self.assertTrue(
-      self.bus.finish("east", "boot", grant.worker, first, Reply(True, "application/json", b"{}"), revision=first)
+      self.controller.finish(
+        "east", "boot", grant.worker, first, Reply(True, "application/json", b"{}"), revision=first
+      )
     )
-    second = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
-    plan = await self.bus.take("east", "boot", NodeStatus(1))
+    second = self.controller.submit_command("r", Op.OPTIM_STEP, b"{}")
+    plan = await self.controller.take("east", "boot", NodeStatus(1))
     self.assertFalse(plan.grants)
-    self.assertFalse((await self.bus.wait_for_reply(second, 0)).ok)
-    self.assertEqual(self.bus.record("r").status, RunStatus.LOST)
+    self.assertFalse((await self.controller.wait_for_reply(second, 0)).ok)
+    self.assertEqual(self.controller.record("r").status, RunStatus.LOST)
 
   async def test_unseen_grant_for_dirty_state_is_failed_after_its_process_disappears(self):
-    self.bus.create_run(Run("r", "tiny", 8))
-    first = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
-    [g] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    self.bus.finish("east", "boot", g.worker, first, Reply(True, "application/json", b"{}"), revision=first)
-    second = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
+    self.controller.create_run(Run("r", "tiny", 8))
+    first = self.controller.submit_command("r", Op.OPTIM_STEP, b"{}")
+    [g] = (await self.controller.take("east", "boot", NodeStatus(1))).grants
+    self.controller.finish("east", "boot", g.worker, first, Reply(True, "application/json", b"{}"), revision=first)
+    second = self.controller.submit_command("r", Op.OPTIM_STEP, b"{}")
     live = NodeStatus(1, workers={g.worker: LocalWorker(current=(0,), loaded={"r": Residency(False)})})
-    [next_g] = (await self.bus.take("east", "boot", live)).grants
+    [next_g] = (await self.controller.take("east", "boot", live)).grants
     self.assertEqual(next_g.work[0].request_id, second)
     # The second grant response was lost. The worker then exits before acknowledging anything.
-    plan = await self.bus.take("east", "boot", NodeStatus(1))
+    plan = await self.controller.take("east", "boot", NodeStatus(1))
     self.assertFalse(plan.grants)
-    self.assertFalse((await self.bus.wait_for_reply(second, 0)).ok)
-    self.assertEqual(self.bus.record("r").status, RunStatus.LOST)
+    self.assertFalse((await self.controller.wait_for_reply(second, 0)).ok)
+    self.assertEqual(self.controller.record("r").status, RunStatus.LOST)
 
   async def test_equal_boot_strings_on_different_hosts_survive_replacement_and_restart(self):
     for host in ("east", "west"):
-      await self.bus.take(host, "same", NodeStatus(1))
-    await self.bus.take("east", "next", NodeStatus(1))
-    self.assertEqual(self.bus.live_nodes(), {"east": 1, "west": 1})
-    await self.bus.aclose()
-    self.bus = Ledger(self.path)
-    self.assertFalse(self.bus.live_nodes())
-    await self.bus.take("west", "same", NodeStatus(1))
+      await self.controller.take(host, "same", NodeStatus(1))
+    await self.controller.take("east", "next", NodeStatus(1))
+    self.assertEqual(self.controller.live_nodes(), {"east": 1, "west": 1})
+    await self.controller.aclose()
+    self.controller = Controller(self.path)
+    self.assertFalse(self.controller.live_nodes())
+    await self.controller.take("west", "same", NodeStatus(1))
     with self.assertRaises(FencedError):
-      await self.bus.take("east", "same", NodeStatus(1))
+      await self.controller.take("east", "same", NodeStatus(1))
     # A boot without a single request still expires across the controller restart.
-    self.bus.nodes["east"].until = 0
-    self.bus.maintain()
+    self.controller.nodes["east"].until = 0
+    self.controller.maintain()
     with self.assertRaises(FencedError):
-      await self.bus.take("east", "next", NodeStatus(1))
-    self.assertEqual(self.bus.live_nodes(), {"west": 1})
+      await self.controller.take("east", "next", NodeStatus(1))
+    self.assertEqual(self.controller.live_nodes(), {"west": 1})
 
   async def test_gateway_with_sampler_claims_reconciles_a_durable_boot_change(self):
-    self.bus.create_run(Run("s", "tiny", 8, role=Role.SAMPLER))
-    req = self.bus.submit_command("s", Op.SAMPLE, b"{}")
-    [original] = (await self.bus.take("node", "old", NodeStatus(1))).grants
-    other = Ledger(self.path)
+    self.controller.create_run(Run("s", "tiny", 8, role=Role.SAMPLER))
+    req = self.controller.submit_command("s", Op.SAMPLE, b"{}")
+    [original] = (await self.controller.take("node", "old", NodeStatus(1))).grants
+    other = Controller(self.path)
     try:
       await other.take("node", "new", NodeStatus(1))
-      [retry] = (await self.bus.take("node", "new", NodeStatus(1))).grants
+      [retry] = (await self.controller.take("node", "new", NodeStatus(1))).grants
       self.assertEqual((retry.work[0].request_id, retry.work[0].attempt), (req, original.work[0].attempt + 1))
       with self.assertRaises(FencedError):
-        self.bus.finish("node", "old", original.worker, req, Reply(True, "application/json", b"{}"))
+        self.controller.finish("node", "old", original.worker, req, Reply(True, "application/json", b"{}"))
     finally:
       await other.aclose()
 
   @contextmanager
   def peer_fences_after_validation(self, register=True):
     barrier = threading.Barrier(2, timeout=3)
-    validate = self.bus.fence
+    validate = self.controller.fence
 
     def revoke():
-      peer = Ledger(self.path)
+      peer = Controller(self.path)
       try:
         barrier.wait()
         peer.expire_node("node", "old")
@@ -510,46 +512,46 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
           revoked.result(timeout=3)
         return previous
 
-      with patch.object(self.bus, "fence", side_effect=interleave):
+      with patch.object(self.controller, "fence", side_effect=interleave):
         yield
       revoked.result(timeout=3)
 
   async def test_remote_fence_wins_over_a_heartbeat_receipt_waiting_to_commit(self):
-    self.bus.create_run(Run("s", "tiny", 8, role=Role.SAMPLER, account="team"))
-    req = self.bus.submit_command("s", Op.SAMPLE, b"{}")
-    [grant] = (await self.bus.take("node", "old", NodeStatus(1))).grants
+    self.controller.create_run(Run("s", "tiny", 8, role=Role.SAMPLER, account="team"))
+    req = self.controller.submit_command("s", Op.SAMPLE, b"{}")
+    [grant] = (await self.controller.take("node", "old", NodeStatus(1))).grants
     result = Completion(Reply(True, "application/json", b"{}"), Charge(busy_ms=8, gpu_ms=8))
     with self.peer_fences_after_validation(), self.assertRaises(FencedError):
-      await self.bus.take("node", "old", NodeStatus(1, completed=((grant.worker, req, result),)))
-    self.assertEqual(self.bus.get_run("s")["cmds"], 0)
-    self.assertNotIn("team", self.bus.service)
-    [retry] = (await self.bus.take("node", "new", NodeStatus(1))).grants
+      await self.controller.take("node", "old", NodeStatus(1, completed=((grant.worker, req, result),)))
+    self.assertEqual(self.controller.get_run("s")["cmds"], 0)
+    self.assertNotIn("team", self.controller.service)
+    [retry] = (await self.controller.take("node", "new", NodeStatus(1))).grants
     self.assertEqual((retry.work[0].request_id, retry.work[0].attempt), (req, 1))
 
   async def test_remote_fence_prevents_a_stale_drain_from_reclaiming_local_requests(self):
-    req = self.bus.submit_command(Run("s", "tiny", 8, role=Role.SAMPLER), Op.SAMPLE, b"{}")
-    [grant] = (await self.bus.take("node", "old", NodeStatus(1))).grants
+    req = self.controller.submit_command(Run("s", "tiny", 8, role=Role.SAMPLER), Op.SAMPLE, b"{}")
+    [grant] = (await self.controller.take("node", "old", NodeStatus(1))).grants
     with self.peer_fences_after_validation(), self.assertRaises(FencedError):
-      await self.bus.take("node", "old", NodeStatus(0, draining=True))
-    sample = self.bus.inbox.get(req)
+      await self.controller.take("node", "old", NodeStatus(0, draining=True))
+    sample = self.controller.queue.get(req)
     self.assertEqual((sample.owner, sample.attempt), ((grant.worker, "node", "old"), 0))
-    self.assertFalse(self.bus.nodes["node"].status.draining)
+    self.assertFalse(self.controller.nodes["node"].status.draining)
 
   async def test_wake_from_long_poll_rechecks_the_epoch_when_it_can_issue_a_grant(self):
-    await self.bus.take("node", "old", NodeStatus(1))
-    waiting = asyncio.create_task(self.bus.take("node", "old", NodeStatus(1), wait_ms=1000))
-    while None not in self.bus.waiters:
+    await self.controller.take("node", "old", NodeStatus(1))
+    waiting = asyncio.create_task(self.controller.take("node", "old", NodeStatus(1), wait_ms=1000))
+    while None not in self.controller.waiters:
       await asyncio.sleep(0)
     with self.peer_fences_after_validation(register=False), self.assertRaises(FencedError):
-      req = self.bus.submit_command(Run("run", "tiny", 8), Op.OPTIM_STEP, {})
+      req = self.controller.submit_command(Run("run", "tiny", 8), Op.OPTIM_STEP, {})
       await asyncio.wait_for(waiting, 4)
-    self.assertIsNone(self.bus.inbox.get(req).owner)
+    self.assertIsNone(self.controller.queue.get(req).owner)
 
   async def test_failed_sampler_receipt_commit_keeps_its_claim_and_prior_committed_receipt(self):
-    self.bus.create_run(Run("s", "tiny", 8, role=Role.SAMPLER, account="team"))
-    requests = [self.bus.submit_command("s", Op.SAMPLE, b"{}") for _ in range(2)]
-    [grant] = (await self.bus.take("node", "old", NodeStatus(1))).grants
-    self.bus.db.executescript("""
+    self.controller.create_run(Run("s", "tiny", 8, role=Role.SAMPLER, account="team"))
+    requests = [self.controller.submit_command("s", Op.SAMPLE, b"{}") for _ in range(2)]
+    [grant] = (await self.controller.take("node", "old", NodeStatus(1))).grants
+    self.controller.db.executescript("""
       PRAGMA foreign_keys=ON;
       CREATE TABLE valid(k PRIMARY KEY);
       CREATE TABLE blocked(k REFERENCES valid(k) DEFERRABLE INITIALLY DEFERRED);
@@ -560,31 +562,31 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     receipt = Completion(reply, Charge(busy_ms=8, gpu_ms=8))
     report = NodeStatus(1, completed=tuple((grant.worker, req, receipt) for req in requests))
     with self.assertRaises(sqlite3.IntegrityError):
-      await self.bus.take("node", "old", report)
-    self.assertEqual(self.bus.service["team"], 8)
-    self.assertEqual(self.bus.get_run("s")["cmds"], 1)
-    self.assertEqual(await self.bus.wait_for_reply(requests[0], 0), reply)
-    self.assertIsNone(await self.bus.wait_for_reply(requests[1], 0))
-    self.assertIsNotNone(self.bus.inbox.get(requests[1]).owner)
-    self.bus.sql("DROP TRIGGER delay_failure")
-    await self.bus.take("node", "old", report)
-    self.assertEqual(self.bus.service["team"], 16)
-    self.assertEqual(self.bus.get_run("s")["cmds"], 2)
-    self.assertEqual(await self.bus.wait_for_reply(requests[1], 0), reply)
+      await self.controller.take("node", "old", report)
+    self.assertEqual(self.controller.service["team"], 8)
+    self.assertEqual(self.controller.get_run("s")["cmds"], 1)
+    self.assertEqual(await self.controller.wait_for_reply(requests[0], 0), reply)
+    self.assertIsNone(await self.controller.wait_for_reply(requests[1], 0))
+    self.assertIsNotNone(self.controller.queue.get(requests[1]).owner)
+    self.controller.db.sql("DROP TRIGGER delay_failure")
+    await self.controller.take("node", "old", report)
+    self.assertEqual(self.controller.service["team"], 16)
+    self.assertEqual(self.controller.get_run("s")["cmds"], 2)
+    self.assertEqual(await self.controller.wait_for_reply(requests[1], 0), reply)
 
   async def test_fence_and_trainer_cleanup_rollback_together(self):
-    self.bus.create_run(Run("r", "tiny", 8))
-    req = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
-    [grant] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    self.bus.db.execute("""CREATE TRIGGER fail_release BEFORE DELETE ON commands
+    self.controller.create_run(Run("r", "tiny", 8))
+    req = self.controller.submit_command("r", Op.OPTIM_STEP, b"{}")
+    [grant] = (await self.controller.take("east", "boot", NodeStatus(1))).grants
+    self.controller.db.execute("""CREATE TRIGGER fail_release BEFORE DELETE ON commands
       BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
     with self.assertRaises(sqlite3.IntegrityError):
-      self.bus.expire_node("east", "boot")
-    self.assertIn("east", self.bus.nodes)
-    self.assertEqual(dict(self.bus.sql("SELECT id,boot FROM live_nodes")), {"east": "boot"})
-    self.assertFalse(self.bus.one("SELECT 1 FROM fenced"))
-    self.assertIsNone(self.bus.inbox.read_reply(req, False, 1))
-    self.assertEqual(self.bus.inbox.get(req).owner, (grant.worker, "east", "boot"))
-    self.bus.db.execute("DROP TRIGGER fail_release")
-    self.bus.expire_node("east", "boot")
-    self.assertFalse((await self.bus.wait_for_reply(req, 0)).ok)
+      self.controller.expire_node("east", "boot")
+    self.assertIn("east", self.controller.nodes)
+    self.assertEqual(dict(self.controller.db.sql("SELECT id,boot FROM live_nodes")), {"east": "boot"})
+    self.assertFalse(self.controller.db.one("SELECT 1 FROM fenced"))
+    self.assertIsNone(self.controller.queue.read_reply(req, False, 1))
+    self.assertEqual(self.controller.queue.get(req).owner, (grant.worker, "east", "boot"))
+    self.controller.db.execute("DROP TRIGGER fail_release")
+    self.controller.expire_node("east", "boot")
+    self.assertFalse((await self.controller.wait_for_reply(req, 0)).ok)

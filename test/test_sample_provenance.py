@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, patch
 import numpy as np
 
 from tinyrl import wire
+from tinyrl.control.controller import Controller
 from tinyrl.control.db import DB
-from tinyrl.control.ledger import Ledger
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Cmd, Completion, Op, Role, Run
@@ -45,9 +45,9 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       self.assertEqual([wire.unpack_stability(raw)[0].item() for raw in records.values()], [1, 2, 3])
 
   async def test_late_attempt_cannot_publish_its_tokens_as_training_inputs(self):
-    ledger = Ledger(":memory:")
-    self.addAsyncCleanup(ledger.aclose)
-    ledger.create_run(Run("sample", "base", 8, role=Role.SAMPLER))
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    controller.create_run(Run("sample", "base", 8, role=Role.SAMPLER))
     job = {
       "prompt": [0],
       "prompt_logprobs_last_n": None,
@@ -56,27 +56,27 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       "topk_sample": 0,
       "record_stability_info": True,
     }
-    rid = ledger.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
-    cmd = ledger.inbox.work(next(ledger.inbox.ready_heads()))
+    rid = controller.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
+    cmd = controller.queue.work(next(controller.queue.ready_heads()))
     worker = Sampler("base", True, engine=AsyncMock())
     worker.running = AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
     previous, current = ("w1", "a", "b1"), ("w2", "b", "b2")
 
-    ledger.claim(ledger.inbox.get(rid), previous, ())
+    controller.claim(controller.queue.get(rid), previous, ())
     early = await worker.execute(cmd)
-    ledger.inbox.reclaim(*previous[1:])
-    retried = ledger.claim(ledger.inbox.get(rid), current, ())
+    controller.queue.reclaim(*previous[1:])
+    retried = controller.claim(controller.queue.get(rid), current, ())
     winner = await worker.execute(cmd)
-    self.assertTrue(ledger.settle(rid, current, Completion(winner, attempt=retried.attempt)))
-    self.assertFalse(ledger.settle(rid, previous, Completion(early)))
+    self.assertTrue(controller.complete_command(rid, current, Completion(winner, attempt=retried.attempt)))
+    self.assertFalse(controller.complete_command(rid, previous, Completion(early)))
 
-    reply = await ledger.wait_for_reply(rid, 0)
+    reply = await controller.wait_for_reply(rid, 0)
     returned = pb.SampleResponse.FromString(reply.body).sequences[0].tokens
     self.assertIsNone(reply.stability)
     self.assertEqual(np.frombuffer(returned, np.int32).tolist(), [2])
     sid = f"{rid}:0"
-    ledger.create_run(Run("train", "base", 8))
-    req = ledger.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ids, _ = wire.unpack_stability(ledger.inbox.work(ledger.inbox.get(req)).stability[sid])
+    controller.create_run(Run("train", "base", 8))
+    req = controller.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
+    ids, _ = wire.unpack_stability(controller.queue.work(controller.queue.get(req)).stability[sid])
     self.assertEqual(ids.tolist(), [[2]])

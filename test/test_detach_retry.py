@@ -3,8 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tinyrl.control.ledger import Ledger
-from tinyrl.node import NodeDaemon, WorkerHandle
+from tinyrl.control.controller import Controller
+from tinyrl.node import NodeDaemon, Worker
 from tinyrl.types import DetachRun, NodePlan, Release, Residency, Run, WorkerSpec
 
 
@@ -30,7 +30,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.node.swept = float("inf")
     self.addAsyncCleanup(self.node.close)
     self.model = SimpleNamespace(call=AsyncMock(), close=AsyncMock())
-    self.worker = self.node.workers["w"] = WorkerHandle("w", WorkerSpec(lora=True), self.model)
+    self.worker = self.node.workers["w"] = Worker("w", WorkerSpec(lora=True), self.model)
     self.worker.loaded = {r: Residency(revision=f"{r}/1") for r in ("a", "b")}
 
   async def test_stop_saves_other_runs_and_retries_only_the_failed_snapshot(self):
@@ -65,13 +65,13 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.model.close.assert_awaited_once()
 
   async def test_lost_acknowledgement_replays_the_same_snapshot_before_dropping_its_source(self):
-    ledger = Ledger(":memory:")
-    self.addAsyncCleanup(ledger.aclose)
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
     del self.worker.loaded["b"]
-    ledger.create_run(Run("a", "base", 4))
+    controller.create_run(Run("a", "base", 4))
     owner = "w", self.node.id, self.node.boot_id
-    with ledger.db:
-      ledger.sql(
+    with controller.db:
+      controller.db.sql(
         "UPDATE training_runs SET status='live',owner_wid=?,owner_node=?,owner_boot=?,revision='a/1' WHERE id='a'",
         owner,
       )
@@ -79,7 +79,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     reports = []
 
     async def take(node, boot, state, wait_ms):
-      plan = await ledger.take(node, boot, state, wait_ms)
+      plan = await controller.take(node, boot, state, wait_ms)
       reports.append(offers(state))
       if len(reports) == 1:
         raise ConnectionResetError("reply lost after commit")
@@ -89,7 +89,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.node.apply(NodePlan(release={"w": DetachRun("a")}))
     await self.worker.tasks[None]
     self.assertFalse(await self.node.step_once())
-    self.assertEqual((ledger.record("a").status, ledger.record("a").snapshot), ("saved", "snapshot-a"))
+    self.assertEqual((controller.record("a").status, controller.record("a").snapshot), ("saved", "snapshot-a"))
     self.assertIn("a", self.worker.loaded)
     self.assertTrue(await self.node.step_once())
     await self.worker.tasks[None]
@@ -134,24 +134,24 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     from tinyrl.types import Op
 
     folder = self.enterContext(tempfile.TemporaryDirectory())
-    ledger = Ledger(":memory:")
-    self.addAsyncCleanup(ledger.aclose)
-    node = TestNode(ledger, store=Store(folder), node="physical", gpus=1)
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    node = TestNode(controller, store=Store(folder), node="physical", gpus=1)
     self.addAsyncCleanup(node.aclose)
     run = Run("run", "tiny", 4)
-    revision = ledger.submit_command(run, Op.CREATE_MODEL, {})
+    revision = controller.submit_command(run, Op.CREATE_MODEL, {})
     worker = await node.drain(run.id)
     self.assertEqual(worker.loaded[run.id].revision, revision)
 
     read = wire.parse(proto_body(run.id))
     read.forward_only = True
-    req = ledger.submit_command(run.id, Op.FORWARD_BACKWARD, read.SerializeToString())
-    ledger.claim(ledger.inbox.head(run.id), (worker.id, node.id, node.boot_id), (0,))
+    req = controller.submit_command(run.id, Op.FORWARD_BACKWARD, read.SerializeToString())
+    controller.claim(controller.queue.head(run.id), (worker.id, node.id, node.boot_id), (0,))
     node.apply(NodePlan(release={worker.id: DetachRun(run.id)}))
     await worker.tasks[None]
     image = worker.loaded[run.id].snapshot
     await node.drain(run.id)
-    self.assertTrue((await ledger.wait_for_reply(req, 0)).ok)
+    self.assertTrue((await controller.wait_for_reply(req, 0)).ok)
     self.assertEqual(worker.loaded[run.id], Residency(False, revision, image))
 
     node.apply(NodePlan(release={worker.id: DetachRun(run.id)}))
@@ -159,7 +159,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     await node.tick()
     await worker.tasks[None]
     self.assertNotIn(run.id, worker.loaded)
-    self.assertEqual((ledger.record(run.id).status, ledger.record(run.id).snapshot), ("saved", image))
+    self.assertEqual((controller.record(run.id).status, controller.record(run.id).snapshot), ("saved", image))
 
   async def test_permanent_save_error_never_publishes_a_snapshot_during_forced_drain(self):
     self.model.call.side_effect = OSError("storage unavailable")

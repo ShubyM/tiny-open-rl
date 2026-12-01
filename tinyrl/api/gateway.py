@@ -18,9 +18,11 @@ from pydantic import BaseModel
 
 from tinyrl import wire
 from tinyrl.api.resources import check_ttl, install_resources
-from tinyrl.control import estimator, scheduler
-from tinyrl.control.ledger import COUNTERS, TICK_MS, Ledger
+from tinyrl.control import estimator
+from tinyrl.control.controller import TICK_MS, Controller
+from tinyrl.control.db import COUNTERS
 from tinyrl.control.samples import QueueFullError, RequestGoneError
+from tinyrl.control.scheduler import SchedulerState
 from tinyrl.helpers import getenv
 from tinyrl.types import DisplacedError, FencedError, NodeStatus, Op, Role, Run, parse_uri
 
@@ -87,14 +89,14 @@ def required(value, detail):
   return value
 
 
-def install_methods(api: FastAPI, ledger: Ledger):
+def install_methods(api: FastAPI, controller: Controller):
 
   def require_run(run_id):
-    return required(ledger.model(run_id) if run_id else None, f"no model {run_id}")
+    return required(controller.model(run_id) if run_id else None, f"no model {run_id}")
 
   def submit(run, op, body, seq_id=None, cost=1, **options):
     run_id = run.id if isinstance(run, Run) else run
-    if (req_id := ledger.submit_command(run, op, body, seq_id, cost, **options)) is None:
+    if (req_id := controller.submit_command(run, op, body, seq_id, cost, **options)) is None:
       raise HTTPException(404, f"no model {run_id}")
     return {"request_id": req_id, "model_id": run_id}
 
@@ -103,14 +105,14 @@ def install_methods(api: FastAPI, ledger: Ledger):
   ) -> Run:
     path = model_path or None
     train_run_id = parse_uri(path)[0] if path else None
-    source = producer or (ledger.model(train_run_id) if train_run_id else None)
+    source = producer or (controller.model(train_run_id) if train_run_id else None)
     base = (source.base if source else None) or base_model
     lora = source.rank > 0 if source else not path
-    if path and not producer and (checkpoint := ledger.catalog.get_checkpoint(path)):
+    if path and not producer and (checkpoint := controller.db.get_checkpoint(path)):
       base, lora = checkpoint.sampling_model(base, lora)
     if not base:
       raise ValueError("could not resolve base_model" if path else "base_model required when model_path is None")
-    session_meta = ledger.catalog.session_metadata(session_id) if session_id else {}
+    session_meta = controller.db.session_metadata(session_id) if session_id else {}
     account = str((source.account if source else "") or session_meta.get("openrl.account") or "")
     gpus = await asyncio.to_thread(estimator.gpus, base, "vllm")
     return Run(
@@ -130,7 +132,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
     session = req.session_id or ""
     if "/" in session:
       raise ValueError("session_id must not contain '/'")
-    meta = ledger.catalog.session_metadata(session) | (req.user_metadata or {})
+    meta = controller.db.session_metadata(session) | (req.user_metadata or {})
     if rank is None:
       rank = 0 if meta.get("openrl.fine_tuning_type") == "full" else int(lora.get("rank", 16))
     width = meta.get("openrl.gpus")
@@ -144,12 +146,12 @@ def install_methods(api: FastAPI, ledger: Ledger):
 
   @api.post("/api/v1/create_custom_loss")
   async def create_custom_loss(req: dict[str, Any] = Body()):
-    req_id, _ = ledger.create_custom_loss(req["session_id"], int(req["custom_loss_seq_id"]), req)
+    req_id, _ = controller.create_custom_loss(req["session_id"], int(req["custom_loss_seq_id"]), req)
     return {"request_id": req_id}
 
   @api.post("/api/v1/session_heartbeat")
   async def session_heartbeat(session_id: str = Body(embed=True)):
-    ledger.catalog.heartbeat_session(session_id)
+    controller.db.heartbeat_session(session_id)
     return {"type": "session_heartbeat"}
 
   @api.post("/api/v1/create_model")
@@ -180,7 +182,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
     loss_uri = None
     if req.loss_fn == "custom":
       loss_id = wire.loss_config(req).get("loss_id")
-      if not isinstance(loss_id, str) or (spec := ledger.get_custom_loss(loss_id)) is None:
+      if not isinstance(loss_id, str) or (spec := controller.get_custom_loss(loss_id)) is None:
         raise ValueError(f"unknown custom loss_id {loss_id!r}")
       rec = require_run(req.model_id)
       if rec.session and spec.get("session_id") and spec["session_id"] != rec.session:
@@ -195,7 +197,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
     return submit(model_id, Op.OPTIM_STEP, {"adam_params": adam_params}, seq_id)
 
   async def save_weights(op: Op, kind: str, req: SaveReq):
-    if op == Op.SAVE_WEIGHTS_FOR_SAMPLER and (existing := ledger.seen_request(req.model_id, req.seq_id)):
+    if op == Op.SAVE_WEIGHTS_FOR_SAMPLER and (existing := controller.seen_request(req.model_id, req.seq_id)):
       return {"request_id": existing, "model_id": req.model_id}
     owned = op == Op.SAVE_WEIGHTS_FOR_SAMPLER and (req.path is None or req.sampling_session_seq_id is not None)
     step = req.sampling_session_seq_id if req.sampling_session_seq_id is not None else req.seq_id
@@ -223,11 +225,11 @@ def install_methods(api: FastAPI, ledger: Ledger):
       if not req.session_id or req.model_seq_id is None:
         raise ValueError("load_weights requires model_id or session_id and model_seq_id")
       model_id, seq_id = f"{req.session_id}:train:{req.model_seq_id}", -1
-      if existing := ledger.seen_request(model_id, seq_id):
+      if existing := controller.seen_request(model_id, seq_id):
         return {"request_id": existing, "model_id": model_id}
-      if (ckpt := ledger.catalog.get_checkpoint(req.path)) is None:
+      if (ckpt := controller.db.get_checkpoint(req.path)) is None:
         raise LookupError(f"no checkpoint at {req.path}")
-      base, rank, lora = ledger.catalog.definition(ckpt)
+      base, rank, lora = controller.db.definition(ckpt)
       base = req.base_model or base
       if not base or rank is None:
         raise ValueError(f"checkpoint {req.path} does not identify its base model and rank")
@@ -237,7 +239,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
 
   @api.post("/api/v1/weights_info")
   async def weights_info(tinker_path: str = Body(embed=True)):
-    meta = ckpt.meta if (ckpt := ledger.catalog.get_checkpoint(tinker_path)) else {}
+    meta = ckpt.meta if (ckpt := controller.db.get_checkpoint(tinker_path)) else {}
     if "base" not in meta:
       raise HTTPException(404, f"no checkpoint {tinker_path} that names its base model")
     rank = int(meta.get("rank") or 0)
@@ -252,13 +254,13 @@ def install_methods(api: FastAPI, ledger: Ledger):
 
   @api.post("/api/v1/retrieve_future")
   async def retrieve_future(request_id: str = Body(embed=True)):
-    if (reply := await ledger.wait_for_reply(request_id, WAIT)) is None:
-      return {"type": "try_again", "request_id": request_id, "queue_state": ledger.queue_state(request_id)}
+    if (reply := await controller.wait_for_reply(request_id, WAIT)) is None:
+      return {"type": "try_again", "request_id": request_id, "queue_state": controller.queue_state(request_id)}
     return Response(reply.body, media_type=reply.content_type)
 
   @api.post("/api/v1/cancel_future")
   async def cancel_future(request_id: str = Body(embed=True)):
-    ledger.cancel_request(request_id)
+    controller.cancel_request(request_id)
     return {"status": "ok"}
 
   @api.post("/api/v1/retrieve_futures")
@@ -267,7 +269,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
     if not (sid := target.get("sampling_session_id")):
       raise ValueError("target.sampling_session_id is required")
     timeout = WAIT if req.get("timeout") is None else float(req["timeout"])
-    items, cursor = await ledger.retrieve_futures(
+    items, cursor = await controller.retrieve_futures(
       sid,
       int(target.get("cloned_sampler_id") or 0),
       int(req.get("prev_cursor") or 0),
@@ -279,16 +281,19 @@ def install_methods(api: FastAPI, ledger: Ledger):
   @api.post("/api/v1/create_sampling_session")
   async def create_sampling_session(req: SamplingReq):
     sampler_id = req.sampling_session_id
-    if not (sampler_id and ledger.model(sampler_id)):
+    if not (sampler_id and controller.model(sampler_id)):
       run = await make_sampler(req.base_model, req.model_path, req.session_id or "")
-      ledger.create_run(run)
+      controller.create_run(run)
       sampler_id = run.id
     return {"type": "create_sampling_session", "sampling_session_id": sampler_id}
 
   @api.post("/api/v1/join_sampling_session")
   async def join_sampling_session(req: SamplingReq):
     require_run(req.sampling_session_id)
-    return {"type": "join_sampling_session", "client_counter": ledger.join_sampling_session(req.sampling_session_id)}
+    return {
+      "type": "join_sampling_session",
+      "client_counter": controller.join_sampling_session(req.sampling_session_id),
+    }
 
   @api.post("/api/v1/asample")
   async def asample(request: Request):
@@ -301,17 +306,17 @@ def install_methods(api: FastAPI, ledger: Ledger):
     return {"request_id": req_id, "sample_sequence_ids": [f"{req_id}:{i}" for i in range(num_samples)]}
 
 
-def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> FastAPI:
-  ledger = ledger if ledger is not None else Ledger()
+def app(controller: Controller | None = None, *, control: bool = False, store=None) -> FastAPI:
+  controller = controller if controller is not None else Controller()
 
   @contextlib.asynccontextmanager
   async def lifespan(_: FastAPI):
     async def maintain_loop():
       while True:
         try:
-          ledger.maintain()
+          controller.maintain()
         except Exception as exc:
-          print(f"ledger maintain failed: {exc!r}", file=sys.stderr, flush=True)
+          print(f"controller maintain failed: {exc!r}", file=sys.stderr, flush=True)
         await asyncio.sleep(TICK_MS / 1000)
 
     maint = asyncio.create_task(maintain_loop())
@@ -321,25 +326,25 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
       maint.cancel()
       with contextlib.suppress(asyncio.CancelledError):
         await maint
-      await resources.close()
-      await ledger.aclose()
+      await transfers.close()
+      await controller.aclose()
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
-  resources = api.state.resources = install_resources(api, ledger, store=store)
-  install_methods(api, ledger)
+  transfers = api.state.transfers = install_resources(api, controller, store=store)
+  install_methods(api, controller)
   for exc, code in ERRORS.items():
     api.add_exception_handler(exc, lambda _, err, c=code: JSONResponse({"error": f"{type(err).__name__}: {err}"}, c))
 
   @api.post("/internal/take")
   async def take(request: Request):
     node, boot, status, wait = msgspec.msgpack.decode(await request.body(), type=tuple[str, str, NodeStatus, int])
-    plan = await ledger.take(node, boot, status, wait)
+    plan = await controller.take(node, boot, status, wait)
     return Response(msgspec.msgpack.encode(plan), media_type="application/msgpack")
 
   @api.get("/api/v1/scheduling")
   async def scheduling():
-    nodes = ledger.node_status()
-    return {"nodes": {n: s.gpus for n, s in nodes.items()}, "state": ledger.state().describe(nodes)}
+    nodes = controller.node_status()
+    return {"nodes": {n: s.gpus for n, s in nodes.items()}, "state": controller.state().describe(nodes)}
 
   api.get("/api/v1/healthz")(lambda: {"status": "ok"})
   api.post("/api/v1/telemetry")(lambda: {"status": "accepted"})
@@ -356,27 +361,29 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
 
   @api.get("/api/v1/samplers/{sampler_id}")
   async def get_sampler(sampler_id: str):
-    rec = required(ledger.model(sampler_id), f"no model {sampler_id}")
+    rec = required(controller.model(sampler_id), f"no model {sampler_id}")
     return {"sampler_id": sampler_id, "base_model": rec.base, "model_path": rec.model_path}
 
   @api.get("/api/v1/runs/{run_id}")
   async def run_info(run_id: str):
     run, ps = (
-      required(ledger.get_run(run_id), f"no model {run_id}"),
-      scheduler.State(ledger, planning=True).procs_of(run_id),
+      required(controller.get_run(run_id), f"no model {run_id}"),
+      SchedulerState(controller, planning=True).procs_of(run_id),
     )
-    return {**run, "procs": ps, **({"worker": ps[0]} if ps else {}), **ledger.queued_and_in_flight(run_id)}
+    return {**run, "procs": ps, **({"worker": ps[0]} if ps else {}), **controller.queued_and_in_flight(run_id)}
 
   @api.get("/metrics")
   async def metrics():
-    nodes, state, lines = ledger.node_status(), scheduler.State(ledger, planning=True), []
+    nodes, state, lines = controller.node_status(), SchedulerState(controller, planning=True), []
     for run, item in state.runs.items():
       if ps := state.procs_of(run):
         info = item.row.counters
         for k in COUNTERS:
           lbl, v = (f"{k[:-3]}_seconds", info[k] / 1000) if k.endswith("_ms") else (k, info[k])
           lines.append(f'tinyrl_{lbl}_total{{worker="{ps[0]}",run="{run}"}} {v}')
-    lines += [f'tinyrl_account_service_total{{account="{a}"}} {float(v)}' for a, v in sorted(ledger.service.items())]
+    lines += [
+      f'tinyrl_account_service_total{{account="{a}"}} {float(v)}' for a, v in sorted(controller.service.items())
+    ]
     lines += [f'tinyrl_node_loop_lag_seconds{{node="{n}"}} {s.lag}' for n, s in nodes.items()]
     return PlainTextResponse("\n".join(lines) + "\n")
 

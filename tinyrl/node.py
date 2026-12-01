@@ -35,7 +35,7 @@ from tinyrl.types import (
   blocks,
   boot_epoch,
 )
-from tinyrl.workers.accounting import Wave
+from tinyrl.workers.accounting import GpuTimer
 from tinyrl.workers.process import Process
 from tinyrl.workers.sampler import Sampler
 
@@ -66,7 +66,7 @@ class SharedCall:
   users: int = 0
 
 
-class WorkerHandle:
+class Worker:
   """The process and state this node can observe directly."""
 
   def __init__(self, wid: str, spec: WorkerSpec, model=None, resident=(), bound=()):
@@ -78,7 +78,7 @@ class WorkerHandle:
     self.loaded: dict[str, Residency] = {}
     self.offering: str | None = None
     self.tasks = {}  # (request id, attempt) owns work until acknowledgement; None owns exclusive maintenance
-    self.wave, self.shared_calls, self.broken = Wave(spec.gpus), {}, False
+    self.gpu_timer, self.shared_calls, self.broken = GpuTimer(spec.gpus), {}, False
 
   @property
   def resident(self):
@@ -148,7 +148,7 @@ class WorkerHandle:
     if call is None:
       cost = Charge() if charge else None
       work = start()
-      task = asyncio.create_task(self.wave.run(work, cost) if cost else work)
+      task = asyncio.create_task(self.gpu_timer.run(work, cost) if cost else work)
       self.shared_calls[key] = call = SharedCall(task, cost)
     call.users += 1
     try:
@@ -181,7 +181,7 @@ class WorkerHandle:
         await self.share((path, name), lambda: self.model.load((path, name)), charge)
       except Exception as exc:
         return Reply.error(exc)
-    return await self.model.execute(cmd, name, wave=self.wave, charge=charge)
+    return await self.model.execute(cmd, name, gpu_timer=self.gpu_timer, charge=charge)
 
   async def execute(self, cmd: Cmd, gpus: tuple[int, ...], node, folder=None):
     charge = Charge()
@@ -193,7 +193,7 @@ class WorkerHandle:
         else:
           if self.offering == cmd.run:
             self.offering = None  # An outstanding trainer claim takes precedence over the handoff.
-          done = await self.wave.run(self.model.call("execute", cmd), charge)
+          done = await self.gpu_timer.run(self.model.call("execute", cmd), charge)
           if state := done.residency:
             self.loaded[cmd.run] = state
           else:
@@ -326,7 +326,7 @@ class NodeDaemon:
       if not work:
         continue
       if not (w := self.workers.get(wid)):
-        w = self.workers[wid] = WorkerHandle(wid, spec, bound=() if spec.movable else block)
+        w = self.workers[wid] = Worker(wid, spec, bound=() if spec.movable else block)
       if w.spec != spec or (w.block or w.bound or block) != block or None in w.tasks or w.broken or w.exited():
         continue
       w.block = block

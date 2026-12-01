@@ -2,7 +2,7 @@
 
 ## Deployment topology
 
-One `gateway` StatefulSet pod hosts the Tinker HTTP API, the SQLite WAL ledger (`TINYRL_DB=/data/tinyrl.db`), and the fleet controller at `POST /internal/take`. One `node-daemon` DaemonSet pod runs per GPU node (`tinyrl-gpu=true`), holding all GPUs on that node and managing isolated trainer and vLLM sampler subprocesses.
+One `gateway` StatefulSet pod hosts the Tinker HTTP API, the SQLite database (`TINYRL_DB=/data/tinyrl.db`), and the fleet controller at `POST /internal/take`. One `node-daemon` DaemonSet pod runs per GPU node (`tinyrl-gpu=true`), holding all GPUs on that node and managing isolated trainer and vLLM sampler subprocesses.
 
 ```mermaid
 flowchart LR
@@ -34,7 +34,7 @@ flowchart LR
 
 ## Control plane & storage
 
-Each node reports its GPU inventory, staged weights, completed calls and saved trainer revisions in one `/internal/take` request. The response acknowledges received results and grants work on specific GPU blocks. A node retries unacknowledged results on its next pull. A trainer moving between hosts resumes from the snapshot accepted for its last revision. [Ledger](../tinyrl/control/ledger.py)
+Each node reports its GPU inventory, staged weights, completed calls and saved trainer revisions in one `/internal/take` request. The response acknowledges received results and grants work on specific GPU blocks. A node retries unacknowledged results on its next pull. A trainer moving between hosts resumes from the snapshot accepted for its last revision. [Controller](../tinyrl/control/controller.py)
 
 External adapter uploads use a private `.tinyrl-uploads` directory beside `TINYRL_DB`. The gateway volume must have room for unfinished uploads. Clients can resume an unexpired upload after a gateway restart. [Upload routes](../tinyrl/api/resources.py)
 

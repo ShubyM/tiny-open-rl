@@ -27,7 +27,7 @@ from unittest import mock
 import torch
 
 from test.execution import InlineProcess, TestNode
-from test.helpers import BusTest, FakeEngine, new_id, serve_control, tiny
+from test.helpers import ControllerTest, FakeEngine, new_id, serve_control, tiny
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
@@ -49,7 +49,7 @@ if (
 
 
 class CuttableBus:
-  """Wraps a Ledger/ControlClient so chaos can sever a node from the control plane immediately."""
+  """Wraps a Controller/ControlClient so chaos can sever a node from the control plane immediately."""
 
   def __init__(self, inner):
     self.inner = inner
@@ -150,10 +150,10 @@ class StressNode(TestNode):
     return process
 
 
-class Stress(BusTest):
+class Stress(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()
-    self.runner, self.url = await serve_control(self.bus, host="127.0.0.1", port=0)
+    self.runner, self.url = await serve_control(self.controller, host="127.0.0.1", port=0)
     self.rng = random.Random(SEED)
     self.bucket = f"file://{tempfile.mkdtemp()}"
     self.nodes: dict[str, StressNode] = {}
@@ -203,8 +203,8 @@ class Stress(BusTest):
         await asyncio.sleep(0.02)
     self.loops.pop(name).cancel()
     await node.close()
-    if n := self.bus.nodes.get(name):
-      self.bus.expire_node(name, n.boot_id)
+    if n := self.controller.nodes.get(name):
+      self.controller.expire_node(name, n.boot_id)
     await node.control.aclose()
 
   async def cut_node(self, name: str) -> None:
@@ -222,7 +222,7 @@ class Stress(BusTest):
   def start_scheduler(self) -> None:
     async def loop():
       while True:
-        self.bus.maintain()
+        self.controller.maintain()
         await asyncio.sleep(0.01)
 
     self.loops["scheduler"] = asyncio.create_task(loop())
@@ -271,17 +271,17 @@ class Stress(BusTest):
 
   async def calls(self, run: str, cmds: list[tuple[Op, bytes]], cost: int = 100) -> list:
     """Submit every command in order, then wait for all the replies, like a client that pipelines futures."""
-    requests = [self.bus.submit_command(run, op, body, cost=cost) for op, body in cmds]
+    requests = [self.controller.submit_command(run, op, body, cost=cost) for op, body in cmds]
     return await asyncio.gather(*(self.reply(run, op, request) for (op, _), request in zip(cmds, requests)))
 
   async def reply(self, run: str, op: Op, request: str | None):
     if request is None:
       self.problems.append(f"{run}: could not submit {op}")
       return None
-    reply = await self.bus.wait_for_reply(request, WAIT)
+    reply = await self.controller.wait_for_reply(request, WAIT)
     if reply is None:
       await self.dump(run, request)
-      late = await self.bus.wait_for_reply(request, 2 * WAIT)  # slow, or stuck for good?
+      late = await self.controller.wait_for_reply(request, 2 * WAIT)  # slow, or stuck for good?
       self.problems.append(
         f"{run}: {op} {request} had no reply in {WAIT:.0f} s, and {'one' if late else 'none'} after {3 * WAIT:.0f} s"
       )
@@ -290,18 +290,18 @@ class Stress(BusTest):
 
   async def dump(self, run: str, request: str) -> None:
     """Where a command that got no reply is stuck."""
-    row = self.bus.get_run(run) or {}
+    row = self.controller.get_run(run) or {}
     plan, out = (
-      self.bus.state().describe(self.bus.live_nodes()),
+      self.controller.state().describe(self.controller.live_nodes()),
       [f"--- {request} at {time.monotonic() - self.started:.1f}s"],
     )
     out.append(f"row {row}")
-    out.append(f"queue {self.bus.queued_and_in_flight(run)}")
+    out.append(f"queue {self.controller.queued_and_in_flight(run)}")
     out.append(
       f"home {plan.get('home', {}).get(run)} procs { {n: p['node'] for n, p in plan.get('procs', {}).items()} }"
     )
     out.append(
-      f"lag { {a: round(v) for a, v in plan.get('lag', {}).items()} } service { {a: round(v) for a, v in self.bus.service.items()} }"
+      f"lag { {a: round(v) for a, v in plan.get('lag', {}).items()} } service { {a: round(v) for a, v in self.controller.service.items()} }"
     )
     for node in self.nodes.values():
       on = {k: h.resident for k, h in node.workers.items() if h.resident}
@@ -314,7 +314,7 @@ class Stress(BusTest):
 
   async def train(self, run: str, account: str, rank: int, rng: random.Random) -> None:
     lora = LORA if rank else {}
-    self.bus.create_run(Run(run, "tiny", rank, lora=lora, account=account))
+    self.controller.create_run(Run(run, "tiny", rank, lora=lora, account=account))
     ref = Model(tiny)  # what the client was told happened
     create = json.dumps({"base_model": "tiny", "rank": rank, "lora": lora}).encode()
     saved = snapshot = None
@@ -332,7 +332,7 @@ class Stress(BusTest):
       """After any failure the client reloads its last save, as a real client must."""
       for _ in range(40):
         body = json.dumps({"uri": saved, "optimizer": True}).encode()
-        req = self.bus.submit_command(run, Op.LOAD_WEIGHTS, body, cost=100, uri=saved)
+        req = self.controller.submit_command(run, Op.LOAD_WEIGHTS, body, cost=100, uri=saved)
         reply = await self.reply(run, Op.LOAD_WEIGHTS, req)
         if reply is None:
           return False
@@ -390,7 +390,7 @@ class Stress(BusTest):
     self.finished.append(run)
 
   async def compare(self, run: str, uri: str, ref: Model) -> None:
-    version = self.bus.catalog.get_checkpoint(uri).version
+    version = self.controller.db.get_checkpoint(uri).version
     want, _ = ref.state_dict(run)
     for _ in range(100):  # the save may still be on its way from the node that made it to the bucket
       for node in list(self.nodes.values()):
@@ -414,7 +414,7 @@ class Stress(BusTest):
       self.problems.append(f"{run}: {len(wrong)} of {len(want)} tensors differ from what was acknowledged: {wrong[:3]}")
 
   async def sample(self, session: str, account: str, rng: random.Random) -> None:
-    self.bus.create_run(Run(session, "tiny", 4, role=Role.SAMPLER, account=account))
+    self.controller.create_run(Run(session, "tiny", 4, role=Role.SAMPLER, account=account))
     payload = json.dumps(JOB).encode()
     for _ in range(STEPS):
       replies = await asyncio.gather(*(self.call(session, Op.SAMPLE, payload, 50) for _ in range(rng.randrange(1, 6))))
@@ -434,7 +434,7 @@ class Stress(BusTest):
       mock.patch("tinyrl.control.scheduler.REBALANCE_MS", 1000),
     ]
     if CHAOS:  # so that a node cut off from the controller is given up on in seconds
-      patches += [mock.patch("tinyrl.control.ledger.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
+      patches += [mock.patch("tinyrl.control.controller.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
     for p in patches:
       p.start()
       self.addCleanup(p.stop)
@@ -460,33 +460,33 @@ class Stress(BusTest):
       chaos.cancel()
       await asyncio.gather(chaos, return_exceptions=True)
     elapsed, capacity = time.monotonic() - started, sum(n.gpus for n in self.nodes.values())
-    service = dict(self.bus.service)
+    service = dict(self.controller.service)
 
     # Delete everything, then nothing may be left behind.
     for run in trainers:
-      if (r := self.bus.record(run)) and r.status != "deleted":
+      if (r := self.controller.record(run)) and r.status != "deleted":
         await self.call(run, Op.DELETE_MODEL, b"{}")
     for session in samplers:
-      self.bus.delete_run(session)
+      self.controller.delete_run(session)
     try:
       async with asyncio.timeout(30):
-        while self.bus.state().procs or any(n.workers or n.busy() for n in self.nodes.values()):
+        while self.controller.state().procs or any(n.workers or n.busy() for n in self.nodes.values()):
           await asyncio.sleep(0.05)
     except TimeoutError:
       workers = {n.id: sorted(n.workers) for n in self.nodes.values()}
       self.problems.append(
-        f"did not settle after deleting every run: procs {sorted(self.bus.state().procs)} workers {workers}"
+        f"did not settle after deleting every run: procs {sorted(self.controller.state().procs)} workers {workers}"
       )
     left = {
       "queues": sorted(
-        [r.id for r in self.bus.sql("SELECT id FROM commands")]
-        + [rid for s in self.bus.inbox.sessions.values() for rid in s.calls]
+        [r.id for r in self.controller.db.sql("SELECT id FROM commands")]
+        + [rid for s in self.controller.queue.sampling_sessions.values() for rid in s.calls]
       ),
       "unexpected version pins": sorted(
-        set(self.bus.catalog.live_versions())
-        - {c.version.partition("@")[0] for c in list(self.bus.catalog.checkpoint_rows())}
+        set(self.controller.live_versions())
+        - {c.version.partition("@")[0] for c in list(self.controller.db.checkpoint_rows())}
       ),
-      "owners": [r for r in trainers if (row := self.bus.record(r)) and row.owner],
+      "owners": [r for r in trainers if (row := self.controller.record(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},
     }
     self.problems += [f"left behind {what}: {found}" for what, found in left.items() if found]
