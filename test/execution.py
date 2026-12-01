@@ -3,9 +3,8 @@
 import asyncio
 
 from test.helpers import FakeEngine, tiny
-from tinyrl.control.controller import LiveWorker
-from tinyrl.control.node_daemon import NodeDaemon
-from tinyrl.types import Role
+from tinyrl.control import scheduler
+from tinyrl.node import NodeDaemon
 from tinyrl.workers.model import Model
 from tinyrl.workers.trainer import Trainer
 
@@ -57,43 +56,40 @@ class TestNode(NodeDaemon):
     return sampler
 
   async def tick(self):
-    return await self.step_once()
+    return await self.step_once(wait_ms=0)
 
   def tasks(self) -> list[asyncio.Task]:
-    return [
-      *(tk for _, tk in self.active.values()),
-      *self.staging.values(),
-      *((self.sweep_task,) if self.sweep_task else ()),
-    ]
+    return [t for w in self.workers.values() for t in w.tasks.values() if t]
 
   async def bind(self, proc: str, *runs: str):
-    """Ensure this node is registered and optionally pin `proc` hosting `runs` onto it."""
-    if self.id not in self.control.nodes:
-      await self.tick()
-    ns = self.control.nodes[self.id]
-    for r in runs:
-      rs = self.control.runs[r]
-      spec = rs.run.spec
-      if spec.role == Role.SAMPLER:
-        for wid in [k for k, w in list(ns.workers.items()) if k != proc and w.spec == spec]:
-          ns.workers.pop(wid, None)
-      ns.workers.setdefault(proc, LiveWorker(proc, spec))
-      if spec.role == Role.TRAINER and rs.owner is None:
-        rs.owner = (proc, self.id, self.boot_id)
-    self.control.schedule()
+    """Choose readable identities on the first real grant to these test models."""
+    if not hasattr(self.control, "named_slots"):
+      self.control.named_slots = {}
+      base = scheduler.Allocator
+
+      class NamedWorkers(base):
+        def open_slot(match, node, run):
+          slot = super().open_slot(node, run)
+          slot.id = match.controller.named_slots.get(run.id, slot.id)
+          return slot
+
+        def workers_for(match, run):
+          workers, can_start = super().workers_for(run)
+          name = match.controller.named_slots.get(run.id)
+          existing = match.state.procs.get(name)
+          return [w for w in workers if not name or w.id == name], can_start and (
+            existing is None or bool(existing.observed.bound)
+          )
+
+      self.control.schedule = lambda controller, node: NamedWorkers(controller, node).plan()
+    self.control.named_slots.update(dict.fromkeys(runs, proc))
     await self.tick()
     return self.workers.get(proc)
 
-  def drop_local(self, proc: str):
-    if (ns := self.control.nodes.get(self.id)) and (w := ns.workers.get(proc)):
-      w.stopping = True
-    self.control.schedule()
-    self.notify()
-
   async def worker_for(self, run: str) -> str | None:
     await self.tick()
-    ws = self.control.workers_of(run)
-    return ws[0] if ws else None
+    ps = self.control.state().procs_of(run)
+    return ps[0] if ps else None
 
   async def drain(self, run: str):
     async with asyncio.timeout(15):
@@ -103,8 +99,8 @@ class TestNode(NodeDaemon):
         if not q.get("queued") and not q.get("in_flight") and not self.busy():
           break
         await asyncio.sleep(0.002)
-    ws = self.control.workers_of(run)
-    return self.workers.get(ws[0]) if ws else None
+    ps = self.control.state().procs_of(run)
+    return self.workers.get(ps[0]) if ps else None
 
   async def aclose(self):
     await self.close()

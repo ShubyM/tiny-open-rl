@@ -14,13 +14,13 @@ import time
 import torch
 import torch.distributed as dist
 
-from tinyrl.api import wire
-from tinyrl.storage.store import Store, nbytes
-from tinyrl.trace import span
-from tinyrl.types import Checkpoint, Cmd, Effect, Op, Reply, Run
-from tinyrl.workers.model import GradientRecoveryError, Model
+from tinyrl import wire
+from tinyrl.helpers import span
+from tinyrl.storage.store import Store
+from tinyrl.types import Checkpoint, Cmd, Completion, Op, Reply, Run
+from tinyrl.workers.model import CheckpointWriteError, GradientRecoveryError, Model
 
-RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError)
+RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError, CheckpointWriteError)
 
 
 def ok(body: dict) -> Reply:
@@ -52,61 +52,58 @@ class Trainer:
         os._exit(1)
       raise
 
+  def checkpoint(self, run, version, sampler=False):
+    with self.store.writing(version) as (folder, ref):
+      size, meta = self.call_model("write_checkpoint", run, folder, sampler)
+    return ref, size, meta
+
   def save(self, run: str, uri: str, sampler: bool = False, ttl_seconds=None, owned=False, version=None) -> Checkpoint:
-    tensors, meta = self.call_model("sampler_weights" if sampler else "training_state", run)
-    ver, size, now = self.store.put(tensors, meta, version=version), sum(map(nbytes, tensors.values())), time.time()
-    info = Checkpoint.model_info(meta)
+    ver, size, meta = self.checkpoint(run, version, sampler)
+    now = time.time()
+    info = {key: meta[key] for key in ("base", "rank", "lora", "flags") if key in meta}
     return Checkpoint(uri, ver, size, now, now + ttl_seconds if ttl_seconds else None, bool(owned), info)
 
-  def load_run(self, run: str, version: str | None, optimizer: bool, gradients: bool) -> None:
-    self.call_model("restore_run", run, *self.store.get(version), optimizer, gradients)
-
-  def read_stability(self, slices: dict | None) -> dict[str, bytes] | None:
-    if not slices:
-      return None
-    blobs = {ref: self.store.get_blob(ref) for ref in {r for r, _, _ in slices.values()}}
-    return {sid: blobs[ref][off : off + ln] for sid, (ref, off, ln) in slices.items()}
+  def load_run(self, run: Run | str, version: str | None, optimizer: bool, gradients: bool) -> None:
+    self.call_model("restore_checkpoint", run, self.store.weight_files(version), optimizer, gradients)
 
   @span("trainer.execute")
-  def execute(
-    self, cmd: Cmd, run: Run | None = None, snapshot: str | None = None, version: str | None = None
-  ) -> tuple[Reply, Effect]:
-    reply, checkpoint, created, revision = None, None, False, None
+  def execute(self, cmd: Cmd) -> Completion:
+    run, snapshot = cmd.model, cmd.snapshot
+    reply, checkpoint = None, None
     try:
-      if cmd.op != Op.CREATE_MODEL and cmd.run not in self.model.params:
-        if cmd.op == Op.DELETE_MODEL:
-          reply = ok({"type": cmd.op, "model_id": cmd.run})
-          return reply, Effect()
-        if not snapshot and cmd.op != Op.LOAD_WEIGHTS:
+      if run and run.id != cmd.run:
+        raise ValueError(f"run {run.id} does not match command for {cmd.run}")
+      # Holding only the receipt releases a stale run's tensors before its replacement allocates weights.
+      receipt = getattr(self.model.runs.get(cmd.run), "receipt", None)
+      if snapshot and (receipt is None or receipt.snapshot != snapshot):
+        self.drop_run(cmd.run)
+      if cmd.op == Op.DELETE_MODEL and cmd.run not in self.model.runs:
+        return Completion(ok({"type": cmd.op, "model_id": cmd.run}))
+      if cmd.run not in self.model.runs and cmd.op not in (Op.CREATE_MODEL, Op.LOAD_WEIGHTS):
+        if not snapshot:
           raise KeyError(f"model {cmd.run} lost its unsaved steps when its trainer stopped; call load_state")
-        if run is None:
-          raise KeyError(f"no training run {cmd.run}")
-        self.call_model("create_run", cmd.run, run.base, run.rank, run.lora)
-        created = True
-        if snapshot and cmd.op != Op.LOAD_WEIGHTS:
-          self.load_run(cmd.run, snapshot, optimizer=True, gradients=True)
-          created = False  # recovery succeeded, even if the command that follows is rejected
+        self.load_run(run or cmd.run, snapshot, optimizer=True, gradients=True)
+        self.model.runs[cmd.run].observe(snapshot=snapshot)
 
-      revision = self.model.state_revision  # restoring the parked state itself leaves its snapshot valid
       if cmd.op == Op.FORWARD_BACKWARD:
-        req = wire.parse(cmd.body)
-        fb = (cmd.run, wire.datums(req), req.loss_fn or "cross_entropy", wire.loss_config(req), req.forward_only)
-        logprobs, metrics = self.call_model("forward_backward", *fb, self.read_stability(cmd.stability))
+        logprobs, metrics = self.call_model("forward_request", cmd, self.store.root, self.store.cache_root)
         reply = Reply(True, wire.PROTO, wire.output(logprobs, metrics))
       else:
         args = json.loads(cmd.body)
         match cmd.op:
           case Op.CREATE_MODEL:
-            self.call_model("create_run", cmd.run, args["base_model"], args["rank"], args["lora"])
+            if run is None:  # Direct callers using the original command payload.
+              run = Run(cmd.run, args["base_model"], args["rank"], lora=args["lora"])
+            self.call_model("create_run", cmd.run, run.base, run.rank, run.lora)
           case Op.OPTIM_STEP:
             reply = ok({"type": cmd.op, "metrics": self.call_model("optim_step", cmd.run, args["adam_params"])})
-          case Op.SAVE_WEIGHTS | Op.SAVE_WEIGHTS_FOR_SAMPLER:
-            sampler = cmd.op == Op.SAVE_WEIGHTS_FOR_SAMPLER
+          case Op.SAVE_WEIGHTS | Op.SAVE_WEIGHTS_FOR_SAMPLER | Op.SAVE_WEIGHTS_EXTERNAL:
+            sampler = cmd.op != Op.SAVE_WEIGHTS
             checkpoint = self.save(
-              cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), version
+              cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), cmd.version
             )
           case Op.LOAD_WEIGHTS:
-            self.load_run(cmd.run, version, optimizer=args["optimizer"], gradients=False)
+            self.load_run(run or cmd.run, cmd.version, optimizer=args["optimizer"], gradients=False)
           case Op.DELETE_MODEL:
             self.drop_run(cmd.run)
           case _:
@@ -117,33 +114,33 @@ class Trainer:
             body["sampling_session_id"] = args["sampling_session_id"]
           reply = ok(body)
     except Exception as e:
-      if created:  # a failed restore must not leave a fresh model serving requests as recovered state
-        self.drop_run(cmd.run)
       reply = Reply.error(e)
-    loaded = cmd.run in self.model.params
-    mutated = loaded and revision is not None and self.model.state_revision != revision
-    return reply, Effect(loaded, mutated, loaded and cmd.op == Op.FORWARD_BACKWARD and reply.ok, checkpoint)
+    state = self.model.runs.get(cmd.run)
+    receipt = (state.receipt or state.observe(revision=cmd.request_id)) if state else None
+    return Completion(reply, residency=receipt, checkpoint=checkpoint)
 
   def save_run(self, run: str, version: str) -> str | None:
-    if run in self.model.params:
-      return self.store.put(*self.call_model("training_state", run), version=version)
+    if state := self.model.runs.get(run):
+      ref, _, _ = self.checkpoint(run, version)
+      state.observe(revision=state.receipt.revision if state.receipt else None, snapshot=ref)
+      return ref
     return None
 
   def drop_run(self, run: str) -> None:
-    if run in self.model.params:
+    if run in self.model.runs:
       self.call_model("delete_run", run)
 
   def park(self) -> None:
-    self.call_model("park_on_host")
+    self.call_model("place", "cpu")
 
   def resume(self, gpu: int | None = None) -> None:
     if gpu is not None and torch.cuda.is_available():
       torch.cuda.set_device(gpu)
-    self.call_model("resume_on_gpu")
+    self.call_model("place", "cuda")
 
 
-def main(path: str) -> None:
-  from tinyrl.control.process import die_with_parent, serve
+def main(descriptor: str) -> None:
+  from tinyrl.workers.process import die_with_parent, serve
 
   die_with_parent()  # also for torchrun ranks, whose sessions are outside their launcher's process group
   if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
@@ -156,7 +153,7 @@ def main(path: str) -> None:
       serve_follower(Model())
     else:
       trainer = Trainer()
-      serve(path, lambda method, *args: getattr(trainer, method)(*args))
+      serve(descriptor, lambda method, *args: getattr(trainer, method)(*args))
   finally:
     if dist.is_initialized():
       dist.destroy_process_group()

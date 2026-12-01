@@ -8,11 +8,26 @@ version = "0.2.0"
 description = "The Tinker training API on an embedded SQLite control plane and PyTorch."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn", "websockets", "msgspec", "protobuf>=5", "numpy", "torch", "transformers>=5", "peft>=0.15", "safetensors", "fsspec", "aiohttp", "nvtx; sys_platform != 'darwin'"]
+dependencies = [
+  "fastapi",
+  "uvicorn",
+  "msgspec",
+  "protobuf>=5",
+  "numpy",
+  "fsspec",
+  "filelock>=3.16",
+  "aiohttp",
+  "huggingface-hub",
+]
 
 [project.optional-dependencies]
+worker = ["torch", "transformers>=5", "peft>=0.15", "safetensors", "nvtx; sys_platform != 'darwin'"]
 gcs = ["gcsfs"]
-testing = ["httpx", "ruff", "tabulate"]
+testing = ["tinyrl[worker]", "httpx", "ruff", "tabulate"]
+
+[project.scripts]
+tinyrl-gateway = "tinyrl.api.gateway:main"
+tinyrl-node = "tinyrl.node:main"
 
 [tool.setuptools.packages.find]
 include = ["tinyrl*"]
@@ -21,7 +36,7 @@ include = ["tinyrl*"]
 target-version = "py311"
 line-length = 120
 indent-width = 2
-exclude = ["tinyrl/api/proto"]
+exclude = ["tinyrl/proto"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

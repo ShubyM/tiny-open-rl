@@ -2,8 +2,8 @@ import unittest
 
 import numpy as np
 
-from tinyrl.api import wire
-from tinyrl.api.proto import tinker_public_pb2 as pb
+from tinyrl import wire
+from tinyrl.proto import tinker_public_pb2 as pb
 
 
 class TestRequests(unittest.TestCase):
@@ -66,9 +66,11 @@ class TestOutputs(unittest.TestCase):
 
 
 class TestG2Wire(unittest.TestCase):
-  def test_2d_reject(self):
+  def test_custom_loss_accepts_two_input_dimensions(self):
     array_2d = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
     tensor = pb.Tensor(dense=array_2d.tobytes(), dtype=pb.DTYPE_INT64, shape=array_2d.shape)
+    np.testing.assert_array_equal(wire.loss_input(tensor), array_2d)
+    tensor.shape.append(1)
     with self.assertRaisesRegex(ValueError, "shape"):
       wire.loss_input(tensor)
 

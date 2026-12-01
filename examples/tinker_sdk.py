@@ -11,7 +11,7 @@ from tinker import types
 client = tinker.ServiceClient(
   api_key=os.getenv("TINKER_API_KEY", "tml-tinyrl"), base_url=os.getenv("BASE_URL", "http://localhost:8000")
 )
-trainer = client.create_lora_training_client(base_model=os.environ["BASE_MODEL"], rank=8, seed=0)
+trainer = client.create_lora_training_client(base_model=os.environ["BASE_MODEL"], rank=8, seed=0).result()
 print(f"model {trainer.model_id}")
 
 # learn to count: each token's target is the next one
@@ -29,14 +29,14 @@ for step in range(int(os.getenv("STEPS", "10"))):
   print(f"step {step:2d}  loss {losses[-1]:8.4f}  grad norm {optim.result().metrics['grad_norm:mean']:.4f}")
 
 state = trainer.save_state("final").result().path
-trainer.load_state_with_optimizer(state).result()
+trainer = client.create_training_client_from_state_with_optimizer(state).result()
 sampler = trainer.save_weights_for_sampler("final").result().path
 print(f"state   {state}")
 print(f"sampler {sampler}")
 
 assert losses[-1] < losses[0] * 0.7, f"the loss barely moved: {losses}"
 
-sampler_client = trainer.save_weights_and_get_sampling_client()
+sampler_client = trainer.save_weights_and_get_sampling_client().result()
 
 prompt_tokens = [1, 2, 3]
 out = sampler_client.sample(

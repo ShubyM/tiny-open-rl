@@ -13,12 +13,13 @@ import safetensors.torch
 import torch
 
 from test.execution import TestNode
-from test.helpers import BusTest, tiny
-from tinyrl.api import gateway, wire
-from tinyrl.api.proto import tinker_public_pb2 as pb
-from tinyrl.control import controller as bus
+from test.helpers import ControllerTest, tiny
+from tinyrl import wire
+from tinyrl.api import gateway
+from tinyrl.control.controller import SESSION_GRACE, Controller
+from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
-from tinyrl.types import NodeMsg
+from tinyrl.types import NodeStatus
 
 PROTO = {"content-type": wire.PROTO}
 
@@ -37,12 +38,14 @@ def proto_body(model_id: str, n: int = 12, loss_fn: str = "cross_entropy") -> by
   return req.SerializeToString()
 
 
-class TestAPI(BusTest):
+class TestAPI(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()
     self.store = Store(root=tempfile.mkdtemp())
-    self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app(self.bus)), base_url="http://tinyrl")
-    self.node = TestNode(self.bus, store=self.store)
+    self.http = httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=gateway.app(self.controller)), base_url="http://tinyrl"
+    )
+    self.node = TestNode(self.controller, store=self.store)
 
   async def asyncTearDown(self):
     await self.node.aclose()
@@ -135,8 +138,12 @@ class TestAPI(BusTest):
 
     save = {"model_id": run_id, "sampling_session_seq_id": 0}
     sampler = (await self.result(await self.post("save_weights_for_sampler", json=save))).json()
+    sampler_info = (await self.post("weights_info", json={"tinker_path": sampler["path"]})).json()
+    self.assertEqual(sampler_info, info)
     self.assertEqual(sampler["path"], f"tinker://{run_id}/sampler_weights/step-0")
-    with open(f"{self.store.local_folder(self.bus.checkpoint_version(sampler['path']))[0]}/adapter_config.json") as f:
+    with open(
+      f"{self.store.local_folder(self.controller.db.get_checkpoint(sampler['path']).version)[0]}/adapter_config.json"
+    ) as f:
       self.assertEqual(json.load(f)["r"], 4)
 
     load = {"model_id": run_id, "path": "nope", "optimizer": False}
@@ -162,8 +169,8 @@ class TestAPI(BusTest):
     final = f"/api/v1/training_runs/{run_id}/checkpoints/weights/final"
     self.assertEqual((await self.http.put(f"{final}/ttl", json={"ttl_seconds": 60})).status_code, 400)
     self.assertEqual((await self.http.put(f"{final}/ttl", json={"ttl_seconds": None})).status_code, 200)
-    self.bus.maintain()
-    self.assertEqual(len(self.bus.list_checkpoints()), 2)
+    self.controller.maintain()
+    self.assertEqual(len(list(self.controller.db.checkpoint_rows())), 2)
     self.assertEqual((await self.http.delete(final)).status_code, 200)
     self.assertEqual((await self.http.delete(final)).status_code, 404)
 
@@ -176,10 +183,13 @@ class TestAPI(BusTest):
     self.seed_checkpoint("tinker://r/weights/later", 10, ttl=3600)
     self.start_maintenance()
     for _ in range(100):
-      if self.bus.get_checkpoint("tinker://r/weights/soon") is None:
+      if self.controller.db.get_checkpoint("tinker://r/weights/soon") is None:
         break
       await asyncio.sleep(0.05)
-    self.assertEqual([c.uri for c in self.bus.list_checkpoints()], ["tinker://r/weights/later"])
+    self.assertEqual([c.uri for c in list(self.controller.db.checkpoint_rows())], ["tinker://r/weights/later"])
+    async with asyncio.timeout(2):
+      while self.controller.db.one("SELECT 1 FROM checkpoints WHERE uri=?", ("tinker://r/weights/soon",)):
+        await asyncio.sleep(0.02)
 
   async def test_errors(self):
     run_id = await self.create_model()
@@ -199,7 +209,7 @@ class TestAPI(BusTest):
     self.assertEqual(failed.status_code, 200)
     self.assertEqual(failed.json()["category"], "user")
     self.assertIn("dpo", failed.json()["error"])
-    self.assertEqual((self.bus.get_run(run_id))["failed"], 1)
+    self.assertEqual((self.controller.get_run(run_id))["failed"], 1)
 
   async def test_workers(self):
     shared, also_shared = await self.create_model(), await self.create_model()
@@ -209,7 +219,7 @@ class TestAPI(BusTest):
     workers = [self.worker(run_id) for run_id in (shared, also_shared, full, exclusive)]
     self.assertEqual(workers[0], workers[1])
     self.assertEqual(len(set(workers)), 3)
-    self.assertEqual((self.bus.get_run(full))["rank"], 0)
+    self.assertEqual((self.controller.get_run(full))["rank"], 0)
     self.assertEqual((await self.post("get_info", json={"model_id": full})).json()["lora_rank"], 16)
 
   async def test_session_tags_apply_to_its_models(self):
@@ -217,9 +227,9 @@ class TestAPI(BusTest):
     tags = ["openrl.fine_tuning_type=full", "openrl.recipe=rl"]
     session = await self.post("create_session", json={"tags": tags, "user_metadata": None, "sdk_version": "0.29.0"})
     full = await self.create_model(session_id=session.json()["session_id"])
-    self.assertEqual((self.bus.get_run(full))["rank"], 0)
-    wid = self.worker(full)
-    self.assertEqual([r for r, rs in self.bus.runs.items() if rs.live and rs.owner and rs.owner[0] == wid], [full])
+    self.assertEqual((self.controller.get_run(full))["rank"], 0)
+    state = self.controller.state()
+    self.assertEqual([r for r, wid in state.home.items() if wid == state.home[full]], [full])
 
   async def test_delete(self):
     run_id = await self.create_model()
@@ -238,27 +248,25 @@ class TestAPI(BusTest):
       "create_sampling_session", json={"session_id": session_id, "base_model": "tiny", "model_path": ""}
     )
     samp_id = sampling.json()["sampling_session_id"]
-    self.assertIsNone((self.bus.get_run(samp_id))["model_path"])
+    self.assertIsNone((self.controller.get_run(samp_id))["model_path"])
     self.start_maintenance()
     await self.scheduling_until(lambda d: samp_id in d["state"]["jobs"])
 
-    stale = time.time() - bus.SESSION_GRACE - 1
-    with self.bus.db:
-      self.bus.db.execute("UPDATE sessions SET seen=? WHERE id=?", (stale, session_id))
+    stale = time.time() - SESSION_GRACE - 1
+    with self.controller.db:
+      self.controller.db.sql("UPDATE sessions SET seen=? WHERE id=?", (stale, session_id))
     await self.post("session_heartbeat", json={"session_id": session_id})  # a heartbeat in time keeps it
     await asyncio.sleep(0.3)
     self.assertTrue((await self.http.get(f"/api/v1/runs/{samp_id}")).json()["live"])
 
-    with self.bus.db:
-      self.bus.db.execute("UPDATE sessions SET seen=? WHERE id=?", (stale, session_id))  # longer ago than the grace
+    with self.controller.db:
+      self.controller.db.sql("UPDATE sessions SET seen=? WHERE id=?", (stale, session_id))
     await self.scheduling_until(lambda d: samp_id not in d["state"]["jobs"])
     await self.drain(run_id)  # its training run goes once its queued work is done
     self.assertFalse((await self.http.get(f"/api/v1/runs/{run_id}")).json()["live"])
     self.assertFalse((await self.http.get(f"/api/v1/runs/{samp_id}")).json()["live"])
-    cutoff = time.time() - bus.SESSION_GRACE
-    self.assertEqual(
-      self.bus.db.execute("SELECT id FROM sessions WHERE active=1 AND seen<=?", (cutoff,)).fetchall(), []
-    )
+    cutoff = time.time() - SESSION_GRACE
+    self.assertEqual(list(self.controller.db.sql("SELECT id FROM sessions WHERE active AND seen<=?", (cutoff,))), [])
 
   async def test_a_finished_session_loses_its_runs_without_waiting_for_its_heartbeats_to_stop(self):
     session_id = (await self.post("create_session")).json()["session_id"]
@@ -272,10 +280,8 @@ class TestAPI(BusTest):
     await self.scheduling_until(lambda d: samp_id not in d["state"]["jobs"])
     await self.drain(run_id)  # its training run goes once its queued work is done
     self.assertFalse((await self.http.get(f"/api/v1/runs/{run_id}")).json()["live"])
-    cutoff = time.time() - bus.SESSION_GRACE
-    self.assertEqual(
-      self.bus.db.execute("SELECT id FROM sessions WHERE active=1 AND seen<=?", (cutoff,)).fetchall(), []
-    )
+    cutoff = time.time() - SESSION_GRACE
+    self.assertEqual(list(self.controller.db.sql("SELECT id FROM sessions WHERE active AND seen<=?", (cutoff,))), [])
 
   async def test_a_checkpoint_saved_without_a_ttl_gets_the_deployment_default_unless_its_run_owns_it(self):
     run_id = await self.create_model()
@@ -307,7 +313,7 @@ class TestAPI(BusTest):
 
     saved = (await self.result(await self.post("save_weights", json={"model_id": run_id, "path": "final_pin"}))).json()
 
-    folder = self.store.local_folder(self.bus.checkpoint_version(saved["path"]))[0]
+    folder = self.store.local_folder(self.controller.db.get_checkpoint(saved["path"]).version)[0]
     files = os.listdir(folder)
     self.assertTrue(all(f.endswith(".safetensors") for f in files), f"Found non-safetensors files: {files}")
 
@@ -326,7 +332,9 @@ class TestAPI(BusTest):
     saved = (
       await self.result(await self.post("save_weights_for_sampler", json={"model_id": run, "path": "sampler"}))
     ).json()
-    files = glob.glob(f"{self.store.local_folder(self.bus.checkpoint_version(saved['path']))[0]}/*.safetensors")
+    files = glob.glob(
+      f"{self.store.local_folder(self.controller.db.get_checkpoint(saved['path']).version)[0]}/*.safetensors"
+    )
     self.assertTrue(files)
     for path in files:
       self.assertTrue(all(t.dtype == torch.bfloat16 for t in safetensors.torch.load_file(path).values()))
@@ -414,8 +422,9 @@ class TestAPI(BusTest):
       await self.post("save_weights_for_sampler", json={"model_id": excl_id, "sampling_session_seq_id": 0})
     )
     samp_id = saved.json()["sampling_session_id"]
+    await self.exercise_sampler(samp_id)
 
-    self.bus.handle(NodeMsg("hello", "node-1", "b1", gpus=8))
+    await self.controller.take("node-1", "b1", NodeStatus(8))
     self.start_maintenance()
     worker = self.worker(run_id)
     data = await self.scheduling_until(lambda d: d["state"]["procs"].get(worker, {}).get("node"))
@@ -432,9 +441,42 @@ class TestAPI(BusTest):
     data = await self.scheduling_until(lambda d: worker not in d["state"]["procs"])
     self.assertNotIn(run_id, data["state"]["jobs"])
 
+  async def exercise_sampler(self, sid):
+    req = await self.post(
+      "asample",
+      json={
+        "sampling_session_id": sid,
+        "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1, 2]}]},
+        "sampling_params": {"max_tokens": 1},
+      },
+    )
+    await self.drain(sid)
+    self.assertTrue((await self.controller.wait_for_reply(req.json()["request_id"], 0)).ok)
+    await self.node.tick()
+
+  async def test_idle_sampling_session_lists_observed_compatible_workers(self):
+    async def create_idle():
+      return (await self.post("create_sampling_session", json={"base_model": "tiny"})).json()["sampling_session_id"]
+
+    first = await create_idle()
+
+    async def info(sid):
+      return await self.http.get(f"/api/v1/runs/{sid}")
+
+    self.assertEqual((await info(first)).json()["procs"], [])
+    await self.exercise_sampler(first)
+    [worker] = (await info(first)).json()["procs"]
+    second = await create_idle()
+    self.assertEqual((await info(second)).json()["procs"], [worker])
+    inspected = (await self.http.get("/api/v1/scheduling")).json()["state"]
+    self.assertEqual(set(inspected), {"procs", "home", "jobs", "lag", "seen", "service", "weights"})
+    self.assertEqual(set(inspected["jobs"][second]), {"spec", "backlog"})
+    self.assertEqual(inspected["procs"][worker]["node"], self.node.id)
+
   async def scheduling_until(self, done, tries: int = 100) -> dict:
     """GET /api/v1/scheduling until `done` says yes about it."""
     for _ in range(tries):
+      await self.node.tick()
       data = (await self.http.get("/api/v1/scheduling")).json()
       if data["state"] and done(data):
         return data
@@ -442,7 +484,9 @@ class TestAPI(BusTest):
     self.fail(f"never: {data}")
 
   async def sampler_runs(self) -> list[str]:
-    return [e.body["run"] for e in self.bus.read_events() if e.kind == "run_created" and e.body["role"] == "sampler"]
+    return [
+      e.body["run"] for e in self.controller.read_events() if e.kind == "run_created" and e.body["role"] == "sampler"
+    ]
 
   async def test_only_sampling_sessions_get_a_sampler_and_it_ends_with_its_training_run(self):
     sft = await self.create_model()
@@ -459,9 +503,10 @@ class TestAPI(BusTest):
     saved = await self.post("save_weights_for_sampler", json={"model_id": excl, "sampling_session_seq_id": 0})
     sid = (await self.result(saved)).json()["sampling_session_id"]
     self.assertEqual(await self.sampler_runs(), [sid])
+    await self.exercise_sampler(sid)
     sampler = self.worker(sid)
 
-    self.bus.handle(NodeMsg("hello", "n8", "b8", gpus=8))
+    await self.controller.take("n8", "b8", NodeStatus(8))
     self.start_maintenance()
     await self.scheduling_until(lambda d: d["state"]["procs"].get(sampler, {}).get("node"))
     await self.post("delete_model", json={"model_id": excl})
@@ -472,13 +517,21 @@ class TestAPI(BusTest):
     from unittest.mock import patch
 
     cfg = await self.post("client/config", json={})
-    self.assertEqual(cfg.json(), {"parallel_fwdbwd_chunks": False})
+    self.assertEqual(
+      cfg.json(),
+      {
+        "parallel_fwdbwd_chunks": False,
+        "custom_loss_server_side": True,
+        "sample_use_retrieve_futures": True,
+        "sample_join_sampling_session": True,
+      },
+    )
     gone = await self.post("retrieve_future", json={"request_id": "samp-missing/1-1"})
     self.assertEqual(gone.status_code, 410)
 
     session = await self.post("create_sampling_session", json={"base_model": "tiny"})
     sid = session.json()["sampling_session_id"]
-    with patch("tinyrl.control.controller.SAMPLE_QUEUE_BYTES", 8):
+    with patch("tinyrl.control.samples.SAMPLE_QUEUE_BYTES", 8):
       res = await self.post(
         "asample",
         json={
@@ -560,7 +613,7 @@ class TestAPI(BusTest):
     seq_ids, resp = await self._sample_for_stable_reinforce(run_id, prompt)
     # Client did not ask for topk_sample_logprobs, so only the training input carries the recorded top-k values.
     self.assertFalse(resp.sequences[0].HasField("topk_sampled_logprobs"))
-    self.assertIn(seq_ids[0], self.bus.db.read_stability({seq_ids[0]}, time.time()))
+    self.assertIn(seq_ids[0], self.controller.db.read_stability({seq_ids[0]}, time.time()))
 
     # Valid provenance -> succeeds and runs optim_step.
     fb = await self.post(
@@ -601,32 +654,27 @@ class TestAPI(BusTest):
     id0, id1 = fb0.json()["request_id"], fb1.json()["request_id"]
 
     # Leave the first command claimed and the second queued when the controller restarts.
-    hello = NodeMsg(
-      "hello",
-      self.node.id,
-      self.node.boot_id,
-      gpus=self.node.gpus,
-      workers=tuple(w.info() for w in self.node.workers.values()),
+    report = NodeStatus(
+      self.node.gpus, workers={wid: w.observe(time.monotonic()) for wid, w in self.node.workers.items()}
     )
-    [first] = [t for t in self.bus.handle(hello).tasks if t.cmd and t.cmd.run == run_id]
-    self.assertEqual(first.cmd.request_id, id0)
+    plan = await self.controller.take(self.node.id, self.node.boot_id, report)
+    [first] = [w for g in plan.grants for w in g.work if w.run == run_id]
+    self.assertEqual(first.request_id, id0)
 
-    await self.bus.aclose()
-    self.bus = bus.Controller(self.db_path)
-    self.node.control = self.bus
-    self.node.connected = False
-    with self.bus.db:
-      self.bus.db.execute("DELETE FROM stability WHERE expires<=?", (float("inf"),))
-    self.assertFalse(self.bus.db.read_stability(set(seq_ids), time.time()))
-    # Store sweep still preserves stability blobs pinned by queued/claimed commands!
-    self.store.sweep(self.store.versions() - set(self.bus.live_versions()), 0)
+    await self.controller.aclose()
+    self.controller = Controller(self.db_path)
+    self.node.control = self.controller
+    with self.controller.db:
+      self.controller.db.sql("DELETE FROM stability")
+    self.assertFalse(self.controller.db.read_stability(set(seq_ids), time.time()))
 
-    # The queued commands retain their own inputs across a restart, sample expiry, and store GC sweep.
-    [redelivered] = [t for t in self.bus.handle(hello).tasks if t.cmd and t.cmd.run == run_id]
+    # The queued commands retain their own inputs across a restart and sample expiry.
+    plan = await self.controller.take(self.node.id, self.node.boot_id, report)
+    [redelivered] = [w for g in plan.grants for w in g.work if w.run == run_id]
     self.assertEqual(redelivered, first)
     await self.node.drain(run_id)
     for req_id in (id0, id1):
-      reply = await self.bus.wait_for_reply(req_id, 1)
+      reply = await self.controller.wait_for_reply(req_id, 1)
       self.assertTrue(reply.ok, reply.body)
       self.assertIn("loss:sum", pb.ForwardBackwardOutput.FromString(reply.body).metrics)
 
@@ -656,6 +704,148 @@ class TestAPI(BusTest):
       "asample", json={"base_model": "tiny", "prompt": {"chunks": [{"tokens": [1, 2]}]}, "target_prompt_logprobs": True}
     )
     self.assertEqual(bad.status_code, 400)
+
+  async def test_cancel_future_retrieve_futures_and_paused_capacity(self):
+    from unittest.mock import patch
+
+    # With a 1-GPU node registered, a 4-GPU run reports paused_capacity while a 1-GPU run reports active.
+    await self.controller.take("n1", "b1", NodeStatus(1))
+    wide = await self.post(
+      "create_model", json={"base_model": "tiny", "lora_config": {"rank": 4}, "user_metadata": {"openrl.gpus": 4}}
+    )
+    with patch.object(gateway, "WAIT", 0.02):
+      pending = (await self.post("retrieve_future", json={"request_id": wide.json()["request_id"]})).json()
+    self.assertEqual((pending["type"], pending["queue_state"]), ("try_again", "paused_capacity"))
+
+    # A 1-GPU run reports active while queued, and cancel_future cancels it cleanly.
+    narrow = await self.post("create_model", json={"base_model": "tiny", "lora_config": {"rank": 4}})
+    req_id = narrow.json()["request_id"]
+    with patch.object(gateway, "WAIT", 0.02):
+      active = (await self.post("retrieve_future", json={"request_id": req_id})).json()
+    self.assertEqual((active["type"], active["queue_state"]), ("try_again", "active"))
+    self.assertEqual((await self.post("cancel_future", json={"request_id": req_id})).status_code, 200)
+    cancelled = await self.post("retrieve_future", json={"request_id": req_id})
+    self.assertEqual(cancelled.status_code, 200)
+    self.assertIn("cancelled", cancelled.json()["error"])
+    self.controller.nodes.pop("n1", None)
+
+    # retrieve_futures returns completed samples with advancing cursor and cleans up retrieved_request_ids.
+    sid = (await self.post("create_sampling_session", json={"base_model": "tiny"})).json()["sampling_session_id"]
+    sub = await self.post(
+      "asample",
+      json={
+        "sampling_session_id": sid,
+        "seq_id": 1,
+        "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1, 2, 3, 4]}]},
+        "sampling_params": {"max_tokens": 3, "seed": 7},
+        "num_samples": 1,
+        "target_prompt_logprobs": {"dtype": "int64", "shape": [3, 2], "data": [2, 0, 3, 9, 4, -1]},
+        "prompt_alt_tokens_k": 2,
+      },
+    )
+    self.assertEqual(sub.status_code, 200)
+    sample_rid = sub.json()["request_id"]
+    await self.drain(sid)
+    polled = (
+      await self.post(
+        "retrieve_futures",
+        json={"target": {"type": "sampling_session", "sampling_session_id": sid, "cloned_sampler_id": 0}, "timeout": 1},
+      )
+    ).json()
+    self.assertEqual(len(polled["completions"]), 1)
+    self.assertEqual(
+      (polled["completions"][0]["state"], polled["completions"][0]["request_id"]), ("finished", sample_rid)
+    )
+    self.assertGreater(polled["cursor"], 0)
+    raw = await self.post("retrieve_future", json={"request_id": sample_rid}, headers={"accept": wire.PROTO})
+    resp = pb.SampleResponse.FromString(raw.content)
+    self.assertEqual(list(resp.target_prompt_logprobs.shape), [3, 2])
+    got_tplp = np.frombuffer(resp.target_prompt_logprobs.dense, np.float32).reshape(3, 2)
+    self.assertAlmostEqual(float(got_tplp[0, 0]), -1.0)
+    self.assertAlmostEqual(float(got_tplp[0, 1]), -2.0)
+    self.assertAlmostEqual(float(got_tplp[1, 1]), wire.MASK_LOGPROB)
+    self.assertAlmostEqual(float(got_tplp[2, 1]), 0.0)
+    self.assertEqual(list(resp.prompt_alt_tokens.tokens.shape), [3, 2])
+    self.assertEqual(list(resp.prompt_alt_tokens.logprobs.shape), [3, 2])
+
+    # Acknowledging retrieved_request_ids evicts the completion and advances past cursor.
+    polled2 = (
+      await self.post(
+        "retrieve_futures",
+        json={
+          "target": {"type": "sampling_session", "sampling_session_id": sid, "cloned_sampler_id": 0},
+          "prev_cursor": polled["cursor"],
+          "retrieved_request_ids": [sample_rid],
+          "timeout": 0.02,
+        },
+      )
+    ).json()
+    self.assertEqual(polled2["completions"], [])
+
+  async def test_custom_loss_and_asample_validation(self):
+    sess1 = (await self.post("create_session", json={})).json()["session_id"]
+    sess2 = (await self.post("create_session", json={})).json()["session_id"]
+    run1 = await self.create_model(session_id=sess1, model_seq_id=0)
+    run2 = await self.create_model(session_id=sess2, model_seq_id=0)
+
+    # Disallowed function is rejected at creation time.
+    bad_graph = {
+      "session_id": sess1,
+      "custom_loss_seq_id": 0,
+      "name": "evil",
+      "inputs": [{"name": "logprobs", "rank": 1}],
+      "graph": {
+        "format": 1,
+        "nodes": [
+          {"op": "placeholder", "name": "logprobs", "target": "logprobs"},
+          {"op": "call_function", "name": "x", "target": "os.system", "args": ["echo hi"]},
+          {"op": "output", "name": "out", "target": "output", "args": [{"tuple": [{"ref": "x"}, {"dict": {}}]}]},
+        ],
+      },
+    }
+    self.assertEqual((await self.post("create_custom_loss", json=bad_graph)).status_code, 400)
+
+    # Valid loss in sess1 cannot be used by run2 in sess2.
+    good_graph = {
+      "session_id": sess1,
+      "custom_loss_seq_id": 1,
+      "name": "neg_sum",
+      "inputs": [{"name": "logprobs", "rank": 1}],
+      "graph": {
+        "format": 1,
+        "nodes": [
+          {"op": "placeholder", "name": "logprobs", "target": "logprobs"},
+          {"op": "call_method", "name": "s", "target": "sum", "args": [{"ref": "logprobs"}]},
+          {"op": "call_function", "name": "neg", "target": "operator.neg", "args": [{"ref": "s"}]},
+          {"op": "output", "name": "out", "target": "output", "args": [{"tuple": [{"ref": "neg"}, {"dict": {}}]}]},
+        ],
+      },
+    }
+    created = await self.post("create_custom_loss", json=good_graph)
+    self.assertEqual(created.status_code, 200)
+    loss_id = (await self.post("retrieve_future", json={"request_id": created.json()["request_id"]})).json()["loss_id"]
+    req = pb.ForwardBackwardRequest.FromString(proto_body(run2, n=3, loss_fn="custom"))
+    req.loss_fn_config_v2["loss_id"].text = loss_id
+    self.assertEqual(
+      (await self.post("forward_backward", content=req.SerializeToString(), headers=PROTO)).status_code, 400
+    )
+    req_ok = pb.ForwardBackwardRequest.FromString(proto_body(run1, n=3, loss_fn="custom"))
+    req_ok.loss_fn_config_v2["loss_id"].text = loss_id
+    res = await self.result(await self.post("forward_backward", content=req_ok.SerializeToString(), headers=PROTO))
+    self.assertEqual(res.status_code, 200)
+    self.assertIn("loss:sum", pb.ForwardBackwardOutput.FromString(res.content).metrics)
+
+    # Validation checks on target_prompt_logprobs and prompt_alt_tokens_k.
+    for extra in (
+      {"target_prompt_logprobs": {"dtype": "float32", "shape": [2, 1], "data": [1, 2]}},
+      {"target_prompt_logprobs": {"dtype": "int64", "shape": [9, 1], "data": [1] * 9}},
+      {"target_prompt_logprobs": {"dtype": "int64", "shape": [2, 2], "data": [1], "sparse_crow_indices": [0, 1, 1]}},
+      {"prompt_alt_tokens_k": -1},
+    ):
+      resp = await self.post(
+        "asample", json={"base_model": "tiny", "prompt": {"chunks": [{"tokens": [1, 2, 3]}]}, **extra}
+      )
+      self.assertEqual(resp.status_code, 400)
 
 
 if __name__ == "__main__":

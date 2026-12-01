@@ -8,9 +8,9 @@ import uuid
 
 import torch
 
-from test.helpers import BusTest, new_id
+from test.helpers import ControllerTest, new_id
 from tinyrl.storage.store import SHARD_BYTES, Store
-from tinyrl.types import Checkpoint, Done, Effect, NodeMsg, Op, Reply, Run, TaskKind
+from tinyrl.types import Checkpoint, FencedError, NodeStatus, Op, Reply, Run
 
 
 class TestStore(unittest.TestCase):
@@ -54,6 +54,56 @@ class TestStore(unittest.TestCase):
     with self.assertRaises(ValueError):
       loader.get("tinker://run-1/weights/missing")
 
+  def test_concurrent_uploaders_cannot_expose_a_partially_rewritten_bucket_file(self):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import fsspec
+
+    with tempfile.TemporaryDirectory() as root:
+      bucket, cache = f"file://{root}/bucket", f"{root}/cache"
+      first, second, reader = Store(bucket, cache), Store(bucket, cache), Store(bucket, f"{root}/reader")
+      second.fs = fsspec.filesystem("file", auto_mkdir=True, skip_instance_cache=True)
+      payload = b"complete" * 1024
+      version = first.put_blob(payload)
+      at_manifest, started, truncated, publish, finish = (threading.Event() for _ in range(5))
+      commit, copy = first.fs.pipe_file, second.fs.put_file
+
+      def hold_manifest(path, data):
+        at_manifest.set()
+        assert publish.wait(5)
+        commit(path, data)
+
+      def slow_copy(src, dst):
+        Path(dst).write_bytes(payload[:1])
+        truncated.set()
+        assert finish.wait(5)
+        copy(src, dst)
+
+      def second_uploader():
+        started.set()
+        second.upload_version(version)
+
+      with (
+        patch.object(first.fs, "pipe_file", side_effect=hold_manifest),
+        patch.object(second.fs, "put_file", side_effect=slow_copy),
+        ThreadPoolExecutor() as pool,
+      ):
+        try:
+          one = pool.submit(first.upload_version, version)
+          self.assertTrue(at_manifest.wait(5))
+          two = pool.submit(second_uploader)
+          self.assertTrue(started.wait(5))
+          truncated.wait(0.2)
+          publish.set()
+          one.result(5)
+          self.assertEqual(reader.get_blob(version), payload)
+        finally:
+          publish.set()
+          finish.set()
+        two.result(5)
+
   def test_durable_put_blob_survives_writer_cache_loss(self):
     with tempfile.TemporaryDirectory() as tmp:
       writer = Store(f"file://{tmp}/bucket", cache=f"{tmp}/writer")
@@ -73,6 +123,20 @@ class TestStore(unittest.TestCase):
     got, _ = store.get(version)
     self.assertTrue(torch.equal(got["contiguous"], want["contiguous"]), "roundtrips contiguous tensor")
     self.assertTrue(torch.equal(got["transposed"], want["transposed"]), "roundtrips non-contiguous tensor")
+
+  def test_sweeping_an_unreferenced_version_waits_for_its_physical_writer(self):
+    with tempfile.TemporaryDirectory() as root:
+      for target in (root, f"file://{root}/bucket"):
+        store = Store(target, cache=f"{root}/cache")
+        version = "a" * 32
+        with store.writing(version) as (scratch, _):
+          (scratch / "part").write_bytes(b"complete")
+          # A private handoff image may take longer to write than the sweep grace period.
+          store.sweep(store.versions(), 0)
+          self.assertTrue(scratch.is_dir())
+        self.assertEqual((store.objects / version / "part").read_bytes(), b"complete")
+        store.sweep(store.versions(), 0)
+        self.assertFalse((store.objects / version).exists())
 
   def test_shards_large_tensors(self):
     if SHARD_BYTES != 64:
@@ -136,9 +200,12 @@ class TestStore(unittest.TestCase):
       "u8": torch.arange(7, dtype=torch.uint8),
       "bool": torch.tensor([True, False, True]),
       "bf16": torch.arange(30, dtype=torch.bfloat16),
+      "u32": torch.tensor([2**32 - 1], dtype=torch.uint32),
+      "complex": torch.tensor([3 + 4j], dtype=torch.complex64),
     }
+    tensors["shared"] = tensors["u32"]
     folder = tempfile.mkdtemp()
-    Store(root=folder).write_safetensors(0, f"{folder}/mine.safetensors", tensors, {"meta": "{}"})
+    Store(root=folder).write_safetensors(f"{folder}/mine.safetensors", tensors, {"meta": "{}"})
     got = safetensors.torch.load_file(f"{folder}/mine.safetensors")
     self.assertEqual(set(got), set(tensors))
     for k, v in tensors.items():
@@ -183,6 +250,10 @@ class TestStore(unittest.TestCase):
     self.assertTrue(torch.equal(loader.get(version)[0]["w"], torch.ones(4)))
 
   def test_another_node_copies_a_save_from_the_node_that_made_it_before_it_uploads(self):
+    from unittest.mock import patch
+
+    from fsspec.implementations.http import HTTPStreamFile
+
     root = f"memory://tinyrl-test/{uuid.uuid4()}"
     saver, loader = Store(root, cache=tempfile.mkdtemp()), Store(root, cache=tempfile.mkdtemp())
     saver.start()
@@ -190,8 +261,14 @@ class TestStore(unittest.TestCase):
     saver.stopping.set()  # no uploads, so the copy can only come from the saver
     saver.uploader.join()
     meta, w = {"lora": False, "config": {"model_type": "x"}}, torch.randn(64, 64).to(torch.bfloat16)
+    meta["labels"] = "x" * (64 * 1024)  # The metadata spans several normal range blocks.
     versions = [saver.put({"w": w * step}, meta) for step in range(2)]
     self.assertFalse(saver.fs.exists(f"{saver.base}/objects"))
+    # Streaming HTTP may return a short read even when the connection is healthy.
+    read = HTTPStreamFile.read
+    with patch.object(HTTPStreamFile, "read", lambda src, n=-1: read(src, min(n, 4096))):
+      self.assertEqual(loader.read_meta(versions[0]), meta)
+    self.assertIsNone(loader.cached_folder(versions[0]))
     folder, version = loader.local_folder(versions[1])
     self.assertEqual(version, versions[1].partition("@")[0])
     for name in os.listdir(f"{saver.cache}/{version}"):
@@ -202,6 +279,57 @@ class TestStore(unittest.TestCase):
     later = Store(root, cache=tempfile.mkdtemp())
     self.assertTrue(torch.equal(later.get(versions[1])[0]["w"], w))
 
+  def test_peer_eviction_never_publishes_a_partial_checkpoint(self):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = f"file://{tmp}/bucket"
+      writer = Store(root, cache=f"{tmp}/writer")
+      reader = Store(root, cache=f"{tmp}/reader")
+      writer.start()
+      self.addCleanup(writer.close)
+      writer.peer = f"127.0.0.1:{writer.server.server_port}"
+      writer.stopping.set()
+      writer.uploader.join()
+      ref = writer.put({"w": torch.ones(8)}, {"lora": True, "config": {"r": 4}})
+      version = ref.partition("@")[0]
+      local = writer.objects / version
+      expected = {path.name: path.read_bytes() for path in local.iterdir()}
+      writer.upload_version(version)
+      # This node fetched its own version back after evicting it. Its original peer reference remains valid.
+      with patch("tinyrl.storage.store.CACHE_BYTES", 1):
+        writer.trim_cache()
+      writer.local_folder(version)
+
+      retired, release = threading.Event(), threading.Event()
+      remove = shutil.rmtree
+
+      def pause_during_removal(path, *args, **kwargs):
+        if Path(path) == local:
+          (local / "adapter_config.json").unlink()
+          retired.set()
+          if not release.wait(5):
+            raise TimeoutError("peer copy did not finish")
+        remove(path, *args, **kwargs)
+
+      with (
+        patch("tinyrl.storage.store.CACHE_BYTES", 1),
+        patch("shutil.rmtree", pause_during_removal),
+        ThreadPoolExecutor() as pool,
+      ):
+        task = pool.submit(writer.trim_cache)
+        try:
+          self.assertTrue(retired.wait(3))
+          copied = Path(reader.local_folder(ref)[0])
+          self.assertEqual({path.name: path.read_bytes() for path in copied.iterdir()}, expected)
+        finally:
+          release.set()
+          task.result(timeout=5)
+      self.assertFalse(local.with_suffix(".manifest").exists())
+
   def test_a_save_whose_node_is_gone_comes_from_the_bucket_or_fails(self):
     root = f"memory://tinyrl-test/{uuid.uuid4()}"
     saver, loader = Store(root, cache=tempfile.mkdtemp()), Store(root, cache=tempfile.mkdtemp())
@@ -211,6 +339,35 @@ class TestStore(unittest.TestCase):
       loader.get(version)
     saver.upload_pending_saves()
     self.assertTrue(torch.equal(loader.get(version)[0]["w"], torch.ones(4)))
+
+  def test_blob_read_reopens_the_bucket_when_another_process_is_evicting_its_local_copy(self):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from tinyrl.helpers import directory_lock
+
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
+      store = Store(f"file://{tmp}/bucket", cache=f"{tmp}/cache")
+      payload = b"immutable sampler scores"
+      version = store.put_blob(payload, durable=True)
+      local = Path(store.cached_folder(version))
+      checked = threading.Event()
+      exists = store.fs.exists
+
+      def check_bucket(path):
+        checked.set()
+        return exists(path)
+
+      with patch.object(store.fs, "exists", side_effect=check_bucket):
+        with directory_lock(local):
+          (local / "blob.bin").unlink()
+          result = pool.submit(store.get_blob, version)
+          result.add_done_callback(lambda _: checked.set())
+          self.assertTrue(checked.wait(3))
+          shutil.rmtree(local)
+        self.assertEqual(result.result(timeout=3), payload)
 
   def test_trim_cache_keeps_unuploaded_saves_and_evicts_oldest_uploaded(self):
     from unittest.mock import patch
@@ -226,39 +383,40 @@ class TestStore(unittest.TestCase):
     self.assertTrue(os.path.isdir(f"{store.cache}/{pending}"))
 
 
-class TestRegistry(BusTest):
+class TestRegistry(ControllerTest):
   async def test_preexisting_checkpoint_indexes_support_reads_and_expiry(self):
     # Populate the persisted checkpoint table directly, without using the writer under test.
     saved = Checkpoint("tinker://r/weights/saved", "saved", 1, time=1.0)
     other = Checkpoint("tinker://r/weights/keep", "keep", 1, time=1.0)
-    with self.bus.db:
+    with self.controller.db:
       for row in (saved, other):
-        self.bus.put_checkpoint(row)
-    self.assertEqual(self.bus.checkpoint_version(saved.uri), "saved")
-    self.assertEqual(self.bus.checkpoint_version(other.uri), "keep")
-    self.assertTrue(self.bus.set_checkpoint_ttl(saved.uri, -1))
-    self.bus.maintain()
-    self.assertIsNone(self.bus.get_checkpoint(saved.uri))
-    self.assertEqual(self.bus.get_checkpoint(other.uri), other)
+        self.controller.db.put_checkpoint(row)
+    self.assertEqual(self.controller.db.get_checkpoint(saved.uri).version, "saved")
+    self.assertEqual(self.controller.db.get_checkpoint(other.uri).version, "keep")
+    self.assertTrue(self.controller.db.set_checkpoint_ttl(saved.uri, -1))
+    self.controller.maintain()
+    self.assertIsNone(self.controller.db.get_checkpoint(saved.uri))
+    self.assertEqual(self.controller.db.get_checkpoint(other.uri), other)
 
   async def test_deletion_wins_over_concurrent_ttl_updates(self):
     run = new_id()
-    self.bus.create_run(Run(id=run, base="base", rank=8))
+    self.controller.create_run(Run(id=run, base="base", rank=8))
     uri = f"tinker://{run}/sampler_weights/session"
     self.seed_checkpoint(uri, 1, ttl=60, owned=True)
-    self.bus.submit_command(run, Op.DELETE_MODEL, b"{}")
-    [t] = [x for x in self.bus.handle(NodeMsg("hello", "n1", "b1", gpus=1)).tasks if x.kind == TaskKind.TRAIN]
+    self.controller.submit_command(run, Op.DELETE_MODEL, b"{}")
+    [a] = (await self.controller.take("n1", "b1", NodeStatus(1))).grants
+    [w] = a.work
     for _ in range(20):
-      self.bus.set_checkpoint_ttl(uri, 600)
-    self.bus.handle(NodeMsg("events", "n1", "b1", done=(Done(t.id, True, Reply(True, "application/json", b"{}")),)))
-    self.assertFalse(self.bus.set_checkpoint_ttl(uri, 600))
-    self.assertIsNone(self.bus.get_checkpoint(uri))
+      self.controller.db.set_checkpoint_ttl(uri, 600)
+    self.controller.finish("n1", "b1", a.worker, w.request_id, Reply(True, "application/json", b"{}"))
+    self.assertFalse(self.controller.db.set_checkpoint_ttl(uri, 600))
+    self.assertIsNone(self.controller.db.get_checkpoint(uri))
 
   async def test_stale_writer_cannot_replace_published_bytes_on_disk_or_in_bucket(self):
 
     def sweep(store: Store, grace: float) -> None:
       unused = store.versions()
-      unused.difference_update(self.bus.live_versions())
+      unused.difference_update(self.controller.live_versions())
       store.sweep(unused, grace)
 
     for root in (tempfile.mkdtemp(), f"file://{tempfile.mkdtemp()}"):
@@ -266,46 +424,46 @@ class TestRegistry(BusTest):
         old, new = (Store(root, cache=tempfile.mkdtemp()) for _ in range(2))
         run, b1, b2 = new_id(), uuid.uuid4().hex[:8], uuid.uuid4().hex[:8]
         uri = f"tinker://{run}/weights/final"
-        self.bus.create_run(Run(run, "base", 4))
-        self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [t1] = [x for x in self.bus.handle(NodeMsg("hello", "n1", b1, gpus=1)).tasks if x.kind == TaskKind.TRAIN]
-        abandoned = t1.version
-        self.bus.nodes["n1"].until = 0.0
-        self.bus.maintain()
+        self.controller.create_run(Run(run, "base", 4))
+        self.controller.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
+        [a1] = (await self.controller.take("n1", b1, NodeStatus(1))).grants
+        [w1] = a1.work
+        abandoned = w1.version
+        self.controller.nodes["n1"].until = 0.0
+        self.controller.maintain()
 
-        self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
-        [t2] = [x for x in self.bus.handle(NodeMsg("hello", "n2", b2, gpus=1)).tasks if x.kind == TaskKind.TRAIN]
-        version = t2.version
+        self.controller.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
+        [a2] = (await self.controller.take("n2", b2, NodeStatus(1))).grants
+        [w2] = a2.work
+        version = w2.version
         winner = new.put({"w": torch.ones(2)}, version=version)
         sweep(new, grace=0)  # protected even before the reply publishes it
         reply = Reply(True, "application/json", b"{}")
-        eff_win = Effect(loaded=True, checkpoint=Checkpoint(uri, winner, 8, 1.0))
-        self.bus.handle(NodeMsg("events", "n2", b2, done=(Done(t2.id, True, reply, effect=eff_win),)))
+        self.controller.finish("n2", b2, a2.worker, w2.request_id, reply, checkpoint=Checkpoint(uri, winner, 8, 1.0))
         new.upload_pending_saves()
         late = old.put({"w": torch.zeros(2)}, version=abandoned)
         old.upload_pending_saves()
-        eff_late = Effect(loaded=True, checkpoint=Checkpoint(uri, late, 8, 1.0))
-        res = self.bus.handle(NodeMsg("events", "n1", b1, done=(Done(t1.id, True, reply, effect=eff_late),)))
-        self.assertTrue(res.reset)
+        with self.assertRaises(FencedError):
+          self.controller.finish("n1", b1, a1.worker, w1.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
         reader = Store(root, cache=tempfile.mkdtemp())
-        published = self.bus.checkpoint_version(uri)
+        published = self.controller.db.get_checkpoint(uri).version
         self.assertEqual(published, winner)
         torch.testing.assert_close(reader.get(published)[0]["w"], torch.ones(2))
         sweep(reader, grace=600)
         self.assertEqual(reader.versions(), {abandoned, version})
         sweep(reader, grace=0)
         self.assertEqual(reader.versions(), {version})
-        self.bus.delete_checkpoint(uri)
+        self.controller.db.delete_checkpoint(uri)
         sweep(reader, grace=0)
         self.assertEqual(reader.versions(), set())
-        self.bus.expire_node("n2", b2)
+        self.controller.expire_node("n2", b2)
 
   async def test_sweep_removes_only_unregistered_staged_uploads(self):
     store = Store(f"memory://tinyrl-test/{uuid.uuid4()}", cache=tempfile.mkdtemp())
     kept, dropped = (store.put({"w": torch.ones(1)}) for _ in range(2))
     self.seed_checkpoint("tinker://r/weights/kept", 1, version=kept)
     unused = store.versions()
-    unused.difference_update(self.bus.live_versions())
+    unused.difference_update(self.controller.live_versions())
     store.sweep(unused, 0)
     self.assertTrue(os.path.isdir(f"{store.cache}/{kept}"))
     self.assertTrue(os.path.exists(f"{store.cache}/{kept}.upload"))

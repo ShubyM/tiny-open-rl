@@ -1,8 +1,16 @@
 import functools
 import os
 import shutil
-import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
+
+try:
+  import nvtx
+except ImportError:  # macOS, which has no nvtx wheels
+  nvtx = None
 
 
 @functools.cache
@@ -11,21 +19,58 @@ def getenv(key: str, default: Any = 0):
   return type(default)(os.getenv(key, default))
 
 
-def atomic_dir(folder: str, fill) -> str:
-  """Populate `folder` atomically via a sibling tempdir if it does not already exist."""
-  if not os.path.isdir(folder):
-    os.makedirs(parent := os.path.dirname(folder), exist_ok=True)
-    tmp = tempfile.mkdtemp(dir=parent)
-    try:
-      fill(tmp)
+def directory_lock(folder: Path):
+  # Immutable objects use hex identifiers. Sharing locks by prefix bounds the number of lock files.
+  folder.parent.mkdir(parents=True, exist_ok=True)
+  return FileLock(folder.parent / f".publish-{folder.name[:2]}.lock")
+
+
+@contextmanager
+def publish_directory(dest: Path, scratch: Path, mode=0o777):
+  """The completed rename is the publication point for downloaded, captured and newly written objects."""
+  scratch.mkdir(mode=mode, parents=True)
+  try:
+    yield scratch
+    scratch.rename(dest)
+  finally:
+    shutil.rmtree(scratch, ignore_errors=True)
+
+
+@contextmanager
+def cached_directory(dest: Path, fill, *, mode=0o700):
+  """Keep an immutable cache directory present while the caller opens its files."""
+  with directory_lock(dest):
+    if not dest.is_dir():
+      scratch = dest.with_name(f"{dest.name}.building")
+      shutil.rmtree(scratch, ignore_errors=True)
       try:
-        os.rename(tmp, folder)
+        with publish_directory(dest, scratch, mode):
+          fill(str(scratch))
       except OSError:
-        if not os.path.isdir(folder):
+        if not dest.is_dir():  # A publisher using the older cache protocol can win the rename.
           raise
-    finally:
-      shutil.rmtree(tmp, ignore_errors=True)
+    yield dest
+
+
+def atomic_dir(folder: str, fill, *, mode=0o700) -> str:
+  dest = Path(folder)
+  if not dest.is_dir():
+    with cached_directory(dest, fill, mode=mode):
+      pass
   return folder
+
+
+@contextmanager
+def span(name: str):
+  """NVTX range for Nsight Systems (~1 us overhead when unattached)."""
+  if nvtx is None:
+    yield
+    return
+  token = nvtx.start_range(name, domain="tinyrl")
+  try:
+    yield
+  finally:
+    nvtx.end_range(token)
 
 
 DEBUG = getenv("DEBUG")

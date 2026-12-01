@@ -29,8 +29,8 @@ def new_id() -> str:
   return str(uuid.uuid4())
 
 
-async def serve_control(ledger: Controller, host: str = "127.0.0.1", port: int = 0):
-  """Run the FastAPI gateway (including `/internal/ws`) on a TCP port for tests."""
+async def serve_control(controller: Controller, host: str = "127.0.0.1", port: int = 0):
+  """Run the FastAPI gateway (including `/internal/{method}`) on a TCP port for tests."""
   import socket
 
   import uvicorn
@@ -42,7 +42,7 @@ async def serve_control(ledger: Controller, host: str = "127.0.0.1", port: int =
   sock.bind((host, port))
   sock.listen(128)
   actual = sock.getsockname()[1]
-  server = uvicorn.Server(uvicorn.Config(gateway.app(ledger), host=host, port=actual, log_level="error"))
+  server = uvicorn.Server(uvicorn.Config(gateway.app(controller), host=host, port=actual, log_level="error"))
   task = asyncio.create_task(server.serve(sockets=[sock]))
   while not server.started:
     await asyncio.sleep(0.005)
@@ -56,24 +56,27 @@ async def serve_control(ledger: Controller, host: str = "127.0.0.1", port: int =
   return Handle(), f"http://{host}:{actual}"
 
 
-class BusTest(unittest.IsolatedAsyncioTestCase):
-  """Starts an isolated SQLite Ledger per test."""
+class ControllerTest(unittest.IsolatedAsyncioTestCase):
+  """Starts a controller with its own SQLite database for each test."""
 
   def seed_checkpoint(self, uri, size, *, ttl=None, owned=False, version=None, meta=None):
     now = time.time()
     exp = now + ttl if ttl else None
-    self.bus.put_checkpoint(Checkpoint(uri, version or uuid.uuid4().hex, size, now, exp, bool(owned), meta or {}))
+    with self.controller.db:
+      self.controller.db.put_checkpoint(
+        Checkpoint(uri, version or uuid.uuid4().hex, size, now, exp, bool(owned), meta or {})
+      )
 
   async def asyncSetUp(self):
     self.renewal_tasks = []
     self._db_dir = tempfile.TemporaryDirectory()
     self.db_path = f"{self._db_dir.name}/tinyrl.db"
-    self.bus = Controller(self.db_path)
+    self.controller = Controller(self.db_path)
 
   def start_maintenance(self, period: float = 0.02) -> asyncio.Task:
     async def loop():
       while True:
-        self.bus.maintain()
+        self.controller.maintain()
         await asyncio.sleep(period)
 
     task = asyncio.create_task(loop())
@@ -81,14 +84,14 @@ class BusTest(unittest.IsolatedAsyncioTestCase):
     return task
 
   def worker(self, run: str) -> str:
-    self.bus.schedule()
-    return self.bus.workers_of(run)[0]
+    self.controller.reconcile()
+    return self.controller.state().procs_of(run)[0]
 
   async def asyncTearDown(self):
     for task in self.renewal_tasks:
       task.cancel()
     await asyncio.gather(*self.renewal_tasks, return_exceptions=True)
-    await self.bus.aclose()
+    await self.controller.aclose()
     self._db_dir.cleanup()
 
 

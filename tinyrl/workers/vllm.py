@@ -1,4 +1,4 @@
-"""vLLM as a sampling engine: `vllm serve` on a local port, driven through its OpenAI completions API and its dev-mode endpoints for adapters, weight reloads and sleep. Any server with the same endpoints can stand in."""
+"""vLLM as a sampling engine: `vllm serve` on an owned local socket, driven through its OpenAI completions API and its dev-mode endpoints for adapters, weight reloads and sleep. Any server with the same endpoints can stand in."""
 
 from __future__ import annotations
 
@@ -8,22 +8,21 @@ import glob
 import json
 import os
 import shlex
-import socket
 import subprocess
 import sys
+import tempfile
 import traceback
 
 import aiohttp
 import msgspec
 
-from tinyrl.control.process import launch, reap, target_pid
-from tinyrl.helpers import getenv
+from tinyrl.helpers import getenv, span
 from tinyrl.storage import models
 from tinyrl.storage.store import header
-from tinyrl.trace import span
 from tinyrl.types import MAX_LORAS, MAX_SEQS
+from tinyrl.wire import Out, Seq
 from tinyrl.workers import snapshot
-from tinyrl.workers.sampler import Out, Seq
+from tinyrl.workers.process import launch, reap
 
 CUDAGRAPH_CONFIG = json.dumps({"cudagraph_capture_sizes": [1 << i for i in range(MAX_SEQS.bit_length())]})
 KERNEL_CONFIG = '{"enable_flashinfer_autotune":false}'
@@ -35,31 +34,46 @@ def split_stop(stop: str | list | None) -> tuple[list[str], list[int]]:
   return [s for s in stop if isinstance(s, str)], [s for s in stop if isinstance(s, int)]
 
 
-def by_id(logprobs: dict) -> dict[int, float]:
-  return {int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in logprobs.items()}
+class Choice(msgspec.Struct):
+  """vLLM repeats the prompt scores in every choice. Keep them encoded until we select the first choice."""
+
+  index: int
+  token_ids: list[int]
+  finish_reason: str | None
+  logprobs: dict[str, msgspec.Raw]
+  prompt_logprobs: msgspec.Raw = msgspec.Raw(b"null")
 
 
-def session(url: str, connector: aiohttp.BaseConnector) -> aiohttp.ClientSession:
-  # aiohttp, not httpx: httpx's pool bookkeeping grows with the square of open connections, hundreds per sampler
-  return aiohttp.ClientSession(url, connector=connector, timeout=aiohttp.ClientTimeout(total=None))
+class Completions(msgspec.Struct):
+  choices: list[Choice]
 
 
-def unix_client(sock: str) -> aiohttp.ClientSession:
-  return session("http://vllm", aiohttp.UnixConnector(path=sock, limit=0, keepalive_timeout=2))
+def score_rows(raw, *, prompt=False):
+  rows = []
+  for value in msgspec.json.decode(raw, type=list[msgspec.Raw] | None) or ():
+    data = msgspec.json.decode(value)
+    if data:
+      rows.append(
+        {int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in data.items()}
+      )
+    else:
+      rows.append(None if prompt else {})
+  return rows
 
 
-def parse(body: bytes) -> Out:
-  choices = sorted(msgspec.json.decode(body)["choices"], key=lambda c: c["index"])
+def parse(body: bytes, job: dict) -> Out:
+  keep_top = job["topk_sample"] or job.get("record_stability_info")
+  choices = sorted(msgspec.json.decode(body, type=Completions).choices, key=lambda c: c.index)
   seqs = [
     Seq(
-      c["token_ids"],
-      c["logprobs"]["token_logprobs"],
-      [by_id(d) for d in c["logprobs"]["top_logprobs"]],
-      c["finish_reason"] == "stop",
+      c.token_ids,
+      msgspec.json.decode(c.logprobs["token_logprobs"]),
+      score_rows(c.logprobs["top_logprobs"]) if keep_top else [],
+      c.finish_reason == "stop",
     )
     for c in choices
   ]
-  return Out(seqs, [by_id(d) if d else None for d in choices[0].get("prompt_logprobs") or []])
+  return Out(seqs, score_rows(choices[0].prompt_logprobs, prompt=True))
 
 
 class VLLM:
@@ -72,12 +86,15 @@ class VLLM:
     client: aiohttp.ClientSession | None = None,
   ):
     # vLLM closes an idle connection after 5 s, so reuse one for less than that
-    self.http = client or session(url, aiohttp.TCPConnector(limit=0, keepalive_timeout=2))
-    self.base = base
-    self.lora = lora
-    self.server = server
-    self.loaded: set[str] = set()  # adapters, or the one full fine-tune checkpoint whose weights are in place
-    self.clean: bool = True
+    self.socket = url.removeprefix("unix://") if url.startswith("unix://") else None
+    if client is None:
+      pool = {"limit": 0, "keepalive_timeout": 2}
+      connector = aiohttp.UnixConnector(path=self.socket, **pool) if self.socket else aiohttp.TCPConnector(**pool)
+      client = aiohttp.ClientSession(
+        "http://vllm" if self.socket else url, connector=connector, timeout=aiohttp.ClientTimeout(total=None)
+      )
+    self.http, self.base, self.lora, self.server = client, base, lora, server
+    self.loaded: set[str | None] = set() if lora else {None}  # None names the unchanged base weights
 
   @classmethod
   async def start(cls, base: str, lora: bool, env: dict[str, str] | None = None) -> VLLM:
@@ -100,96 +117,52 @@ class VLLM:
       "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
     }
     extra = shlex.split(options.get("VLLM_ARGS", ""))
-    if not any(
-      a == "--compilation-config" or a.startswith("--compilation-config=") or a.startswith("-O") for a in extra
-    ):
-      extra += ["--compilation-config", CUDAGRAPH_CONFIG]
-    if not any(a == "--kernel-config" or a.startswith("--kernel-config=") for a in extra):
-      extra += ["--kernel-config", KERNEL_CONFIG]
-    if (kv := options.get("TINYRL_KV_BYTES")) and not any(
-      a == "--kv-cache-memory-bytes" or a.startswith("--kv-cache-memory-bytes=") for a in extra
-    ):
-      extra += ["--kv-cache-memory-bytes", kv]
+    defaults = {
+      "--compilation-config": CUDAGRAPH_CONFIG,
+      "--kernel-config": KERNEL_CONFIG,
+      "--kv-cache-memory-bytes": options.get("TINYRL_KV_BYTES"),
+    }
+    supplied = {arg.split("=", 1)[0] for arg in extra}
+    if any(arg.startswith("-O") for arg in extra):
+      supplied.add("--compilation-config")
+    for flag, value in defaults.items():
+      if value and flag not in supplied:
+        extra.extend((flag, value))
     flags += extra
 
-    def serve(*listen: str) -> list[str]:
-      return ["vllm", "serve", path, "--served-model-name", base, *listen, *flags]
+    command = ["vllm", "serve", path, "--served-model-name", base, *flags]
 
-    async def boot() -> VLLM:
-      with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-      server = launch(serve("--host", "127.0.0.1", "--port", str(port)), env=env)
-      return await cls(f"http://127.0.0.1:{port}", base, lora, server).ready()
-
-    # a multi-GPU server's NCCL communicators must be suspended before a snapshot, which isn't done yet
-    if not (snapshots := options.get("TINYRL_SNAPSHOTS")) or tp > 1:
-      return await boot()
-
-    folder = os.path.join(snapshots, await asyncio.to_thread(snapshot.key, serve(), visible))
-    if os.path.isdir(folder):
+    if (cache := options.get("TINYRL_SNAPSHOTS")) and tp == 1:
       try:
-        return await cls.restore(folder, base, lora, env)
+        server = launch(snapshot.namespace("boot", cache, *command), env, pid_namespace=True)
+        sock = f"/proc/{server.pid}/root{snapshot.RUN}/ready.sock"
+        return await cls(f"unix://{sock}", base, lora, server).ready(restore_weights=True)
       except Exception:
-        print(f"the snapshot in {folder} did not restore, so vLLM boots", file=sys.stderr, flush=True)
+        print(f"snapshot cache {cache} unavailable; cold booting vLLM", file=sys.stderr, flush=True)
         traceback.print_exc()
-        return await boot()
-    os.makedirs(snapshot.RUN, exist_ok=True)
-    name = f"{snapshot.RUN}/{os.urandom(4).hex()}"
-    saving = (
-      env | snapshot.ENV | {"PYTHONPATH": os.pathsep.join([snapshot.site(), *filter(None, [env.get("PYTHONPATH")])])}
-    )
-    # CRIU saves the target's parent-death signal, so omit it: restore -d exits before the restored server.
-    # The supervisor stays outside the snapshot and still owns the source group until it exits.
-    with open(f"{name}.log", "ab") as log:
-      server = launch(
-        serve("--uds", f"{name}.sock"),
-        env=saving,
-        checkpointable=True,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-      )
-    engine = await cls("http://vllm", base, lora, server, unix_client(f"{name}.sock")).ready()
-    try:
-      await engine.post("/sleep", params={"level": 2})
-      await engine.http.close()  # a connection into the server would reach outside the snapshot
-      await asyncio.to_thread(snapshot.save, await asyncio.to_thread(target_pid, server), folder, name, visible)
-      await asyncio.to_thread(server.wait)
-      return await cls.restore(folder, base, lora, env)
-    except Exception:
-      print(f"vLLM could not be saved to {folder} and restored, so it boots again", file=sys.stderr, flush=True)
-      traceback.print_exc()
-      await engine.close()
-      return await boot()
-    finally:
-      await engine.close()
+    sock = os.path.join(tempfile.gettempdir(), f"tinyrl-vllm-{os.urandom(10).hex()}.sock")
+    server = launch([*command, "--uds", sock], env)
+    return await cls(f"unix://{sock}", base, lora, server).ready()
 
-  @classmethod
-  async def restore(cls, folder: str, base: str, lora: bool, env: dict[str, str]) -> VLLM:
-    """Restore a snapshot of vLLM asleep at level 2, then wake it with its weights read again from the model files."""
-    namespaces, sock = await snapshot.restore(folder, env.get("CUDA_VISIBLE_DEVICES", "0"), env)
-    engine = cls("http://vllm", base, lora, namespaces, unix_client(sock))
-    try:
-      await engine.ready()
-      await engine.post("/wake_up", params={"tags": "weights"})
-      await engine.post("/collective_rpc", json={"method": "reload_weights"})
-      await engine.post("/wake_up", params={"tags": "kv_cache"})
-      await engine.post("/reset_prefix_cache")
-      return engine
-    except BaseException:
-      await engine.close()
-      raise
-
-  async def ready(self) -> VLLM:
-    try:
-      while self.server.poll() is None:
-        with contextlib.suppress(aiohttp.ClientError, TimeoutError):
-          async with self.http.get("/health", timeout=aiohttp.ClientTimeout(total=1)) as res:
-            if res.ok:
-              return self
-        await asyncio.sleep(0.2)
+  async def wait_healthy(self):
+    while self.server.poll() is None:
+      with contextlib.suppress(aiohttp.ClientError, TimeoutError):
+        async with self.http.get("/health", timeout=aiohttp.ClientTimeout(total=1)) as res:
+          if res.ok:
+            break
+      await asyncio.sleep(0.2)
+    else:
       raise RuntimeError(f"vllm serve exited with {self.server.returncode}")
+
+  async def ready(self, restore_weights: bool = False) -> VLLM:
+    try:
+      await self.wait_healthy()
+      if restore_weights:
+        await self.post("/wake_up", params={"tags": "weights"})
+        await self.post("/collective_rpc", json={"method": "reload_weights"})
+        await self.post("/wake_up", params={"tags": "kv_cache"})
+        await self.post("/reset_prefix_cache")
+      return self
     except BaseException:
       await self.close()
       raise
@@ -199,6 +172,9 @@ class VLLM:
       if self.server:
         reap(self.server)
         await asyncio.to_thread(self.server.wait)
+        if self.socket:
+          with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.socket)
         self.server = None
     finally:
       await self.http.close()
@@ -215,12 +191,14 @@ class VLLM:
           raise
     raise AssertionError
 
-  async def load_checkpoint(self, name: str, path: str) -> None:
-    if name in self.loaded:
+  async def load_checkpoint(self, name: str | None, path: str) -> None:
+    if name in self.loaded or (self.lora and name is None):
       return
-    if not self.lora and self.clean and os.path.isdir(path):
+    if name is None:
+      path = await asyncio.to_thread(models.local, self.base)
+    if None in self.loaded and os.path.isdir(path):
       if (files := sorted(glob.glob(f"{path}/*.safetensors"))) and header(files[0]).get("untouched"):
-        self.loaded = {name}
+        self.loaded = {None, name}
         return
     if self.lora:
       await self.post("/v1/load_lora_adapter", json={"lora_name": name, "lora_path": path})
@@ -228,7 +206,6 @@ class VLLM:
     else:
       await self.post("/collective_rpc", json={"method": "reload_weights", "kwargs": {"weights_path": path}})
       await self.post("/reset_prefix_cache")
-      self.clean = False
       self.loaded = {name}
 
   async def sleep(self) -> None:
@@ -237,18 +214,24 @@ class VLLM:
   async def wake(self) -> None:
     await self.post("/wake_up")
 
-  async def sample(self, job: dict, name: str | None) -> Out:
+  async def request_sample(self, job: dict, name: str | None) -> bytes:
     strs, ids = split_stop(job["stop"])
-    scored = job["prompt_logprobs"] or job["topk_prompt"] > 0
+    alt_k = int(job.get("prompt_alt_tokens_k") or 0)
+    expanded = job.get("target_prompt_logprobs") is not None or alt_k > 0
+    scored = job["prompt_logprobs"] or job["topk_prompt"] > 0 or expanded
+    prompt_k = max(1, job["topk_prompt"], alt_k, STABILITY_TOPK if expanded else 0)
     req = {k: job[k] for k in ("prompt", "max_tokens", "temperature", "top_k", "top_p", "seed")} | {
       "model": name if self.lora and name else self.base,
       "n": job["num_samples"],
       "stop": strs,
       "stop_token_ids": ids,
       "logprobs": max(1, job["topk_sample"], STABILITY_TOPK if job.get("record_stability_info") else 0),
-      "prompt_logprobs": max(1, job["topk_prompt"]) if scored else None,
+      "prompt_logprobs": prompt_k if scored else None,
       "return_token_ids": True,
       "return_tokens_as_token_ids": True,  # so logprobs are keyed "token_id:<id>", not by text two tokens can share
     }
-    # off the event loop, which every worker on the node shares: a wave's replies are seconds of parsing
-    return await asyncio.to_thread(parse, await self.post("/v1/completions", json=req))
+    return await self.post("/v1/completions", json=req)
+
+  async def sample(self, job: dict, name: str | None) -> Out:
+    body = await self.request_sample(job, name)
+    return await asyncio.to_thread(parse, body, job)

@@ -1,22 +1,17 @@
-"""GPU service shared equally by the model calls currently executing in a wave."""
+"""Measure wall time and divide GPU time equally among concurrent model calls."""
 
-from dataclasses import dataclass, field
-from time import monotonic_ns, time_ns
+from dataclasses import dataclass
+from time import monotonic_ns
 
-
-@dataclass
-class Charge:
-  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
-  busy_ms: int = 0
-  gpu_ms: float = 0.0
+from tinyrl.types import Charge
 
 
 @dataclass
-class Wave:
+class GpuTimer:
   gpus: int
   active: int = 0
   last_ns: int = 0
-  service_ms: float = 0.0  # cumulative share of a call active since the start of the wave
+  service_ms: float = 0.0  # GPU milliseconds an always-active call would have accumulated
 
   def _change_active(self, delta: int) -> tuple[int, float]:
     now = monotonic_ns()
