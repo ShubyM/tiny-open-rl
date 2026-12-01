@@ -1,7 +1,6 @@
 import asyncio
 import json
 import tempfile
-import unittest
 from unittest.mock import patch
 
 import torch
@@ -9,16 +8,8 @@ import torch
 from test.execution import TestNode
 from test.helpers import BusTest, new_id
 from test.test_api import proto_body
-from tinyrl.control.fairness import Worker, plan_gpus
 from tinyrl.storage.store import Store
 from tinyrl.types import Op, Run
-
-
-class TestWideSelection(unittest.TestCase):
-  def test_exclusive_prefers_to_leave_a_parked_gangs_block_available(self):
-    workers = {"gang": Worker(gpus=2, bound=(0, 1), gang=True), "other": Worker(exclusive=True)}
-    self.assertEqual(plan_gpus(workers, 4, 1)[0], {"other": (2,), "gang": (0, 1)})
-    self.assertEqual(plan_gpus(workers, 2, 1)[0], {"other": (0,)})
 
 
 class TestWideRebind(BusTest):

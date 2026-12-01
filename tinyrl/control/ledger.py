@@ -7,7 +7,7 @@ import contextlib
 import time
 import uuid
 import weakref
-from collections import Counter, defaultdict, deque
+from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from itertools import chain
 from typing import Literal
@@ -15,22 +15,21 @@ from typing import Literal
 import msgspec
 
 from tinyrl import types
-from tinyrl.control import grants, scheduler
+from tinyrl.control import scheduler
 from tinyrl.control.db import DB, Table
-from tinyrl.control.fairness import admit_samples, rank_runs
-from tinyrl.control.inbox import Call, Inbox
+from tinyrl.control.fairness import update_lag
+from tinyrl.control.inbox import Inbox
 from tinyrl.control.nodes import Node, NodeTable
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL
+from tinyrl.control.scheduler import schedule
 from tinyrl.helpers import SWEEP_S, getenv
 from tinyrl.types import (
-  Assignment,
   Charge,
   Checkpoint,
   Cmd,
-  DetachRun,
+  Completion,
   Ev,
   Event,
-  Grant,
   LocalWorker,
   NodePlan,
   NodeStatus,
@@ -41,7 +40,6 @@ from tinyrl.types import (
   Role,
   Run,
   RunStatus,
-  Work,
   entry_sort_key,
   parse_uri,
 )
@@ -90,14 +88,14 @@ class RunRow:
 
 
 class Ledger:
-  def __init__(self, path: str | None = None):
+  def __init__(self, path: str | None = None, *, scheduler=None):
+    self.schedule = schedule if scheduler is None else scheduler
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
     self.runs = Table(self.db, "runs", RunRow, volatile=lambda row: row.run.role == Role.SAMPLER)
     self.checkpoints = Table(self.db, "checkpoints", Checkpoint)
     self.sessions, self.meta = Table(self.db, "sessions"), Table(self.db, "meta")
     self.transfer_pins = lambda: ()
     self.losses = Table(self.db, "custom_losses")
-    self.plan_state = scheduler.from_plan(self.meta.get("plan", {}))
 
     self.inbox = Inbox(self.db, self.losses)
     self.seq = max(self.meta.get("seq", 0), max((c.seq for c in self.inbox.pending.values()), default=0))
@@ -107,7 +105,6 @@ class Ledger:
 
     self.events, self.waiters, self.work_event = deque(maxlen=100_000), weakref.WeakValueDictionary(), asyncio.Event()
     self.plan_due = self.gc_due = self.sweep_due = 0.0
-    self.plan_state = self.state()
 
   @property
   def service(self):
@@ -153,7 +150,10 @@ class Ledger:
       c["cmds"], c["busy_ms"] = c["cmds"] + 1, c["busy_ms"] + charge.busy_ms
       c["wait_ms"] += max(0, charge.started_ms - entry_sort_key(cmd.entry_id)[0])
       c["tokens"] += cmd.cost if reply.ok else 0
-    if charge and charge.gpu_ms and (acct := self.plan_state.account(cmd.run)):
+    run = row.run
+    if not run.account and run.train_run and (trainer := self.runs.get(run.train_run)):
+      run = trainer.run
+    if charge and charge.gpu_ms and (acct := run.account or run.session or run.id):
       service[acct] = service.get(acct, 0.0) + charge.gpu_ms
 
   def clear_owners(self, pred) -> None:
@@ -179,17 +179,6 @@ class Ledger:
     self.db.refresh()
     self.expire_nodes()
     return self.nodes.fence(node, boot_id)
-
-  def train_heads(self, worker: str, owner: Owner) -> dict[str, Call]:
-    eligible = {
-      r for r in self.plan_state.runs(worker) if (row := self.runs.get(r)) and row.live and row.owner in (None, owner)
-    }
-    return self.inbox.heads(eligible)
-
-  def ready_samples(self, spec) -> list[tuple[Cmd, str | None]]:
-    return [
-      head for rid, job in self.plan_state.jobs.items() if job.spec == spec for head in self.inbox.sample_heads(rid)
-    ]
 
   # ***** sessions, runs, commands, checkpoints *****
 
@@ -342,7 +331,7 @@ class Ledger:
     if sampler is not None:
       self.create_run(sampler)
     if sample and path and not ckpt:
-      self.settle(cmd.request_id, None, Reply.error(ValueError(f"no checkpoint at {path}")))
+      self.settle(cmd.request_id, None, Completion(Reply.error(ValueError(f"no checkpoint at {path}"))))
     self.notify_work()
     return cmd.request_id
 
@@ -368,7 +357,7 @@ class Ledger:
   def cancel_request(self, req_id):
     error = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
     if (entry := self.inbox.pending.get(req_id)) and entry.sample:
-      return self.settle(req_id, entry.owner, error, attempt=entry.attempt)
+      return self.settle(req_id, entry.owner, Completion(error, attempt=entry.attempt))
     with self.db:
       if (item := self.inbox.pending.get(req_id)) is None:
         return False
@@ -379,7 +368,7 @@ class Ledger:
           self.inbox.store_reply(req_id, error, REPLY_TTL)
           self.notify(req_id)
       else:
-        self.settle(req_id, item.owner, error, attempt=item.attempt)
+        self.settle(req_id, item.owner, Completion(error, attempt=item.attempt))
     self.notify_work()
     return True
 
@@ -500,22 +489,46 @@ class Ledger:
         continue
       with self.db:
         while (item := self.inbox.head(run)) and not item.owner:
-          if not (reply := self.rejection(item)) or not self.settle(item.cmd.request_id, None, reply):
+          if not (reply := self.rejection(item)) or not self.settle(item.cmd.request_id, None, Completion(reply)):
             break
 
   def state(self) -> scheduler.State:
     jobs = {}
-    active = {c.cmd.run: c.owner for c in self.inbox.owned() if not c.sample}
     for rid, r in sorted(self.runs.items()):
       if r.live:
         u = r.run
         qlen = len(self.inbox.rows(rid))
-        jobs[rid] = scheduler.Job(
-          u.spec, u.train_run, u.account or ("" if u.train_run else u.session), r.owner or active.get(rid), qlen
-        )
+        jobs[rid] = scheduler.Job(u.spec, u.train_run, u.account or ("" if u.train_run else u.session), r.owner, qlen)
     jobs = {r: j for r, j in jobs.items() if not j.spec.train_run or j.spec.train_run in jobs}
-    home = {r: p for r, p in self.plan_state.home.items() if r in jobs}
-    return replace(self.plan_state, nodes=self.nodes.active_gpus(), home=home, jobs=jobs, service=self.service)
+    state = scheduler.State(nodes=self.nodes.active_gpus(), jobs=jobs, service=self.service)
+    balances = self.meta.get("plan", {})
+    state.lag, state.seen, state.weights = [balances.get(k, {}) for k in ("lag", "seen", "weights")]
+
+    def slot(wid, node, spec):
+      if wid not in state.procs:
+        st = self.nodes[node].status if node in self.nodes else NodeStatus(0)
+        state.procs[wid] = scheduler.Slot(node, wid, spec, st.workers.get(wid, LocalWorker()))
+      return state.procs[wid]
+
+    for node, n in self.nodes.items():
+      for wid, view in n.status.workers.items():
+        if view.spec:
+          slot(wid, node, view.spec)
+        for rid, receipt in view.loaded.items():
+          if rid in jobs and (not self.runs[rid].snapshot or self.runs[rid].snapshot == receipt.snapshot):
+            state.home[rid] = wid
+    for rid, job in jobs.items():
+      if job.owner:
+        wid, node, _ = job.owner
+        slot(wid, node, job.spec)
+        state.home[rid] = wid
+    for call in self.inbox.owned():
+      if (rid := call.cmd.run) in jobs:
+        wid, node, _ = call.owner
+        slot(wid, node, jobs[rid].spec).claims.append((rid, call.block))
+        if not call.sample:
+          state.home[rid] = wid
+    return state
 
   def live_nodes(self) -> dict[str, int]:
     self.expire_nodes()
@@ -530,6 +543,8 @@ class Ledger:
       self.nodes.mark_fenced(node_id, boot_id)
       self.lose_trainers(node_id, boot_id)
     if (cur := self.nodes.get(node_id)) and cur.boot_id == boot_id:
+      for wid in cur.status.workers:
+        self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.node_lost"})
       del self.nodes[node_id]
     self.inbox.reclaim(lambda item: item.owner[1:] == (node_id, boot_id))
     self.record_event(Ev.NODE_LOST, {"node": node_id})
@@ -542,17 +557,13 @@ class Ledger:
   def reconcile(self) -> list[tuple[Ev, dict]]:
     self._reject_heads()
     self.plan_due = time.monotonic() + TICK_MS / 1000
-    old = scheduler.to_plan(self.plan_state)
-    self.plan_state, changes = scheduler.step(self.state())
-    if (plan := scheduler.to_plan(self.plan_state)) != old:
+    state = self.state()
+    cap = sum(state.nodes.values())
+    lag, seen = update_lag(state.lag, state.seen, state.service, cap, scheduler.demand(state, cap), state.weights)
+    if (lag, seen) != (state.lag, state.seen):
       with self.db:
-        self.meta["plan"] = plan
-        self.flush()
-      for kind, body in changes:
-        self.record_event(kind, body)
-      if any(plan[k] != old.get(k) for k in ("procs", "home")):
-        self.notify_work()
-    return changes
+        self.meta["plan"] = {"lag": lag, "seen": seen, "weights": state.weights}
+    return []
 
   def maintain(self) -> list[tuple[Ev, dict]]:
     self.expire_nodes()
@@ -580,29 +591,6 @@ class Ledger:
   def read_events(self, after: str = "0-0", count: int = 10_000) -> list[Event]:
     cut = entry_sort_key(after)
     return [ev for ev in self.events if entry_sort_key(ev.id) > cut][:count]
-
-  def assignments(self, node, boot, held, lag, staged, homes, heads):
-    ps = self.plan_state
-    specs = {wid: p.spec for wid, p in ps.procs.items() if p.node == node}
-    for wid, (run, _) in held.items():
-      specs[wid] = self.runs[run].run.spec
-    for wid, spec in specs.items():
-      owner = (wid, node, boot)
-      if spec.role == Role.TRAINER:
-        runs = tuple(sorted(homes[wid] | ({held[wid][0]} if wid in held else set())))
-        available = [r for r in runs if r in heads and self.runs[r].owner in (None, owner)]
-        ready = (held[wid][0],) if wid in held else available
-        closing = tuple(r for r in available if heads[r].cmd.op == Op.OPTIM_STEP)
-        yield Assignment(wid, spec, runs, ready=bool(ready), closing=closing, lag=max(map(lag, ready), default=0.0))
-      else:
-        pending = self.inbox.held(owner)
-        queued = self.ready_samples(spec)
-        pairs = [(w.cmd, w.version) for w in pending] if pending else queued
-        versions = {w.version for w in pending if w.version} | {v for _, v in queued if v}
-        ready = [cmd.run for cmd, v in pairs if v is None or v in staged]
-        yield Assignment(
-          wid, spec, versions=tuple(sorted(versions)), ready=bool(ready), lag=max(map(lag, ready), default=0.0)
-        )
 
   def run_priorities(self, state):
     """Newly backlogged runs join compatible peers at their current minimum virtual service."""
@@ -636,67 +624,8 @@ class Ledger:
     )
     if st.draining:
       return NodePlan(release={wid: Release.STOP for wid in st.workers}, cancel=cancel)
-    ps = self.state()
-    claims = defaultdict(list)
-    for call in self.inbox.owned():
-      claims[call.owner].append((call.cmd.run, call.block))
-    workers = st.workers.copy()
-    held = {wid: wave[0] for (wid, n, bid), wave in claims.items() if (n, bid) == (node, boot)}
-    # A lost pull response already owns its GPU block, even before a process appears on the node.
-    for wid, (_, block) in held.items():
-      w = workers.get(wid, LocalWorker())
-      workers[wid] = replace(w, current=block or w.current)
-    service = self.run_priorities(ps)
-    homes = defaultdict(set)
-    for run, wid in ps.home.items():
-      homes[wid].add(run)
-    heads = self.inbox.heads(ps.home.keys())
-    work = {}
-    while True:
-      lag = grants.projected_lag(ps, claims)
-      occupancy = defaultdict(Counter)
-      for wave in claims.values():
-        for run, _ in wave:
-          occupancy[ps.jobs[run].spec][ps.account(run)] += 1
-      candidates = list(self.assignments(node, boot, held, lag, st.staged, homes, heads))
-      blocks, wake, restart = grants.plan_node(candidates, workers, st.gpus, held)
-      for a in sorted(candidates, key=lambda a: (-a.lag, a.worker)):
-        wid = a.worker
-        w = st.workers.get(wid, LocalWorker())
-        block = blocks.get(wid, ())
-        if wid in work or not block or w.busy or (w.current and w.current != block):
-          continue
-        if set(w.loaded).difference(a.runs) or any(
-          set(block).intersection(other.current) for k, other in workers.items() if k != wid
-        ):
-          continue
-        owner = (wid, node, boot)
-        contended = any(c.ready and c.worker not in blocks for c in candidates)
-        batch = self._claim(a, owner, st.staged, service, set(w.holding), lag, block, contended, occupancy[a.spec])
-        if batch:
-          work[wid] = tuple(batch)
-          run = batch[0].cmd.run
-          held[wid] = (run, block)
-          claimed = self.inbox.held(owner) if a.spec.role == Role.SAMPLER else batch
-          claims[owner] = [(item.cmd.run, block) for item in claimed]
-          workers[wid] = replace(w, current=block)
-          break  # Subsequent GPU blocks see this reservation before selecting an account.
-      else:
-        break
-    targets = {a.worker: a for a in candidates if a.worker not in restart}
-    release = {}
-    for wid, observed in st.workers.items():
-      if observed.holding or observed.busy:
-        continue
-      if wid not in targets:
-        release[wid] = Release.STOP
-      elif extra := sorted(observed.loaded.keys() - targets[wid].runs):
-        release[wid] = DetachRun(extra[0])
-      elif observed.current and observed.current != blocks.get(wid):
-        release[wid] = Release.PARK
-    turns = [Grant(wid, targets[wid].spec, blocks[wid], batch) for wid, batch in work.items()]
-    stage = tuple(sorted({v for a in candidates for v in a.versions} - set(st.staged)))
-    return NodePlan(turns, release, stage, wake_after=wake, cancel=cancel)
+    plan = self.schedule(self, node)
+    return replace(plan, cancel=cancel) if cancel else plan
 
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
     now = time.monotonic()
@@ -710,12 +639,23 @@ class Ledger:
       with self.db:
         self.nodes.fence(node, boot_id)
         self.meta["live_boots"] = self.meta.get("live_boots", {}) | {node: boot_id}
+    if st.completed:
+      for wid, rid, result in st.completed:
+        self.settle(rid, (wid, node, boot_id), result)
+      st = replace(st, completed=())  # Inventory never retains response bodies after acknowledgement.
+    retry = tuple(
+      (wid, rid)
+      for wid, rid, image in st.detaching
+      if self.detach(node, boot_id, wid, rid, image.snapshot, revision=image.revision) is None
+    )
     # A first delivery can be retried without a reported process. A vanished
     # trainer or its last dirty revision cannot be recreated from initial weights.
     expected = set(previous.status.workers) if (previous := self.nodes.get(node)) else set()
     expected.update(r.owner[0] for r in self.runs.values() if r.owner and r.owner[1:] == (node, boot_id))
     if missing := expected - st.workers.keys():
       self.lose_trainers(node, boot_id, missing)
+      for wid in sorted(missing):
+        self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.emptied"})
     is_new, changed = self.nodes.record(node, boot_id, st, now)
     if is_new:
       self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
@@ -724,10 +664,12 @@ class Ledger:
     if now >= self.plan_due:
       self.reconcile()
     plan = self.dispatch(node, boot_id, st)
+    if retry:
+      plan = replace(plan, retry_detach=retry)
     if st.want_sweep and now >= self.sweep_due:
       self.sweep_due = now + SWEEP_S
       return replace(plan, sweep=self.live_versions())
-    if wait_ms > 0 and not (st.draining or plan.stage or plan.release or plan.grants or plan.cancel):
+    if wait_ms > 0 and not (st.detaching or st.draining or plan.stage or plan.release or plan.grants or plan.cancel):
       delay = wait_ms / 1000 if plan.wake_after is None else min(wait_ms / 1000, plan.wake_after)
       with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(self.work_event.wait(), delay)
@@ -745,61 +687,29 @@ class Ledger:
       for row in list(self.inbox.owned()):
         if not row.sample and lost(row.owner):
           err = RuntimeError(f"its trainer died, or lost ownership, during {row.cmd.op}")
-          self.settle(row.cmd.request_id, row.owner, Reply.error(err), dead=True)
+          self.settle(row.cmd.request_id, row.owner, Completion(Reply.error(err), dead=True))
       self.clear_owners(lost)
 
-  def _claim(self, a, tok, staged, svc, hold, lag, block, contended, occupancy) -> list[Work]:
-    wid, ps = a.worker, self.plan_state
-    slots = types.MAX_SEQS
-    if a.spec.role == Role.TRAINER:
-      with self.db:
-        if held := self.inbox.held(tok):
-          c = held[0]
-          return [] if c.cmd.request_id in hold else [self.inbox.work(c, self.runs[c.cmd.run].run)]
-        if not hold:
-          heads = self.train_heads(wid, tok)
-          for rid in rank_runs([item.cmd for item in heads.values()], lag, svc):
-            item, row = heads[rid], self.runs[rid]
-            key, op = item.cmd.request_id, item.cmd.op
-            if reply := self.rejection(item):
-              self.settle(key, None, reply)
-              continue
-            version = self.checkpoint_version(item.uri) if op == Op.LOAD_WEIGHTS else None
-            if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER, Op.SAVE_WEIGHTS_EXTERNAL):
-              version = uuid.uuid4().hex
-            snapshot = row.snapshot if op != Op.LOAD_WEIGHTS else None
-            work = self.inbox.claim(item, tok, block, row.run, snapshot=snapshot, version=version)
-            return [work]
-      return []
-
-    staged_set = set(staged)
-    active = self.inbox.held(tok)
-    if missing := [w for w in active if w.cmd.request_id not in hold]:
-      return [self.inbox.work(w) for w in missing if w.version is None or w.version in staged_set]
-    if hold and (contended or len(hold) != len(active)):
-      return []
-    slots -= len(hold)
-    cap = types.MAX_LORAS if a.spec.lora else 1
-    loaded = {w.version for w in active if w.version}
-    if len(loaded) >= cap:
-      staged_set &= loaded
-    heads, versions = [], {}
-    for cmd, version in sorted(self.ready_samples(a.spec), key=lambda pair: entry_sort_key(pair[0].entry_id)):
-      if cmd.run not in versions and (version is None or version in staged_set):
-        heads.append(cmd)
-        versions[cmd.run] = version
-
-    def queued(run, limit):
-      return self.inbox.queued(run, limit, versions[run])
-
-    batch = admit_samples(
-      heads, queued, ps.account, lag, svc, versions.get, slots, cap, active, occupancy=occupancy, adapters=a.spec.lora
-    )
-    return [self.inbox.claim(self.inbox.pending[cmd.request_id], tok, block) for cmd in batch]
-
-  def settle(self, key, owner, reply, charge=None, attempt=0, *, revision=None, checkpoint=None, dead=False):
+  def grant_training(self, rid, owner, block):
     with self.db:
-      if (call := self.inbox.pending.get(key)) is None or (call.owner, call.attempt) != (owner, attempt):
+      if (current := self.inbox.head(rid)) is None or current.owner or self.inbox.held(owner):
+        return []
+      row, key, op = self.runs[rid], current.cmd.request_id, current.cmd.op
+      if row.owner not in (None, owner):
+        return []
+      if reply := self.rejection(current):
+        self.settle(key, None, Completion(reply))
+        return []
+      version = self.checkpoint_version(current.uri) if op == Op.LOAD_WEIGHTS else None
+      if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER, Op.SAVE_WEIGHTS_EXTERNAL):
+        version = uuid.uuid4().hex
+      snapshot = row.snapshot if op != Op.LOAD_WEIGHTS else None
+      return [self.inbox.claim(current, owner, block, row.run, snapshot=snapshot, version=version)]
+
+  def settle(self, key, owner, result: Completion):
+    reply = result.reply
+    with self.db:
+      if (call := self.inbox.pending.get(key)) is None or (call.owner, call.attempt) != (owner, result.attempt):
         return False
       cmd = call.cmd
       row = self.runs[cmd.run]
@@ -808,7 +718,7 @@ class Ledger:
         row = replace(row, counters=row.counters.copy())
         if reply.stability:
           self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
-      self.bill(row, cmd, reply, charge, balances)
+      self.bill(row, cmd, reply, result.charge, balances)
       self.flush(balances)
       if len(self.inbox.rows(cmd.run)) == 1:
         row.fair_ms = None
@@ -816,14 +726,14 @@ class Ledger:
         self.inbox.remove(call)
         if not call.cancelled:
           self.inbox.store_reply(key, reply, REPLY_TTL)
-        if checkpoint and reply.ok:
+        if (checkpoint := result.checkpoint) and reply.ok:
           self.checkpoints[checkpoint.uri] = checkpoint.for_run(row.run)
         if cmd.op == Op.DELETE_MODEL and reply.ok:
           self.remove_run(cmd.run, owned_ckpts=True)
         else:
-          if revision == key:
+          if result.revision == key:
             row.source = OnTrainer(owner, key)
-          if dead and owner:
+          if result.dead and owner:
             self.clear_owners(lambda o: o == owner)
           self.runs.save(cmd.run)
     if call.sample:
@@ -837,23 +747,9 @@ class Ledger:
     self.notify_work()
     return True
 
-  def finish(
-    self,
-    node: str,
-    boot: str,
-    wid: str,
-    rid: str,
-    rep: Reply,
-    ch: Charge | None = None,
-    *,
-    attempt: int = 0,
-    revision: str | None = None,
-    checkpoint: Checkpoint | None = None,
-    dead: bool = False,
-  ) -> bool:
+  def finish(self, node, boot, wid, rid, rep, ch=None, **effects):
     self.fence(node, boot)
-    tok = (wid, node, boot)
-    return self.settle(rid, tok, rep, ch, attempt, revision=revision, checkpoint=checkpoint, dead=dead)
+    return self.settle(rid, (wid, node, boot), Completion(rep, ch, **effects))
 
   def detach(
     self, node: str, boot_id: str, wid: str, rid: str, snapshot: str | None = None, *, revision: str | None = None
@@ -867,8 +763,10 @@ class Ledger:
         return None
       if not isinstance(row.source, OnTrainer):
         return bool(snapshot and row.snapshot == snapshot)
-      if row.owner != owner or (row.source.revision is not None and revision != row.source.revision):
+      if row.owner != owner:
         return False
+      if row.source.revision is not None and revision != row.source.revision:
+        return None
       row.source = InStore(snapshot) if snapshot else RunStatus.LOST
       self.runs.save(rid)
     self.notify_work()

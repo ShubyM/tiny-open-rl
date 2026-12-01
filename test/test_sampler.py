@@ -125,13 +125,13 @@ class TestSampler(BusTest):
         "request_id"
       ]
       sid = json.loads((await self.bus.wait_for_reply(request_id, 5)).body)["sampling_session_id"]
-      samplers.append(await node.worker_for(sid))
       request_id = (await call("asample", {"sampling_session_id": sid, "prompt": prompt, "prompt_logprobs": True}))[
         "request_id"
       ]
       self.assertTrue((await self.bus.wait_for_reply(request_id, 5)).ok)
       raw = await client.post("/api/v1/retrieve_future", json={"request_id": request_id})
       reply = pb.SampleResponse.FromString(raw.content)
+      samplers.append(await node.worker_for(sid))
       plp = np.frombuffer(reply.prompt_logprobs, np.float32)
       self.assertTrue(np.isnan(plp[0]))
       self.assertEqual(plp[1:].tolist(), [-1.0, -1.0])
@@ -312,7 +312,7 @@ class TestSampler(BusTest):
 
     node = self.node(Store(tempfile.mkdtemp()), gpus=1, engine=Recording)
     with (
-      mock.patch("tinyrl.control.grants.QUANTUM_MS", 15),
+      mock.patch("tinyrl.control.scheduler.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 1),
     ):
       first = self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode(), cost=10)

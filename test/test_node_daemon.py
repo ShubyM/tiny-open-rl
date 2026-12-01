@@ -165,13 +165,13 @@ class TestNodeDaemon(BusTest):
       try:
         ready = self.bus.submit_command("ready", Op.SAMPLE, json.dumps(JOB).encode())
         await self.reply(ready, node)
-        resident = self.bus.plan_state.procs_of("slow")[0]
+        [resident] = node.workers
         await self.until(started.is_set, node)
         # Another base-model sampler takes the GPU from `resident` while `slow` is still downloading off-GPU.
         self.bus.create_run(Run("other", "other-base", 4, role=Role.SAMPLER))
         request = self.bus.submit_command("other", Op.SAMPLE, json.dumps(JOB).encode())
         await self.reply(request, node)
-        contender = self.bus.plan_state.procs_of("other")[0]
+        [contender] = set(node.workers) - {resident}
         self.assertEqual(node.workers[resident].resident, ())
         self.assertEqual(node.workers[contender].resident, (0,))
         self.assertIsNone(await self.bus.wait_for_reply(slow, 0))
@@ -308,7 +308,7 @@ class TestNodeDaemon(BusTest):
       a, Op.CREATE_MODEL, json.dumps({"base_model": base, "rank": 0, "lora": {}}).encode()
     )
     await self.reply(req_a, node)
-    pa = self.bus.plan_state.home[a]
+    pa = self.bus.state().home[a]
     holder = node.workers[pa]
     pid = holder.model.proc.pid
     os.killpg(pid, signal.SIGSTOP)
@@ -317,9 +317,8 @@ class TestNodeDaemon(BusTest):
         b, Op.CREATE_MODEL, json.dumps({"base_model": base, "rank": 0, "lora": {}}).encode()
       )
       await self.until(lambda: node.workers[pa].op_task is not None, node)
-      pb = self.bus.plan_state.home[b]
       self.assertEqual(holder.resident, (0,))
-      self.assertNotIn(pb, node.workers)  # Rule R1: never enters GPU 0 until holder finishes parking
+      self.assertEqual(set(node.workers), {pa})  # A new worker waits for the holder to finish parking.
       before = self.bus.nodes[node.id].until
       await node.step_once(wait_ms=0)
       self.assertGreater(self.bus.nodes[node.id].until, before)
@@ -337,7 +336,7 @@ class TestNodeDaemon(BusTest):
     run = new_id()
     self.bus.create_run(Run(run, base, 4, lora=LORA))
     await self.create(run, base, node)
-    proc = self.bus.plan_state.home[run]
+    proc = self.bus.state().home[run]
     first = node.workers[proc].model.proc.pid
     # When GPU 0 is occupied, the parked 1-GPU trainer hops to GPU 1 without restarting its subprocess.
     handle = node.workers[proc]
@@ -353,7 +352,8 @@ class TestNodeDaemon(BusTest):
     os.killpg(first, signal.SIGKILL)
     await self.until(lambda: proc not in node.workers, node)
     await self.create(run, base, node)
-    self.assertNotEqual(node.workers[proc].model.proc.pid, first)
+    [restarted] = node.workers.values()
+    self.assertNotEqual(restarted.model.proc.pid, first)
 
   async def test_the_node_uploads_what_its_model_saved(self):
     with tempfile.TemporaryDirectory() as folder:
@@ -412,7 +412,7 @@ class TestNodeDaemon(BusTest):
     self.assertLessEqual(len(parks), 3)
 
   async def test_a_swap_waits_for_an_open_training_step_to_finish(self):
-    self.enterContext(patch("tinyrl.control.grants.QUANTUM_MS", 40))
+    self.enterContext(patch("tinyrl.control.scheduler.QUANTUM_MS", 40))
     node = self.node(gpus=1)
     a, b = new_id(), new_id()
     self.bus.create_run(Run(a, "tiny-a", 4, account="acct-a", lora=LORA))
@@ -499,6 +499,7 @@ class TestNodeDaemon(BusTest):
       self.assertEqual(overlap, [])
     finally:
       release.set()
+    await self.until(snap.done, node)
     await snap
     self.assertIsNotNone(self.bus.get_run(a)["snapshot"])
     self.assertEqual(overlap, [])

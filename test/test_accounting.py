@@ -7,7 +7,7 @@ from test.execution import TestNode
 from test.helpers import BusTest
 from tinyrl.node import WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Effect, Op, Reply, Role, Run
+from tinyrl.types import Effect, Op, Reply, Residency, Role, Run
 
 
 def measuring(sample):
@@ -31,7 +31,7 @@ class TestAccounting(BusTest):
     await node.bind("worker", *runs)
     if ts := node.tasks():
       await asyncio.gather(*ts)
-    spec = self.bus.plan_state.procs["worker"].spec
+    spec = self.bus.runs[runs[0]].run.spec
     return node, spec
 
   def gpu_ms(self, run):
@@ -41,6 +41,7 @@ class TestAccounting(BusTest):
     await node.tick()
     if ts := node.tasks():
       await asyncio.gather(*ts)
+    await node.tick()  # deliver completed GPU charges
 
   async def test_sampler_shares_busy_time_until_the_short_request_fails(self):
     node, spec = await self.setup_node(Role.SAMPLER, short="alice", long="alice")
@@ -177,6 +178,7 @@ class TestAccounting(BusTest):
       proc=None,
     )
     node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
+    node.workers["worker"].loaded["run"] = Residency()
     self.bus.submit_command(
       "run", Op.LOAD_WEIGHTS, b'{"uri":"tinker://run/weights/missing"}', uri="tinker://run/weights/missing"
     )

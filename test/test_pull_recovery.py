@@ -82,11 +82,13 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     turn = self.grant("trainer", (1,))
     self.node.apply(NodePlan([turn]))
     await asyncio.gather(*self.node.workers["trainer"].running.values())
-    args, kw = self.control.finish.await_args
-    self.assertEqual(args[3], turn.work[0].cmd.request_id)
-    self.assertFalse(args[4].ok)
-    self.assertIn(b"launcher failed", args[4].body)
-    self.assertTrue(kw["dead"])
+    self.control.take = AsyncMock(return_value=NodePlan())
+    self.assertTrue(await self.node.step_once())
+    [(wid, rid, result)] = self.control.take.await_args.args[2].completed
+    self.assertEqual((wid, rid), ("trainer", turn.work[0].cmd.request_id))
+    self.assertFalse(result.reply.ok)
+    self.assertIn(b"launcher failed", result.reply.body)
+    self.assertTrue(result.dead)
 
   async def test_failed_resume_reserves_its_gpu_until_the_device_process_exits(self):
     close_started, release = asyncio.Event(), asyncio.Event()
@@ -104,7 +106,8 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     self.node.apply(NodePlan([bad]))
     worker = self.node.workers["bad"]
     await asyncio.gather(*worker.running.values())
-    self.node.apply(NodePlan([other]))
+    self.control.take = AsyncMock(return_value=NodePlan([other]))
+    self.assertTrue(await self.node.step_once())
     await close_started.wait()
     try:
       self.assertEqual(worker.observe(0).current, (0,))
@@ -115,6 +118,46 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       await worker.op_task
     self.node.apply(NodePlan([other]))
     self.assertIn("other", self.node.workers)
+
+  async def test_lost_heartbeat_response_replays_every_receipt_and_charges_once(self):
+    from tinyrl.types import Completion
+
+    ledger = Ledger(":memory:")
+    self.addAsyncCleanup(ledger.aclose)
+    ledger.create_run(Run("s", "base", 2, role=Role.SAMPLER, account="team"))
+    requests = [ledger.submit_command("s", Op.SAMPLE, {}) for _ in range(3)]
+    node, boot = self.node.id, self.node.boot_id
+    [grant] = (await ledger.take(node, boot, NodeStatus(1))).grants
+    child = SimpleNamespace(close=AsyncMock(), proc=None)
+    worker = self.node.workers[grant.worker] = WorkerHandle(grant.worker, grant.spec, child, resident=(0,))
+    response = Reply(True, "application/octet-stream", b"x" * 1024)
+
+    async def finish(work):
+      return Completion(response, Charge(gpu_ms=1), work.attempt)
+
+    for item in grant.work:
+      worker.running[item.cmd.request_id, item.attempt] = asyncio.create_task(finish(item))
+    await asyncio.gather(*worker.running.values())
+    payloads = []
+
+    async def take(*args, **kw):
+      plan = await ledger.take(*args, **kw)
+      payloads.append(args[2].completed)
+      if len(payloads) == 1:
+        raise ConnectionResetError("lost reply after commit")
+      return plan
+
+    self.control.take = take
+    self.node.swept = float("inf")
+    self.assertFalse(await self.node.step_once())
+    self.assertEqual(len(worker.running), 3)
+    self.assertTrue(await self.node.step_once())
+    self.assertEqual(payloads[0], payloads[1])
+    self.assertEqual([key for _, key, _ in payloads[0]], requests)
+    self.assertFalse(worker.running)
+    self.assertFalse(ledger.node_status()[node].completed)
+    self.assertEqual(ledger.service["team"], 3)
+    self.assertEqual([await ledger.wait_for_reply(req, 0) for req in requests], [response] * 3)
 
   async def test_evicted_staged_version_is_released_before_any_gpu_is_occupied(self):
     sample = self.grant("s", (0,), WorkerSpec(Role.SAMPLER), "version-a")
@@ -134,11 +177,35 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     model = SimpleNamespace(call=AsyncMock(return_value="snap"), close=AsyncMock(), proc=None)
     local = self.node.workers["w"] = WorkerHandle("w", WorkerSpec(), model, resident=(0,))
     local.loaded["a"] = Residency(revision="a/1")
-    self.control.detach.return_value = None
-    await self.node.detach_run(local, "a", drop=True)
+    ledger = Ledger(":memory:")
+    self.addAsyncCleanup(ledger.aclose)
+    ledger.create_run(Run("a", "base", 0))
+    ledger.submit_command("a", Op.OPTIM_STEP, {})
+    owner = "w", self.node.id, self.node.boot_id
+    self.assertTrue(ledger.grant_training("a", owner, (0,)))
+    self.control.take = ledger.take
+    self.node.swept = float("inf")
+    local.op_task = asyncio.create_task(self.node.run_op(local, "detach", "a"))
+    with patch("tinyrl.node.TICK", 0):
+      async with asyncio.timeout(1):
+        while not self.node.detaching:
+          await asyncio.sleep(0)
+        await self.node.step_once()
+        await local.op_task
     model.call.assert_awaited_once()
+    self.assertIn(("a", (0,)), ledger.state().procs["w"].claims)
     self.assertEqual(local.loaded["a"].revision, "a/1")
-    self.assertEqual(self.control.detach.await_args.kwargs, {"revision": "a/1"})
+
+  async def test_early_transport_timeout_preserves_boot_and_empty_sweep_collects_all_objects(self):
+    self.control.take = AsyncMock(side_effect=[TimeoutError("early connection failure"), NodePlan(sweep=[])])
+    self.node.store.versions.return_value = {"unused"}
+    boot = self.node.boot_id
+    self.assertFalse(await self.node.step_once())
+    self.assertEqual(self.node.boot_id, boot)
+    self.assertTrue(await self.node.step_once())
+    await self.node.sweeping
+    self.node.store.sweep.assert_called_once()
+    self.assertEqual(self.node.store.sweep.call_args.args[0], {"unused"})
 
   async def test_cancelled_adapter_waiter_leaves_the_single_gpu_load_for_its_sibling(self):
     started, release = asyncio.Event(), asyncio.Event()

@@ -21,7 +21,7 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(running.cmd.request_id, ids[0])
 
     # Cache eviction leaves one sample executing. Its unstarted siblings can run on the staged replica.
-    local = LocalWorker(current=first.gpus, holding=(running.cmd.request_id,))
+    local = LocalWorker(current=first.gpus, spec=first.spec, holding=(running.cmd.request_id,))
     await ledger.take("east", "east", NodeStatus(1, workers={first.worker: local}))
     [west] = [g for g in (await ledger.take("west", "west", warm)).grants if g.work]
     west_claim = next(w for w in west.work if w.cmd.request_id == unseen.cmd.request_id)
@@ -32,7 +32,17 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
 
     # Return to the same boot and worker that owned the initial attempt.
     await ledger.take("west", "west", cold)
-    [east] = [g for g in (await ledger.take("east", "east", warm)).grants if g.work]
+    [east] = [
+      g
+      for g in (
+        await ledger.take(
+          "east",
+          "east",
+          NodeStatus(1, workers={first.worker: LocalWorker(current=first.gpus, spec=first.spec)}, staged=(version,)),
+        )
+      ).grants
+      if g.work
+    ]
     current = next(w for w in east.work if w.cmd.request_id == unseen.cmd.request_id)
     self.assertEqual(east.worker, first.worker)
     self.assertEqual(current.version, version)

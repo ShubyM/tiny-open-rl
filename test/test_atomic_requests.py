@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from test.helpers import BusTest
 from tinyrl.control.ledger import Ledger
-from tinyrl.types import Charge, NodeStatus, Op, Reply, Residency, Role, Run
+from tinyrl.types import Charge, Completion, NodeStatus, Op, Reply, Residency, Role, Run
 
 OK = Reply(True, "application/json", b"{}")
 
@@ -41,13 +41,13 @@ class TestAtomicRequests(BusTest):
     charge = Charge(busy_ms=5, gpu_ms=5)
     with patch.object(self.bus, "flush", side_effect=sqlite3.IntegrityError("simulated commit failure")):
       with self.assertRaises(sqlite3.IntegrityError):
-        self.bus.settle(req, owner, reply, charge)
+        self.bus.settle(req, owner, Completion(reply, charge))
     self.assertFalse(any(w.done() for w in watchers))
     self.assertFalse(self.bus.db.read_stability({"sequence"}, time.time()))
     self.assertFalse(self.bus.inbox.samples.replies)
     self.assertEqual(self.bus.runs[run.id].counters["cmds"], 0)
-    self.assertTrue(self.bus.settle(req, owner, reply, charge))
-    self.assertFalse(self.bus.settle(req, owner, reply, charge))
+    self.assertTrue(self.bus.settle(req, owner, Completion(reply, charge)))
+    self.assertFalse(self.bus.settle(req, owner, Completion(reply, charge)))
     (other, _), (matched, cursor) = await asyncio.gather(*watchers)
     self.assertFalse(other)
     self.assertEqual([r["request_id"] for r in matched], [req])
@@ -152,7 +152,7 @@ class TestAtomicRequests(BusTest):
     for name in ("samp-deleted", "samp-orphan", "samp-live"):
       run = Run(name, "base", 2, role=Role.SAMPLER)
       req = self.bus.submit_command(run, Op.SAMPLE, {})
-      self.assertTrue(self.bus.settle(req, None, OK))
+      self.assertTrue(self.bus.settle(req, None, Completion(OK)))
     self.bus.delete_run("samp-deleted")
     self.assertNotIn(("samp-deleted", 0), self.bus.inbox.samples.receipts)
     del self.bus.runs["samp-orphan"]
@@ -167,6 +167,6 @@ class TestAtomicRequests(BusTest):
     waiter = asyncio.create_task(self.bus.wait_for_reply(req, timeout=0.05))
     await asyncio.sleep(0)
     self.assertFalse(waiter.done())
-    self.assertTrue(other.settle(req, None, OK))
+    self.assertTrue(other.settle(req, None, Completion(OK)))
     self.assertEqual(await waiter, OK)
     self.assertEqual(self.bus.seen_request(run.id, 4), req)

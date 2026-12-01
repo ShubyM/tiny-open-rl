@@ -1,28 +1,11 @@
-"""GPU fairness from fleet service to local block selection and command order — pure data in, pure data out."""
+"""Translate fleet GPU service into account shares, run order, and sampler admissions."""
 
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
-from enum import StrEnum
 from heapq import heapify, heappop, heappush
 
-from tinyrl.types import Cmd, blocks, entry_sort_key
-
-Demand = StrEnum("Demand", "IDLE READY FINISH_STEP")  # FINISH_STEP holds GPUs across forward_backward -> optim_step
-
-
-@dataclass(frozen=True)
-class Worker:
-  gpus: int = 1
-  exclusive: bool = False
-  demand: Demand = Demand.READY
-  current: tuple[int, ...] = ()
-  bound: tuple[int, ...] = ()
-  gang: bool = False
-  hold_until: float = 0.0
-  lag: float = 0.0
-  gpu_ms: float = 0.0
+from tinyrl.types import Cmd, entry_sort_key
 
 
 def waterfill(capacity: float, demand: dict[str, float], weights: dict[str, float] | None = None) -> dict[str, float]:
@@ -96,47 +79,3 @@ def admit_samples(
       heappush(priority, (count + 1, order, a))
       break
   return [cmd for group in admitted.values() for cmd in group]
-
-
-def plan_gpus(workers: dict[str, Worker], total: int, now: float, occupied=frozenset(), exclusive=frozenset()):
-  """Choose each local worker's GPU block and the next contested quantum deadline."""
-  held = occupied | {g for w in workers.values() for g in w.current}
-  pinned = {g for w in workers.values() if w.gang for g in w.bound}
-  exclusive_waiting = any(w.exclusive and w.demand != Demand.IDLE and not w.current for w in workers.values())
-
-  keep, deadlines = {}, []
-  for name, w in workers.items():
-    if not w.current:
-      continue
-    protected = w.demand != Demand.IDLE and not exclusive_waiting
-    if protected and w.hold_until > now:
-      deadlines.append(w.hold_until)
-    if w.exclusive or (protected and (w.hold_until > now or w.demand == Demand.FINISH_STEP)):
-      keep[name] = w.current
-
-  taken = set(occupied).union(*keep.values())
-  exclusive_gpus = set(exclusive) | {g for name, block in keep.items() if workers[name].exclusive for g in block}
-  reserved, waiting = set(), False
-
-  def priority(name: str) -> tuple:
-    w = workers[name]
-    return w.exclusive, round(w.lag, 3), round(-w.gpu_ms, 3), bool(w.current), name
-
-  candidates = [name for name, w in workers.items() if name not in keep and w.demand != Demand.IDLE]
-  for name in sorted(candidates, key=priority, reverse=True):
-    w = workers[name]
-    options = [w.bound] if w.bound else blocks(total, w.gpus)
-    if free := [b for b in options if taken.isdisjoint(b) and (b == w.current or reserved.isdisjoint(b))]:
-      avoid = pinned if w.exclusive else set()
-      block = min(free, key=lambda b: (b != w.current, not avoid.isdisjoint(b), not held.isdisjoint(b)))
-      keep[name] = block
-      taken.update(block)
-      if w.exclusive:
-        exclusive_gpus.update(block)
-    else:
-      waiting = True
-      reserved.update(next((b for b in options if exclusive_gpus.isdisjoint(b)), ()))
-
-  # An uncontested resident stays warm after its quantum expires.
-  keep.update((name, w.current) for name, w in workers.items() if w.current and taken.isdisjoint(w.current))
-  return keep, min(deadlines, default=None) if waiting else None

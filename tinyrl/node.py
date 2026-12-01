@@ -11,21 +11,20 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import msgspec
 
 from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, span
 from tinyrl.storage.store import Store
 from tinyrl.types import (
-  RPC_TYPES,
   Charge,
+  Completion,
   DetachRun,
   FencedError,
   LocalWorker,
   NodePlan,
   NodeStatus,
-  Release,
   Reply,
   Residency,
   Role,
@@ -79,11 +78,12 @@ class WorkerHandle:
   def pid(self) -> int | None:
     return p.pid if (p := getattr(self.model, "proc", None)) and p.poll() is None else None
 
-  def observe(self, now: float) -> LocalWorker:
+  def observe(self, now: float, reported=()) -> LocalWorker:
+    holding = {rid: attempt for rid, attempt in self.running if rid not in reported}
     return LocalWorker(
       current=self.block,
       bound=self.bound,
-      holding=dict(self.running.keys()) if self.spec.role == Role.SAMPLER else tuple(rid for rid, _ in self.running),
+      holding=holding if self.spec.role == Role.SAMPLER else tuple(holding),
       busy=bool(self.op_task or self.broken or self.exited()),
       resident_s=now - self.resumed_at if self.resumed_at is not None else None,
       switch_s=self.switch_s,
@@ -91,6 +91,7 @@ class WorkerHandle:
       gpu_ms=self.gpu_ms,
       loaded=self.loaded.copy(),
       pid=self.pid(),
+      spec=self.spec,
     )
 
   async def ensure_gpu(self, gpus: tuple[int, ...]) -> None:
@@ -169,9 +170,11 @@ class WorkerHandle:
         return Reply.error(exc)
     return await self.model.execute(work.cmd, name, wave=self.wave, charge=charge)
 
-  async def execute(self, work: Work, gpus: tuple[int, ...], store: Store, folder=None):
+  async def execute(self, work: Work, gpus: tuple[int, ...], store: Store, folder=None, failure=None):
     cmd, charge = work.cmd, Charge()
     try:
+      if failure is not None:
+        raise failure
       with span(f"node.{self.spec.role}"):
         await self.ensure_gpu(gpus)
         if self.spec.role == Role.SAMPLER:
@@ -190,10 +193,10 @@ class WorkerHandle:
             if DEBUG:
               print(f"{self.id} {cmd.request_id} {cmd.op:24s} {charge.busy_ms:9d} ms")
         self.gpu_ms += charge.gpu_ms
-        return rep, charge, done
+        return Completion(rep, charge, work.attempt, **done)
     except Exception as exc:
       self.broken = True
-      return Reply.error(exc), None, {"dead": True}
+      return Completion(Reply.error(exc), None, work.attempt, dead=True)
 
 
 class NodeDaemon:
@@ -203,7 +206,8 @@ class NodeDaemon:
     self.gpus, self.id, self.boot_id = gpus, node or f"{socket.gethostname()}-{os.getpid()}", uuid.uuid4().hex[:12]
     self.gpu_mib = gpu_memory_mib() if gpu_mib is None else gpu_mib
     self.workers, self.staging, self.staged = {}, {}, {}
-    self.changed, self.draining, self.fenced = asyncio.Event(), False, False
+    self.detaching = {}
+    self.changed, self.draining = asyncio.Event(), False
     self.last_ok, self.lag, self.swept, self.sweeping, self.next_wake = time.monotonic(), 0.0, 0.0, None, None
 
   def notify(self) -> None:
@@ -241,41 +245,6 @@ class NodeDaemon:
     task.add_done_callback(lambda _: self.notify())
     return task
 
-  async def call(self, name: str, *args, retry: bool = False, **kw):
-    while True:
-      started = time.monotonic()
-      expires = self.last_ok + LEASE_MS / 1000
-      if started >= expires:
-        raise FencedError("lease expired")
-      try:
-        async with asyncio.timeout(expires - started):
-          res = getattr(self.control, name)(self.id, self.boot_id, *args, **kw)
-          out = await res if asyncio.iscoroutine(res) else res
-        if time.monotonic() >= max(started, self.last_ok) + LEASE_MS / 1000:
-          raise FencedError("late control response")
-        self.last_ok = max(started, self.last_ok)
-        return out
-      except FencedError:
-        raise
-      except Exception as exc:
-        if time.monotonic() - self.last_ok >= LEASE_MS / 1000:
-          raise FencedError("lease expired") from exc
-        if not retry:
-          raise
-        await asyncio.sleep(min(0.05, TICK))
-
-  async def run_work(
-    self, w: WorkerHandle, work: Work, gpus: tuple[int, ...], folder: str | None, failure=None
-  ) -> None:
-    try:
-      if failure is None:
-        rep, ch, done = await w.execute(work, gpus, self.store, folder)
-      else:
-        rep, ch, done = Reply.error(failure), None, {"dead": True}
-      await self.call("finish", w.id, work.cmd.request_id, rep, ch, retry=True, attempt=work.attempt, **done)
-    except FencedError:
-      self.fenced = True
-
   async def run_op(self, w: WorkerHandle, kind: str, run: str = "") -> None:
     try:
       if kind == "park":
@@ -286,8 +255,6 @@ class NodeDaemon:
         for rid in runs:
           try:
             await self.detach_run(w, rid, drop=kind == "detach")
-          except FencedError:
-            raise
           except Exception as exc:
             if w.exited() or getattr(w.model, "broken", False):
               raise
@@ -300,8 +267,6 @@ class NodeDaemon:
       await w.close()
       if self.workers.get(w.id) is w:
         del self.workers[w.id]
-    except FencedError:
-      self.fenced = True
     except Exception:
       w.broken = True
     finally:
@@ -311,9 +276,17 @@ class NodeDaemon:
     async with w.lock:
       state = w.loaded[run]
       live = not w.exited()
-      snapshot = await w.model.call("save_run", run, uuid.uuid4().hex) if live and state.revision else None
-      if await self.call("detach", w.id, run, snapshot, revision=state.revision, retry=True) is None:
-        return
+      if live and state.revision:
+        ref = await w.model.call("save_run", run, uuid.uuid4().hex)
+        state = replace(state, snapshot=ref)
+      ack = asyncio.get_running_loop().create_future()
+      self.detaching[w.id, run] = state, ack
+      self.notify()
+      try:
+        if not await ack:
+          return
+      finally:
+        del self.detaching[w.id, run]
       if live and drop:
         await w.model.call("drop_run", run)
       del w.loaded[run]
@@ -345,7 +318,7 @@ class NodeDaemon:
     for wid, w in list(self.workers.items()):
       if w.running or w.op_task:
         continue
-      action = Release.STOP if self.draining and not plan.grants else plan.release.get(wid)
+      action = plan.release.get(wid)
       if w.broken or w.exited():
         w.op_task = self.start_task(self.run_op(w, "close"))
       elif action:
@@ -385,13 +358,13 @@ class NodeDaemon:
         if rid not in running:
           key = rid, item.attempt
           task = w.running[key] = self.start_task(
-            self.run_work(w, item, g.gpus, self.staged.get(item.version), failure)
+            w.execute(item, g.gpus, self.store, self.staged.get(item.version), failure)
           )
-          task.add_done_callback(lambda _, w=w, key=key: w.running.pop(key, None))
+          task.add_done_callback(lambda t, w=w, key=key: w.running.pop(key, None) if t.cancelled() else None)
           running.add(rid)
 
   async def step_once(self, wait_ms: int = 0) -> bool:
-    if self.fenced or time.monotonic() - self.last_ok >= LEASE_MS / 1000:
+    if time.monotonic() - self.last_ok >= LEASE_MS / 1000:
       await (self.clear() if self.draining else self.reset())
       if self.draining:
         return False
@@ -402,9 +375,38 @@ class NodeDaemon:
       self.staged = {v: path for v, path in self.staged.items() if os.path.isdir(path)}
       due = not self.draining and time.time() - self.swept > SWEEP_S and (not self.sweeping or self.sweeping.done())
       t0 = time.monotonic()
-      workers = {wid: w.observe(t0) for wid, w in self.workers.items()}
-      status = NodeStatus(self.gpus, self.draining, self.lag, workers, tuple(self.staged), due)
-      plan = await self.call("take", status, wait_ms=idle)
+      workers, completed, size = {}, [], 0
+      for wid, w in self.workers.items():
+        reported = set()
+        for (rid, _), task in w.running.items():
+          if size < 8 * 2**20 and task.done() and not task.cancelled():
+            result = task.result()
+            completed.append((wid, rid, result))
+            size += len(result.reply.body)
+            reported.add(rid)
+        workers[wid] = w.observe(t0, reported)
+      releasing = self.detaching.copy()
+      status = NodeStatus(
+        self.gpus,
+        self.draining,
+        self.lag,
+        workers,
+        tuple(self.staged),
+        due,
+        tuple(completed),
+        tuple((wid, rid, state) for (wid, rid), (state, _) in releasing.items()),
+      )
+      deadline = self.last_ok + LEASE_MS / 1000
+      async with asyncio.timeout(max(0, deadline - time.monotonic())):
+        plan = await self.control.take(self.id, self.boot_id, status, wait_ms=idle)
+      if time.monotonic() >= deadline:
+        raise FencedError("late control response")
+      self.last_ok = t0
+      for key, (_, ack) in releasing.items():
+        if not ack.done():
+          ack.set_result(key not in plan.retry_detach)
+      for wid, rid, result in completed:
+        self.workers[wid].running.pop((rid, result.attempt), None)
       self.lag = max(0.0, time.monotonic() - t0 - idle / 1000)
       if due:
         self.swept = time.time()
@@ -418,6 +420,11 @@ class NodeDaemon:
         self.sweeping = asyncio.create_task(asyncio.to_thread(do_sweep))
       self.apply(plan)
       return True
+    except TimeoutError:
+      if time.monotonic() < self.last_ok + LEASE_MS / 1000:
+        return False
+      await (self.clear() if self.draining else self.reset())
+      return False
     except FencedError:
       await (self.clear() if self.draining else self.reset())
       return False
@@ -457,7 +464,7 @@ class NodeDaemon:
   async def reset(self) -> None:
     self.staged.clear()
     await self.clear()
-    self.fenced, self.boot_id, self.last_ok = False, uuid.uuid4().hex[:12], time.monotonic()
+    self.boot_id, self.last_ok = uuid.uuid4().hex[:12], time.monotonic()
     self.notify()
 
   async def close(self) -> None:
@@ -477,25 +484,17 @@ class ControlClient:
     if self.session and not self.session.closed:
       await self.session.close()
 
-  def __getattr__(self, method: str):
-    if method not in RPC_TYPES:
-      raise AttributeError(method)
+  async def take(self, node, boot, status, wait_ms=0):
+    import aiohttp
 
-    async def rpc(*args, **kw):
-      import aiohttp
-
-      if self.session is None or self.session.closed:
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
-      to = aiohttp.ClientTimeout(total=max(10.0, kw.get("wait_ms", 0) / 1000 + 5.0))
-      async with self.session.post(
-        f"{self.url}/internal/{method}", data=msgspec.msgpack.encode((args, kw)), timeout=to
-      ) as r:
-        if r.status == 409:
-          raise FencedError(await r.text())
-        r.raise_for_status()
-        return msgspec.msgpack.decode(await r.read(), type=RPC_TYPES[method])
-
-    return rpc
+    if self.session is None or self.session.closed:
+      self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
+    body = msgspec.msgpack.encode((node, boot, status, wait_ms))
+    async with self.session.post(f"{self.url}/internal/take", data=body) as response:
+      if response.status == 409:
+        raise FencedError(await response.text())
+      response.raise_for_status()
+      return msgspec.msgpack.decode(await response.read(), type=NodePlan)
 
 
 def main():

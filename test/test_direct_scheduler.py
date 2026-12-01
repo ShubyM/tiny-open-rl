@@ -1,0 +1,222 @@
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from tinyrl.control.ledger import Ledger
+from tinyrl.types import (
+  Checkpoint,
+  Completion,
+  Grant,
+  LocalWorker,
+  NodePlan,
+  NodeStatus,
+  Op,
+  Reply,
+  Residency,
+  Role,
+  Run,
+)
+
+
+class TestDirectScheduler(unittest.IsolatedAsyncioTestCase):
+  async def test_custom_fifo_policy_produces_real_training_and_sampling_grants(self):
+    def fifo(ledger, node):
+      if not ledger.nodes[node].status.gpus or any(ledger.inbox.owned()):
+        return NodePlan()
+      call = min((head for rid in ledger.runs if (head := ledger.inbox.head(rid))), key=lambda c: c.seq, default=None)
+      if not call:
+        return NodePlan()
+      owner = ("custom-worker", node, ledger.nodes[node].boot_id)
+      run = ledger.runs[call.cmd.run].run
+      work = (
+        [ledger.inbox.claim(call, owner, (0,))] if call.sample else ledger.grant_training(call.cmd.run, owner, (0,))
+      )
+      return NodePlan([Grant(owner[0], run.spec, (0,), tuple(work))])
+
+    ledger = Ledger(":memory:", scheduler=fifo)
+    self.addAsyncCleanup(ledger.aclose)
+    ledger.create_run(Run("trainer", "base", 4))
+    ledger.create_run(Run("sampler", "base", 4, role=Role.SAMPLER))
+    training = ledger.submit_command("trainer", Op.OPTIM_STEP, b"{}")
+    sample = ledger.submit_command("sampler", Op.SAMPLE, b"{}")
+    status = NodeStatus(1)
+    for request in (training, sample):
+      [grant] = (await ledger.take("node", "boot", status)).grants
+      [work] = grant.work
+      self.assertEqual((work.cmd.request_id, grant.worker), (request, "custom-worker"))
+      self.assertTrue(ledger.finish("node", "boot", grant.worker, request, Reply(True, "json", b"{}")))
+      self.assertTrue((await ledger.wait_for_reply(request, 0)).ok)
+
+
+class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
+  async def asyncSetUp(self):
+    self.ledger = Ledger(":memory:")
+    self.addAsyncCleanup(self.ledger.aclose)
+
+  async def pull(self, node, capacity, workers=None, versions=()):
+    return await self.ledger.take(node, "boot", NodeStatus(capacity, workers=workers or {}, staged=versions))
+
+  def submit(self, run, op=Op.OPTIM_STEP):
+    if run.id not in self.ledger.runs:
+      self.ledger.create_run(run)
+    return self.ledger.submit_command(run.id, op, b"{}")
+
+  async def test_workers_are_born_on_grant_and_gangs_wait_for_a_capable_node(self):
+    self.ledger.create_run(run := Run("wide", "m", 0, gpus=2))
+    self.assertFalse(self.ledger.state().procs)
+    self.submit(run)
+    self.assertFalse((await self.pull("small", 1)).grants)
+    self.assertFalse(self.ledger.state().procs)
+    [grant] = (await self.pull("wide", 2)).grants
+    self.assertEqual(grant.gpus, (0, 1))
+    self.assertEqual(self.ledger.state().home, {"wide": grant.worker})
+    self.assertNotIn("home", self.ledger.meta.get("plan", {}))
+
+  async def test_full_model_and_its_sampler_prefer_a_shared_host_with_room(self):
+    await self.pull("a", 1)
+    await self.pull("b", 2)
+    req = self.submit(Run("train", "base", 0))
+    self.assertFalse((await self.pull("a", 1)).grants)
+    [trainer] = (await self.pull("b", 2)).grants
+    self.ledger.finish("b", "boot", trainer.worker, req, Reply(True, "json", b"{}"), revision=req)
+    resident = LocalWorker(
+      current=trainer.gpus, bound=trainer.gpus, spec=trainer.spec, loaded={"train": Residency(revision=req)}
+    )
+    self.submit(Run("sample", "base", 0, role=Role.SAMPLER, train_run="train"), Op.SAMPLE)
+    [sample] = (await self.pull("b", 2, {trainer.worker: resident})).grants
+    self.assertTrue(set(sample.gpus).isdisjoint(trainer.gpus))
+
+  async def test_replicas_follow_sequence_and_adapter_limits_and_exclusive_sessions_stay_single(self):
+    await self.pull("a", 1)
+    await self.pull("b", 1)
+    self.ledger.create_run(Run("parent", "m", 4))
+    exclusive = Run("exclusive", "m", 4, role=Role.SAMPLER, exclusive=True, train_run="parent")
+    with patch("tinyrl.types.MAX_SEQS", 1):
+      for _ in range(4):
+        self.submit(exclusive, Op.SAMPLE)
+      [first] = (await self.pull("a", 1)).grants
+      self.assertFalse((await self.pull("b", 1)).grants)
+      self.assertEqual(self.ledger.state().procs_of(exclusive.id), [first.worker])
+      self.ledger.delete_run(exclusive.id)
+      for r in ("x", "y"):
+        uri = f"tinker://parent/sampler_weights/{r}"
+        with self.ledger.db:
+          self.ledger.checkpoints[uri] = Checkpoint(uri, r, 0)
+        self.submit(Run(r, "m", 0, role=Role.SAMPLER, model_path=uri), Op.SAMPLE)
+      [one] = (await self.pull("a", 1, versions=("x", "y"))).grants
+      [two] = (await self.pull("b", 1, versions=("x", "y"))).grants
+      self.assertNotEqual(one.worker, two.worker)
+      self.assertEqual({one.work[0].version, two.work[0].version}, {"x", "y"})
+
+  async def test_successive_last_completions_leave_one_warm_sampler(self):
+    await self.pull("a", 1)
+    await self.pull("b", 1)
+    sampler = Run("s", "base", 4, role=Role.SAMPLER)
+    with patch("tinyrl.types.MAX_SEQS", 1):
+      for _ in range(2):
+        self.submit(sampler, Op.SAMPLE)
+      [first] = (await self.pull("a", 1)).grants
+      [second] = (await self.pull("b", 1)).grants
+      releases = []
+      for node, grant in (("a", first), ("b", second)):
+        (work,) = grant.work
+        worker = LocalWorker(current=grant.gpus, spec=grant.spec)
+        result = Completion(Reply(True, "json", b"{}"), attempt=work.attempt)
+        status = NodeStatus(1, workers={grant.worker: worker}, completed=((grant.worker, work.cmd.request_id, result),))
+        plan = await self.ledger.take(node, "boot", status)
+        releases.extend(plan.release)
+    self.assertEqual(releases, [second.worker])
+
+  async def test_exclusive_prefers_a_free_card_outside_a_parked_gang_binding(self):
+    wide = Run("wide", "wide", 0, gpus=2)
+    req = self.submit(wide)
+    [g] = (await self.pull("n", 4)).grants
+    self.assertEqual(g.gpus, (0, 1))
+    self.ledger.finish("n", "boot", g.worker, req, Reply(True, "json", b"{}"), revision=req)
+    parked = LocalWorker(spec=g.spec, bound=g.gpus, loaded={"wide": Residency(revision=req)})
+    self.submit(Run("ex", "ex", 0, exclusive=True))
+    [ex] = (await self.pull("n", 4, {g.worker: parked})).grants
+    self.assertEqual(ex.gpus, (2,))
+    self.submit(wide)
+    [next_wide] = (
+      await self.pull(
+        "n",
+        4,
+        {g.worker: parked, ex.worker: LocalWorker(spec=ex.spec, current=ex.gpus, holding=(ex.work[0].cmd.request_id,))},
+      )
+    ).grants
+    self.assertEqual((next_wide.worker, next_wide.gpus), (g.worker, (0, 1)))
+
+  async def test_exact_clean_residency_survives_an_obsolete_node_report(self):
+    run = Run("run", "m", 4)
+    req = self.submit(run)
+    [g] = (await self.pull("src", 1)).grants
+    self.ledger.finish("src", "boot", g.worker, req, Reply(True, "json", b"{}"), revision=req)
+    self.assertTrue(self.ledger.detach("src", "boot", g.worker, run.id, "snapshot", revision=req))
+    old = LocalWorker(spec=g.spec, current=g.gpus, loaded={run.id: Residency(revision=req)})
+    await self.pull("src", 1, {g.worker: old})
+    self.assertNotIn(run.id, self.ledger.state().home)
+    matching = replace(old, loaded={run.id: Residency(snapshot="snapshot")})
+    await self.pull("src", 1, {g.worker: matching})
+    self.assertEqual(self.ledger.state().home[run.id], g.worker)
+    self.submit(run)
+    stale_peer = replace(old, current=(1,))
+    [restored] = (await self.pull("src", 2, {"a-stale": stale_peer, g.worker: matching})).grants
+    self.assertEqual((restored.worker, restored.work[0].snapshot), (g.worker, "snapshot"))
+
+  async def test_a_shrinking_host_publishes_the_exact_dirty_snapshot_before_the_new_host_runs(self):
+    run = Run("gang", "m", 4, gpus=2)
+    first = self.submit(run)
+    [g] = (await self.pull("a", 2)).grants
+    self.assertTrue(self.ledger.finish("a", "boot", g.worker, first, Reply(True, "json", b"{}"), revision=first))
+    observed = {g.worker: LocalWorker(spec=g.spec, bound=g.gpus, loaded={run.id: Residency(revision=first)})}
+    await self.pull("a", 1, observed)
+    await self.pull("b", 2)
+    second = self.submit(run)
+    self.assertFalse((await self.pull("b", 2)).grants)
+    release = await self.pull("a", 1, observed)
+    self.assertEqual(release.release[g.worker].run, run.id)
+    self.assertTrue(self.ledger.detach("a", "boot", g.worker, run.id, "v", revision=first))
+    [moved] = (await self.pull("b", 2)).grants
+    self.assertEqual((moved.gpus, moved.work[0].cmd.request_id, moved.work[0].snapshot), ((0, 1), second, "v"))
+
+  async def test_a_waiting_gang_reserves_only_its_usable_block_behind_an_exclusive(self):
+    exclusive = Run("exclusive", "ex", 0, exclusive=True)
+    busy = Run("busy", "busy", 0)
+    gang = Run("gang", "wide", 0, gpus=2)
+    small = Run("small", "small", 0)
+    e = self.submit(exclusive)
+    [x] = (await self.pull("n", 4)).grants
+    self.assertTrue(self.ledger.finish("n", "boot", x.worker, e, Reply(True, "json", b"{}"), revision=e))
+    ex = LocalWorker(spec=x.spec, current=(0,), bound=(0,), loaded={exclusive.id: Residency(revision=e)})
+    request = self.submit(busy)
+    [b] = self.ledger.grant_training(busy.id, ("busy", "n", "boot"), (3,))
+    self.assertEqual(b.cmd.request_id, request)
+    running = LocalWorker(spec=busy.spec, current=(3,), bound=(3,), holding=(request,))
+    self.submit(gang)
+    self.submit(small)
+    observing = {x.worker: ex, "busy": running}
+    [narrow] = (await self.pull("n", 4, observing)).grants
+    self.assertEqual((narrow.gpus, narrow.work[0].cmd.run), ((1,), small.id))
+    self.assertTrue(self.ledger.finish("n", "boot", "busy", request, Reply(True, "json", b"{}")))
+    observing["busy"] = replace(running, current=(), holding=())
+    observing[narrow.worker] = LocalWorker(
+      spec=narrow.spec, current=narrow.gpus, holding=(narrow.work[0].cmd.request_id,)
+    )
+    [wide] = (await self.pull("n", 4, observing)).grants
+    self.assertEqual((wide.gpus, wide.work[0].cmd.run), ((2, 3), gang.id))
+
+  async def test_two_small_lora_sessions_share_the_single_existing_adapter_worker(self):
+    await self.pull("a", 1)
+    await self.pull("b", 1)
+    runs = [Run(s, "base", 4, role=Role.SAMPLER) for s in ("first", "second")]
+    for r in runs:
+      self.submit(r, Op.SAMPLE)
+    [wave] = (await self.pull("a", 1)).grants
+    self.assertEqual({w.cmd.run for w in wave.work}, {"first", "second"})
+    self.submit(runs[0], Op.SAMPLE)
+    self.assertFalse((await self.pull("b", 1)).grants)
+    local = LocalWorker(spec=wave.spec, current=wave.gpus, holding={w.cmd.request_id: w.attempt for w in wave.work})
+    [topup] = (await self.pull("a", 1, {wave.worker: local})).grants
+    self.assertEqual(topup.worker, wave.worker)
+    self.assertEqual(self.ledger.state().procs_of(runs[1].id), [wave.worker])

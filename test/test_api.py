@@ -223,7 +223,7 @@ class TestAPI(BusTest):
     full = await self.create_model(session_id=session.json()["session_id"])
     self.assertEqual((self.bus.get_run(full))["rank"], 0)
     state = self.bus.state()
-    self.assertEqual(state.runs(self.worker(full)), [full])
+    self.assertEqual([r for r, wid in state.home.items() if wid == state.home[full]], [full])
 
   async def test_delete(self):
     run_id = await self.create_model()
@@ -416,6 +416,7 @@ class TestAPI(BusTest):
       await self.post("save_weights_for_sampler", json={"model_id": excl_id, "sampling_session_seq_id": 0})
     )
     samp_id = saved.json()["sampling_session_id"]
+    await self.exercise_sampler(samp_id)
 
     await self.bus.take("node-1", "b1", NodeStatus(8))
     self.start_maintenance()
@@ -434,9 +435,42 @@ class TestAPI(BusTest):
     data = await self.scheduling_until(lambda d: worker not in d["state"]["procs"])
     self.assertNotIn(run_id, data["state"]["jobs"])
 
+  async def exercise_sampler(self, sid):
+    req = await self.post(
+      "asample",
+      json={
+        "sampling_session_id": sid,
+        "prompt": {"chunks": [{"type": "encoded_text", "tokens": [1, 2]}]},
+        "sampling_params": {"max_tokens": 1},
+      },
+    )
+    await self.drain(sid)
+    self.assertTrue((await self.bus.wait_for_reply(req.json()["request_id"], 0)).ok)
+    await self.node.tick()
+
+  async def test_idle_sampling_session_lists_observed_compatible_workers(self):
+    async def create_idle():
+      return (await self.post("create_sampling_session", json={"base_model": "tiny"})).json()["sampling_session_id"]
+
+    first = await create_idle()
+
+    async def info(sid):
+      return await self.http.get(f"/api/v1/runs/{sid}")
+
+    self.assertEqual((await info(first)).json()["procs"], [])
+    await self.exercise_sampler(first)
+    [worker] = (await info(first)).json()["procs"]
+    second = await create_idle()
+    self.assertEqual((await info(second)).json()["procs"], [worker])
+    inspected = (await self.http.get("/api/v1/scheduling")).json()["state"]
+    self.assertEqual(set(inspected), {"procs", "home", "jobs", "lag", "seen", "service", "weights"})
+    self.assertEqual(set(inspected["jobs"][second]), {"spec", "backlog"})
+    self.assertEqual(inspected["procs"][worker]["node"], self.node.id)
+
   async def scheduling_until(self, done, tries: int = 100) -> dict:
     """GET /api/v1/scheduling until `done` says yes about it."""
     for _ in range(tries):
+      await self.node.tick()
       data = (await self.http.get("/api/v1/scheduling")).json()
       if data["state"] and done(data):
         return data
@@ -461,6 +495,7 @@ class TestAPI(BusTest):
     saved = await self.post("save_weights_for_sampler", json={"model_id": excl, "sampling_session_seq_id": 0})
     sid = (await self.result(saved)).json()["sampling_session_id"]
     self.assertEqual(await self.sampler_runs(), [sid])
+    await self.exercise_sampler(sid)
     sampler = self.worker(sid)
 
     await self.bus.take("n8", "b8", NodeStatus(8))

@@ -1,27 +1,51 @@
-"""Pure cluster placement and EEVDF lag update (`run -> proc -> node`). Zero I/O, zero locks."""
+"""Place queued work using observed GPU blocks, accepted claims, and measured account service."""
 
 from __future__ import annotations
 
-import itertools
-from collections import defaultdict
-from dataclasses import dataclass, field, replace
-from typing import NamedTuple
+import uuid
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, field
+from enum import IntEnum
+from functools import cached_property
+from itertools import chain
+from math import ceil
 
-import msgspec
-
-from tinyrl.control.fairness import update_lag
+from tinyrl import types
+from tinyrl.control.fairness import admit_samples, update_lag, waterfill
 from tinyrl.helpers import getenv
-from tinyrl.types import MAX_LORAS, MAX_SEQS, Ev, Owner, Role
+from tinyrl.types import (
+  MAX_SEQS,
+  DetachRun,
+  Ev,
+  Grant,
+  LocalWorker,
+  NodePlan,
+  Op,
+  Owner,
+  Release,
+  Role,
+  blocks,
+  entry_sort_key,
+)
 from tinyrl.types import WorkerSpec as Spec
 
 REBALANCE_MS = getenv("REBALANCE_MS", 20_000)
-PLAN_FIELDS = ("made", "procs", "home", "lag", "seen", "weights")
+QUANTUM_MS, MAX_QUANTUM_MS = getenv("QUANTUM_MS", 2000), getenv("MAX_QUANTUM_MS", 15000)
+CYCLE_GRACE = getenv("CYCLE_GRACE_MS", 100) / 1000
+SWITCH_BUDGET = max(0.01, getenv("SWITCH_BUDGET", 0.1))
 
 
-@dataclass
-class Proc:
-  spec: Spec = Spec()
-  node: str | None = None
+@dataclass(eq=False)
+class Slot:
+  node: str
+  worker: str
+  spec: Spec
+  view: LocalWorker = field(default_factory=LocalWorker)
+  claims: list = field(default_factory=list)
+  block: tuple = ()  # Protected by a grant, a physical operation, or the current GPU turn.
+
+  def occupied(self):
+    return self.claims[0][1] if self.claims else self.view.current
 
 
 @dataclass
@@ -35,9 +59,8 @@ class Job:
 
 @dataclass
 class State:
-  made: int = 0
   nodes: dict[str, int] = field(default_factory=dict)
-  procs: dict[str, Proc] = field(default_factory=dict)
+  procs: dict[str, Slot] = field(default_factory=dict)
   home: dict[str, str] = field(default_factory=dict)  # training run -> single trainer proc
   jobs: dict[str, Job] = field(default_factory=dict)
   lag: dict[str, float] = field(default_factory=dict)
@@ -45,12 +68,26 @@ class State:
   service: dict[str, float] = field(default_factory=dict)
   weights: dict[str, float] = field(default_factory=dict)
 
-  def runs(self, proc: str) -> list[str]:
-    if not (p := self.procs.get(proc)):
-      return []
-    if p.spec.role == Role.SAMPLER:
-      return sorted(r for r, j in self.jobs.items() if j.spec == p.spec)
-    return sorted(r for r, o in self.home.items() if o == proc)
+  def describe(self, nodes):
+    procs = {
+      wid: {
+        "spec": asdict(w.spec),
+        "node": w.node,
+        **({"pid": w.view.pid} if w.view.pid else {}),
+        **({"gpus": list(w.view.current)} if w.view.current else {}),
+      }
+      for wid, w in self.procs.items()
+      if w.node in nodes
+    }
+    return {
+      "procs": procs,
+      "home": {r: wid for r, wid in self.home.items() if wid in procs},
+      "jobs": {r: {"spec": asdict(j.spec), "backlog": j.backlog} for r, j in self.jobs.items()},
+      "lag": self.lag,
+      "seen": self.seen,
+      "service": self.service,
+      "weights": self.weights,
+    }
 
   def procs_of(self, run: str) -> list[str]:
     if not (j := self.jobs.get(run)):
@@ -59,106 +96,14 @@ class State:
       return [n for n, p in sorted(self.procs.items()) if p.spec == j.spec]
     return [p] if (p := self.home.get(run)) in self.procs else []
 
-  def busy(self, proc: str) -> bool:
-    return any(self.jobs[r].backlog > 0 for r in self.runs(proc))
-
   def account(self, run: str) -> str:
     if (job := self.jobs.get(run)) is None:
       return run
     return job.account or (self.account(job.train_run) if job.train_run in self.jobs else run)
 
-  def lag_of(self, proc: str) -> float:
-    return max((self.ready_lag(r) for r in self.runs(proc) if self.jobs[r].backlog > 0), default=0.0)
-
   def ready_lag(self, run: str) -> float:
     account = self.account(run)
     return self.lag.get(account, 0.0) - max(0.0, self.service.get(account, 0.0) - self.seen.get(account, 0.0))
-
-  def procs_on(self, node: str, skip: str = "") -> list[tuple[str, Proc]]:
-    return [(n, p) for n, p in self.procs.items() if p.node == node and n != skip]
-
-  def used(self, node: str) -> int:
-    return sum(p.spec.gpus for _, p in self.procs_on(node))
-
-  def excl_used(self, node: str, skip: str = "") -> int:
-    return sum(p.spec.gpus for _, p in self.procs_on(node, skip) if p.spec.exclusive)
-
-  def busy_gpus(self, node: str, skip: str = "") -> int:
-    return sum(p.spec.gpus for n, p in self.procs_on(node, skip) if not p.spec.exclusive and self.busy(n))
-
-  def spare(self, node: str) -> int:
-    return self.nodes[node] - self.excl_used(node) - self.busy_gpus(node)
-
-  def can_host(self, node: str, spec: Spec, skip: str = "", spare: bool = False) -> bool:
-    return (self.used(node) if spare else self.excl_used(node, skip)) + spec.gpus <= self.nodes[node]
-
-  def add_proc(self, spec: Spec, node: str | None = None) -> str:
-    self.made = next(n for n in itertools.count(self.made + 1) if f"p{n}" not in self.procs)
-    self.procs[name := f"p{self.made}"] = Proc(spec, node)
-    return name
-
-
-def from_plan(plan: dict) -> State:
-  return msgspec.convert({k: plan[k] for k in PLAN_FIELDS if k in plan}, State)
-
-
-def to_plan(s: State) -> dict:
-  return msgspec.to_builtins({k: getattr(s, k) for k in PLAN_FIELDS})
-
-
-def choose_node(s: State, proc: str, only_spare: bool = False) -> str | None:
-  """Pick a node for `proc`: room for a full-FT sampler pair first, then its trainer's node, then least used."""
-  spec = s.procs[proc].spec
-  preferred = {s.procs[p].node for r in s.runs(proc) if (p := s.home.get(s.jobs[r].train_run or ""))}
-  sampled = {j.train_run for j in s.jobs.values()}
-
-  def rank(node: str) -> tuple:
-    unpaired = [n for n, p in s.procs_on(node) if p.spec.role == Role.TRAINER and not p.spec.lora]
-    reserved = sum(s.procs[n].spec.gpus for n in unpaired if not (sampled & set(s.runs(n))))
-    used, capacity = s.used(node), s.nodes[node]
-    paired = spec.gpus * (2 if spec.role == Role.TRAINER and not spec.lora else 1)
-    return capacity - used - reserved < paired, node not in preferred, used / capacity
-
-  return min((n for n in sorted(s.nodes) if s.can_host(n, spec, spare=only_spare)), key=rank, default=None)
-
-
-class HostLoad(NamedTuple):
-  used: int = 0
-  exclusive: int = 0
-  busy: int = 0
-  floor: float = float("inf")
-
-
-def rebalance_loads(s, credit):
-  loads = dict.fromkeys(s.nodes, HostLoad())
-  for name, p in s.procs.items():
-    if p.node in loads:
-      used, excl, busy, floor = loads[p.node]
-      width = p.spec.gpus
-      if p.spec.exclusive:
-        excl += width
-      elif name in credit:
-        busy += width
-        floor = min(floor, credit[name])
-      loads[p.node] = HostLoad(used + width, excl, busy, floor)
-  return loads
-
-
-def rebalance_target(s, name, credit, loads):
-  p = s.procs[name]
-  here, capacity, width = loads[p.node], s.nodes[p.node], p.spec.gpus
-  if name not in credit or here.busy <= capacity - here.exclusive:
-    return None
-  fit = [n for n in sorted(loads) if s.nodes[n] - loads[n].exclusive >= width]
-  if spare := [n for n in fit if s.nodes[n] - loads[n].exclusive - loads[n].busy >= width]:
-    return min(spare, key=lambda n: loads[n].used / s.nodes[n])
-  origin = (round((here.busy - width) / max(1, capacity - here.exclusive), 6), round(here.floor, 3))
-  options = [
-    (round(loads[n].busy / max(1, s.nodes[n] - loads[n].exclusive), 6), round(loads[n].floor, 3), n)
-    for n in fit
-    if credit[name] - loads[n].floor >= REBALANCE_MS - 1e-9
-  ]
-  return min((option for option in options if option[:2] < origin), default=(0, 0, None))[2]
 
 
 def demand(s: State, cap: float) -> dict[str, float]:
@@ -171,96 +116,346 @@ def demand(s: State, cap: float) -> dict[str, float]:
   return want
 
 
-def drop_lost(s: State, out: list) -> None:
-  s.home = {r: p for r, p in s.home.items() if r in s.jobs}
-  for name, p in sorted(s.procs.items()):
-    if p.node and (p.node not in s.nodes or not s.can_host(p.node, p.spec, name)):
-      p.node = None
-      out.append((Ev.UNPLACED, {"proc": name, "rule": "place.node_lost"}))
+def projected_lag(state, slots, capacity, desired):
+  reserved = Counter(state.service)
+  for w in slots:
+    if w.claims:
+      for account, k in Counter(state.account(r) for r, _ in w.claims).items():
+        reserved[account] += k * w.spec.gpus * QUANTUM_MS / len(w.claims)
+  projected, _ = update_lag(state.lag, state.seen, reserved, capacity, desired, state.weights)
+  return lambda r: projected.get(state.account(r), 0)
 
 
-def assign(s: State, out: list) -> None:
-  for r, j in sorted(s.jobs.items()):
-    if j.spec.role == Role.TRAINER and r not in s.home:
-      match = [n for n, p in sorted(s.procs.items()) if j.spec.shareable and p.spec == j.spec]
-      s.home[r] = target = min(match, key=lambda n: len(s.runs(n))) if match else s.add_proc(j.spec)
-      out.append((Ev.ASSIGNED, {"run": r, "proc": target}))
+@dataclass
+class Host:
+  name: str
+  gpus: int
+  staged: set[str]
+  slots: list[Slot] = field(default_factory=list)
+  shares: dict[str, float] = field(default_factory=dict)
+  reserved: set[int] = field(default_factory=set)
+  unpaired: int = 0
+
+  @cached_property
+  def pressure(self):
+    return sum(self.shares.values()) / self.gpus
 
 
-def merge_and_split(s: State, out: list) -> None:
-  compatible = defaultdict(list)
-  for name, p in s.procs.items():
-    compatible[p.spec].append(name)
-  for name, p in sorted(list(s.procs.items())):
-    if p.spec.role != Role.TRAINER or not p.spec.shareable or not p.node:
-      continue
-    others = sorted(q for q in compatible[p.spec] if q != name)
-    if not others and len(s.runs(name)) < 2:
-      continue
-    idle_dup = not s.busy(name) and s.used(p.node) > s.nodes[p.node]
-    busy_dup = s.spare(p.node) < 0 and not any(s.spare(n) >= p.spec.gpus for n in s.nodes)
-    if (idle_dup or busy_dup) and others:
-      for r in s.runs(name):
-        s.home[r] = others[0]
-        out.append((Ev.ASSIGNED, {"run": r, "proc": others[0]}))
-      continue
-    while len(busy := [r for r in s.runs(name) if s.jobs[r].backlog > 0]) >= 2 and (node := choose_node(s, name, True)):
-      s.home[busy[-1]] = q = s.add_proc(p.spec, node)
-      compatible[p.spec].append(q)
-      out.append((Ev.ASSIGNED, {"run": busy[-1], "proc": q}))
-      out.append((Ev.PLACED, {"proc": q, "node": node, "rule": "place.split"}))
+@dataclass
+class Pool:
+  runs: list[str]
+  copies: int
 
 
-def size_samplers(s: State, out: list) -> None:
-  by_spec: dict[Spec, list[Job]] = {}
-  for _, j in sorted(s.jobs.items()):
-    if j.spec.role == Role.SAMPLER:
-      by_spec.setdefault(j.spec, []).append(j)
-  for spec, js in by_spec.items():
-    pool = [n for n, p in sorted(s.procs.items()) if p.spec == spec]
-    placed, ready = [n for n in pool if s.procs[n].node], [j for j in js if j.backlog > 0]
-    by_seqs = (sum(j.backlog for j in ready) + MAX_SEQS - 1) // MAX_SEQS
-    by_slots = (len(ready) + (cap := MAX_LORAS if spec.lora else 1) - 1) // cap
-    want = 1 if spec.exclusive else max(1, by_seqs, by_slots)
-    keep = placed[:want] if placed else (pool[:1] or [s.add_proc(spec)])
-    for name in pool:
-      if name not in keep and s.procs.pop(name).node:
-        out.append((Ev.UNPLACED, {"proc": name, "rule": "place.scale_in"}))
-    if want > 1 and s.procs[keep[0]].node is None and (node := choose_node(s, keep[0])):
-      s.procs[keep[0]].node = node
-      out.append((Ev.PLACED, {"proc": keep[0], "node": node, "rule": "place.new"}))
-    if s.procs[keep[0]].node:
-      while len(keep) < want and (node := choose_node(s, keep[0], True)):
-        keep.append(q := s.add_proc(spec, node))
-        out.append((Ev.PLACED, {"proc": q, "node": node, "rule": "place.scale_out"}))
+Availability = IntEnum("Availability", "READY STAGING WAITING")
+Transition = IntEnum("Transition", "RUN RESUME RESTORE START PARK TRANSFER")
+Layout = IntEnum("Layout", "FIT REMOTE_FROM_TRAINER NO_PAIR_ROOM BLOCKS_GANG")
 
 
-def collect_and_place(s: State, out: list) -> None:
-  held = {j.owner[0] for j in s.jobs.values() if j.owner and j.owner[1] in s.nodes}
-  for name in [n for n in sorted(s.procs) if not s.runs(n) and n not in held]:
-    if s.procs.pop(name).node:
-      out.append((Ev.UNPLACED, {"proc": name, "rule": "place.emptied"}))
-  for name in sorted(n for n, p in s.procs.items() if p.node is None):
-    if node := choose_node(s, name):
-      s.procs[name].node = node
-      out.append((Ev.PLACED, {"proc": name, "node": node, "rule": "place.new"}))
+@dataclass
+class Offer:
+  host: Host
+  block: tuple[int, ...]
+  slot: Slot | None
+  occupants: list[Slot]
+  when: Availability
+  transition: Transition
+  layout: Layout
+  load: float
+
+  def priority(self):
+    return self.when, self.transition, self.layout, self.load
 
 
-def rebalance(s: State, out: list) -> None:
-  credit = {name: s.lag_of(name) for name in s.procs if s.busy(name)}
-  loads = rebalance_loads(s, credit)
-  for name, p in sorted(s.procs.items()):
-    if p.node and not p.spec.exclusive and (target := rebalance_target(s, name, credit, loads)):
-      p.node = target
-      out.append((Ev.PLACED, {"proc": name, "node": target, "rule": "place.rebalance"}))
-      loads = rebalance_loads(s, credit)
+class Match:
+  """Simulate the fleet allocation for this pull, then claim the work selected on the requesting node."""
+
+  def __init__(self, ledger, requester):
+    self.db, self.here, self.s = ledger, requester, ledger.state()
+    self.hosts = {n: Host(n, gpus, set(ledger.nodes[n].status.staged)) for n, gpus in sorted(self.s.nodes.items())}
+    groups, self.stage, self.deadlines = defaultdict(list), set(), []
+    self.actions, self.grants = {}, []
+    self.fair = ledger.run_priorities(self.s)
+    train = ledger.inbox.heads(r for r, j in self.s.jobs.items() if j.spec.role == Role.TRAINER)
+    self.pending = {r: [(row.cmd, None)] for r, row in train.items()}
+    for r, job in self.s.jobs.items():
+      if job.spec.role == Role.SAMPLER:
+        groups[job.spec].append(r)
+        if ready := list(ledger.inbox.sample_heads(r)):
+          self.pending[r] = ready
+    self.pools = {}
+    for spec, runs in groups.items():
+      live = [self.s.jobs[r].backlog for r in runs if self.s.jobs[r].backlog]
+      copies = (
+        max(1, ceil(sum(live) / types.MAX_SEQS), ceil(len(live) / (types.MAX_LORAS if spec.lora else 1)))
+        if spec.elastic
+        else 1
+      )
+      self.pools[spec] = Pool(runs, copies)
+    subscribed = {j.train_run for j in self.s.jobs.values() if j.train_run}
+    for w in self.s.procs.values():
+      if not (host := self.hosts.get(w.node)):
+        continue
+      host.slots.append(w)
+      if (
+        w.spec.role == Role.TRAINER and not w.spec.lora and w.view.loaded and not subscribed.intersection(w.view.loaded)
+      ):
+        host.unpaired += w.spec.gpus
+      if w.claims:
+        w.block = w.occupied()
+      elif w.view.current:
+        compatible = groups.get(w.spec, w.view.loaded)
+        busy = [r for r in compatible if r in self.pending]
+        close = any(
+          r in w.view.loaded and w.view.loaded[r].open_grad and self.pending[r][0][0].op == Op.OPTIM_STEP for r in busy
+        )
+        grace = w.spec.role == Role.TRAINER and w.view.idle_s is not None and w.view.idle_s < CYCLE_GRACE
+        if grace:
+          self.deadlines.append(CYCLE_GRACE - w.view.idle_s)
+          close |= not busy and any(state.open_grad for state in w.view.loaded.values())
+        quantum = min(MAX_QUANTUM_MS / 1000, max(QUANTUM_MS / 1000, w.view.switch_s / SWITCH_BUDGET))
+        remaining = max(0, quantum - w.view.resident_s) if w.view.resident_s is not None else 0
+        if w.spec.exclusive or w.view.busy or (busy or grace) and (close or remaining):
+          w.block = w.view.current
+          if remaining:
+            self.deadlines.append(remaining)
+    self.capacity = sum(self.s.nodes.values())
+    self.demand = demand(self.s, self.capacity)
+
+    rates = waterfill(self.capacity, self.demand, self.s.weights)
+    participants = Counter(self.s.account(r) for r, j in self.s.jobs.items() if j.backlog)
+    for r, name in self.s.home.items():
+      if self.s.jobs[r].backlog and (w := self.s.procs.get(name)) and w.node in self.hosts:
+        account = self.s.account(r)
+        self.hosts[w.node].shares[r] = rates.get(account, 0) / participants[account]
+
+  def slots(self):
+    return chain.from_iterable(h.slots for h in self.hosts.values())
+
+  def may_move(self, run, source, target):
+    """Move dirty weights for capacity or sustained entitlement imbalance across hosts."""
+    if source == target.name or source not in self.hosts:
+      return True
+    origin = self.hosts[source]
+    occupied = {g for w in origin.slots if w.spec.exclusive and run not in w.view.loaded for g in w.occupied()}
+    if not any(occupied.isdisjoint(b) for b in blocks(origin.gpus, self.s.jobs[run].spec.gpus)):
+      return True
+    if not target.shares:
+      return len(origin.shares) > 1
+    difference = origin.pressure - target.pressure
+    if difference <= 1e-6:
+      return False
+    floor = min(map(self.s.ready_lag, target.shares))
+    return difference > origin.shares[run] / target.gpus + 1e-6 or self.s.ready_lag(run) - floor > REBALANCE_MS
+
+  def offered(self, run, slot, node, block):
+    host, job = self.hosts[node], self.s.jobs[run]
+    spec, cards = job.spec, set(block)
+    if not host.reserved.isdisjoint(cards) or (job.owner and not self.may_move(run, job.owner[1], host)):
+      return
+    if slot:
+      if slot.view.busy or slot.view.bound not in ((), block) or slot.block not in ((), block):
+        return
+      if not spec.shareable and run not in slot.view.loaded and self.s.home.get(run) != slot.worker:
+        return
+    elif spec.role == Role.SAMPLER:
+      pool = [p for p in self.slots() if p.spec == spec]
+      if len(pool) >= self.pools[spec].copies and (
+        spec.exclusive or any(self.prepared(run, self.hosts[p.node]) for p in pool)
+      ):
+        return
+    peers = [p for p in host.slots if p is not slot]
+    occupants = [p for p in peers if not cards.isdisjoint(p.occupied())]
+    protected = [p for p in peers if not cards.isdisjoint(p.block)]
+    if any(p.spec.exclusive for p in occupants + protected):
+      return
+    full = slot and slot.claims and (spec.role == Role.TRAINER or len(slot.claims) >= types.MAX_SEQS)
+    when = Availability.WAITING if full or protected else Availability.READY
+    if spec.role == Role.SAMPLER and not self.prepared(run, host):
+      when = Availability.STAGING
+
+    if job.owner and (not slot or job.owner[:2] != (slot.worker, node)):
+      change = Transition.TRANSFER
+    elif occupants:
+      change = Transition.PARK
+    elif not slot:
+      change = Transition.START
+    elif (snapshot := self.db.runs[run].snapshot) and (
+      not (receipt := slot.view.loaded.get(run)) or receipt.snapshot != snapshot
+    ):
+      change = Transition.RESTORE
+    else:
+      change = Transition.RUN if slot.occupied() == block else Transition.RESUME
+
+    used = sum(p.spec.gpus for p in peers if p.occupied() or p.block)
+    trainer = self.s.procs.get(self.s.home.get(job.train_run))
+    pair = spec.gpus * (2 if spec.role == Role.TRAINER and not spec.lora else 1)
+    if spec.exclusive and any(p.spec.gpus > 1 and not cards.isdisjoint(p.view.bound) for p in peers):
+      layout = Layout.BLOCKS_GANG
+    elif not slot and host.gpus - used - host.unpaired < pair:
+      layout = Layout.NO_PAIR_ROOM
+    elif trainer and trainer.node != node:
+      layout = Layout.REMOTE_FROM_TRAINER
+    else:
+      layout = Layout.FIT
+    return Offer(host, block, slot, occupants, when, change, layout, max(host.pressure, used / host.gpus))
+
+  def prepared(self, run, host):
+    return any(v is None or v in host.staged for _, v in self.pending[run])
+
+  def destination(self, run):
+    spec = self.s.jobs[run].spec
+    offers = []
+    for host in self.hosts.values():
+      compatible = sorted((w for w in host.slots if w.spec == spec), key=lambda w: (len(w.view.loaded), w.worker))
+      for block in blocks(host.gpus, spec.gpus):
+        for slot in (*compatible, None):
+          if offer := self.offered(run, slot, host.name, block):
+            offers.append(offer)
+    return min(offers, key=Offer.priority, default=None)
+
+  def samples(self, w, lag):
+    assert w.node == self.here
+    versions = {}
+    for r in self.pools[w.spec].runs:
+      if r in self.pending:
+        for _, v in self.pending[r]:
+          if v is None or v in self.hosts[w.node].staged:
+            versions[r] = v
+            break
+    heads = [next(c for c, v in self.pending[r] if v == version) for r, version in versions.items()]
+    active = self.db.inbox.held((w.worker, w.node, self.db.nodes[w.node].boot_id))
+    count = Counter(self.s.account(r) for p in self.slots() if p.spec == w.spec for r, _ in p.claims)
+    return admit_samples(
+      heads,
+      lambda r, limit: self.db.inbox.queued(r, limit, versions[r]),
+      self.s.account,
+      lag,
+      self.fair,
+      versions.get,
+      types.MAX_SEQS - len(active),
+      types.MAX_LORAS if w.spec.lora else 1,
+      active,
+      occupancy=count,
+      adapters=w.spec.lora,
+    )
+
+  def open_slot(self, node, run):
+    worker = "p" + uuid.uuid4().hex
+    return Slot(node, worker, self.s.jobs[run].spec)
+
+  def choose(self, r, lag):
+    spec, owner = self.s.jobs[r].spec, self.s.jobs[r].owner
+    if not (offer := self.destination(r)):
+      return
+    host, block, w = offer.host, offer.block, offer.slot
+    n = host.name
+    if n == self.here and spec.role == Role.SAMPLER:
+      self.stage.update(v for _, v in self.pending[r] if v and v not in host.staged)
+    if offer.when == Availability.STAGING:
+      return
+    if offer.when == Availability.WAITING:
+      protected = {g for p in host.slots if not p.claims for g in p.block}
+      host.reserved.update(set(block) - protected)
+    else:
+      host.reserved.update(block)
+    if offer.transition == Transition.TRANSFER:
+      src = self.s.procs.get(owner[0])
+      if src and src.node == self.here and all(run != r for run, _ in src.claims):
+        if src.node != n or w is not None:
+          self.actions[src.worker] = DetachRun(r)
+        elif src.view.bound and src.view.bound != block:
+          self.actions[src.worker] = Release.STOP
+      return
+    if offer.when == Availability.WAITING:
+      return
+    if offer.transition == Transition.PARK:
+      self.actions.update(
+        (p.worker, Release.PARK) for p in offer.occupants if n == self.here and not p.claims and not p.view.busy
+      )
+      return
+    if w is None:
+      w = self.open_slot(n, r) if n == self.here else Slot(n, "", spec)
+      host.slots.append(w)
+    w.block = block
+    if n != self.here:
+      w.claims.append((r, block))
+      return
+    token = (w.worker, n, self.db.nodes[n].boot_id)
+    if spec.role == Role.TRAINER:
+      batch = self.db.grant_training(r, token, block)
+    else:
+      batch = [self.db.inbox.claim(self.db.inbox.pending[cmd.request_id], token, block) for cmd in self.samples(w, lag)]
+    if batch:
+      if not w.view.spec and not w.claims:
+        self.db.record_event(Ev.PLACED, {"proc": w.worker, "node": n, "rule": "place.new"})
+      if spec.role == Role.TRAINER and self.s.home.get(r) != w.worker:
+        self.db.record_event(Ev.ASSIGNED, {"run": r, "proc": w.worker})
+      w.claims.extend((item.cmd.run, block) for item in batch)
+      self.grants.append(Grant(w.worker, spec, block, tuple(batch)))
+
+  def plan(self):
+    if self.here not in self.hosts:
+      return NodePlan()
+    host = self.hosts[self.here]
+    for spec, pool in self.pools.items():
+      sites = sorted(
+        (h for h in self.hosts.values() if h.gpus >= spec.gpus),
+        key=lambda h: (not any(w.spec == spec for w in h.slots), h.pressure, h.name),
+      )
+      if host in sites[: self.pools[spec].copies]:
+        self.stage.update(v for r in pool.runs for _, v in self.pending.get(r, ()) if v and v not in host.staged)
+    for w in self.slots():
+      if w.node != self.here or not w.claims:
+        continue
+      owner = (w.worker, w.node, self.db.nodes[w.node].boot_id)
+      batch = [
+        self.db.inbox.work(c, None if c.sample else self.db.runs[c.cmd.run].run)
+        for c in self.db.inbox.held(owner)
+        if c.cmd.request_id not in w.view.holding
+      ]
+      if batch:
+        host.reserved.update(w.block)
+        self.grants.append(Grant(w.worker, w.spec, w.block, tuple(batch)))
+    remaining = set(self.pending)
+    while remaining and any(len(h.reserved) < h.gpus for h in self.hosts.values()):
+      lag = projected_lag(self.s, self.slots(), self.capacity, self.demand)
+      r = min(
+        remaining,
+        key=lambda k: (
+          not self.s.jobs[k].spec.exclusive,
+          -round(lag(k), 3),
+          self.fair.get(k, 0),
+          entry_sort_key(self.pending[k][0][0].entry_id),
+          k,
+        ),
+      )
+      remaining.remove(r)
+      self.choose(r, lag)
+    keep_samplers = set()
+    for spec in self.pools:
+      replicas = sorted(
+        (w for w in self.slots() if w.spec == spec),
+        key=lambda w: (w.node, w.worker),
+      )
+      keep_samplers.update(w.worker for w in replicas[: self.pools[spec].copies])
+    for w in self.slots():
+      if w.node != self.here or not w.view.spec or w.claims:
+        continue
+      if w.spec.role == Role.TRAINER:
+        if invalid := w.view.loaded.keys() - self.s.jobs.keys():
+          self.actions[w.worker] = DetachRun(min(invalid))
+        elif not w.view.loaded:
+          self.actions[w.worker] = Release.STOP
+      elif w.worker not in keep_samplers:
+        self.actions[w.worker] = Release.STOP
+    return NodePlan(
+      self.grants,
+      self.actions,
+      tuple(sorted(self.stage)),
+      wake_after=min(self.deadlines, default=None),
+    )
 
 
-def step(st: State) -> tuple[State, list[tuple[Ev, dict]]]:
-  copied = {k: dict(getattr(st, k)) for k in ("nodes", "home", "jobs", "lag", "seen", "weights")}
-  s = replace(st, procs={k: Proc(p.spec, p.node) for k, p in st.procs.items()}, **copied)
-  cap, out = float(sum(s.nodes.values())), []
-  s.lag, s.seen = update_lag(s.lag, s.seen, s.service, cap, demand(s, cap), s.weights)
-  for phase in (drop_lost, assign, merge_and_split, size_samplers, collect_and_place, rebalance):
-    phase(s, out)
-  return s, out
+def schedule(ledger, node):
+  return Match(ledger, node).plan()

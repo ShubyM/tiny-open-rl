@@ -424,11 +424,11 @@ class Stress(BusTest):
     self.started = started
     self.abandoned, self.finished = [], []
     patches = [
-      mock.patch("tinyrl.control.grants.QUANTUM_MS", 100),
+      mock.patch("tinyrl.control.scheduler.QUANTUM_MS", 100),
       mock.patch("tinyrl.control.scheduler.REBALANCE_MS", 1000),
     ]
     if CHAOS:  # so that a node cut off from the controller is given up on in seconds
-      patches += [mock.patch(f"tinyrl.control.{m}.LEASE_MS", 3000) for m in ("nodes", "node_daemon")]
+      patches += [mock.patch("tinyrl.control.nodes.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
     for p in patches:
       p.start()
       self.addCleanup(p.stop)
@@ -464,12 +464,12 @@ class Stress(BusTest):
       self.bus.delete_run(session)
     try:
       async with asyncio.timeout(30):
-        while self.bus.plan_state.procs or any(n.workers or n.busy() for n in self.nodes.values()):
+        while self.bus.state().procs or any(n.workers or n.busy() for n in self.nodes.values()):
           await asyncio.sleep(0.05)
     except TimeoutError:
       workers = {n.id: sorted(n.workers) for n in self.nodes.values()}
       self.problems.append(
-        f"did not settle after deleting every run: procs {sorted(self.bus.plan_state.procs)} workers {workers}"
+        f"did not settle after deleting every run: procs {sorted(self.bus.state().procs)} workers {workers}"
       )
     left = {
       "queues": sorted(self.bus.inbox.pending),

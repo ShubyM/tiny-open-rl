@@ -35,18 +35,18 @@ Install `pip install -e .` on a controller-only machine. Run one gateway with it
 ```mermaid
 flowchart TD
   G["Gateway + Ledger"] <-->|SQLite WAL| D[("Durable State")]
-  N["Node daemon"] <-->|"take / finish / detach"| G
+  N["Node daemon"] <-->|"take (msgpack)"| G
   N -->|Unix IPC| T["Trainer ranks"]
   N -->|Engine calls| V["vLLM"]
   T & V <-->|Checkpoints| C[("Store")]
 ```
 
-Each GPU node calls `take` with its capacity, resident workers, active requests, and staged checkpoints. The controller chooses a worker, a GPU block, and the exact training command or sample batch. Outstanding work counts toward an account’s share on the next node’s pull. The daemon stages, parks, and resumes its workers to carry out the grant, then calls `finish` with the result and measured GPU time. When a training run moves, `detach` publishes its snapshot before the source worker releases it.
+Each GPU node sends its physical inventory, completed calls and saved run revisions in one `take` request. The controller records the results and returns the next training command or sample batch with its worker and GPU block. Outstanding grants count toward the account’s GPU share. A node holds each result until it receives a successful response. When a training run moves, the source keeps its weights until the controller acknowledges the saved revision.
 
 The first startup migrates PR 139’s SQLite database in one transaction. The gateway and daemons use the same pull protocol, so upgrade them together after draining the old daemons.
 
 - **Durable training, RAM sampling:** Training runs follow an explicit `fresh -> live <-> saved -> lost -> deleted` lifecycle in SQLite WAL ([ledger.py](tinyrl/control/ledger.py), [db.py](tinyrl/control/db.py)). High-QPS sampling queues and bounded LRU replies live in RAM ([samples.py](tinyrl/control/samples.py)) with `429` backpressure and `410` on evicted promises so the SDK retries transparently.
-- **Fleet scheduling.** Placement groups compatible LoRA runs, sizes sampler pools, and rebalances workers. On each pull, the controller chooses GPU blocks using reported occupancy and accounts for both measured GPU time and outstanding work. [Placement](tinyrl/control/scheduler.py) · [GPU grants](tinyrl/control/grants.py)
+- **Fleet scheduling.** On each node pull, the controller matches pending calls to physical GPU blocks using current occupancy, measured GPU time, and outstanding grants. The scheduling API lists a sampling session as soon as it is created. Its worker list stays empty until a compatible sampler is observed or receives a grant. Idle sessions list compatible workers already in the fleet. [Scheduler](tinyrl/control/scheduler.py)
 - **Trainers, samplers, and store:** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward, fp32 master weights + AdamW state, `cispo`/`dro`/`gspo`/`stable_reinforce` losses, and pinned host-memory parking. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) handles immutable `safetensors` checkpoints across local cache, peer HTTP, and async bucket uploads. SQLite records top-k inputs from the accepted sample and pins them when a `stable_reinforce` command is queued.
 
 ## Code layout
@@ -55,14 +55,13 @@ The first startup migrates PR 139’s SQLite database in one transaction. The ga
 
 | File | Responsibility |
 |---|---|
-| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Sessions, runs, checkpoints, placement loop, and `take`/`finish`/`detach` |
+| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Sessions, runs, checkpoints, and fenced node exchanges |
 | [tinyrl/control/inbox.py](tinyrl/control/inbox.py) | Model queues, physical claims, replies and request deduplication |
 | [tinyrl/control/samples.py](tinyrl/control/samples.py) | Bounded sampling replies and per-client completion cursors |
 | [tinyrl/control/nodes.py](tinyrl/control/nodes.py) | Live-node registry, lease expiry, and durable `boot_id` fencing |
 | [tinyrl/control/db.py](tinyrl/control/db.py) | SQLite WAL store, rollback-safe write-through tables, and request/reply blobs |
-| [tinyrl/control/scheduler.py](tinyrl/control/scheduler.py) | Pure cluster placement (`run -> proc -> node`) and account lag updates |
-| [tinyrl/control/fairness.py](tinyrl/control/fairness.py) | Account waterfilling, run/sample selection, and GPU block planning |
-| [tinyrl/control/grants.py](tinyrl/control/grants.py) | GPU turn selection and fair-share adjustments for outstanding grants |
+| [tinyrl/control/scheduler.py](tinyrl/control/scheduler.py) | Match run heads to physical GPUs and plan checkpoint staging and handoffs |
+| [tinyrl/control/fairness.py](tinyrl/control/fairness.py) | Account service shares, run ordering, and admission to sampler slots |
 | [tinyrl/workers/accounting.py](tinyrl/workers/accounting.py) | Monotonic GPU-time accounting across overlapping calls |
 | [tinyrl/node.py](tinyrl/node.py) | Local worker reconciliation, GPU handoff, off-GPU staging, drain, and RPC client |
 | [tinyrl/workers/process.py](tinyrl/workers/process.py) | Private Unix IPC and owned process-group supervision |

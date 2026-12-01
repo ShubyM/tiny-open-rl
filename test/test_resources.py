@@ -15,7 +15,7 @@ import httpx
 from tinyrl.api.gateway import app
 from tinyrl.control.ledger import Ledger, RunRow
 from tinyrl.storage.store import Store
-from tinyrl.types import Checkpoint, Ev, Role, Run
+from tinyrl.types import Checkpoint, Completion, Ev, Role, Run
 
 
 class TestResources(unittest.IsolatedAsyncioTestCase):
@@ -42,7 +42,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     view = await self.http.get("runs/external-run")
     self.assertEqual(view.status_code, 200, view.text)
     self.assertEqual(view.json()["queued"], 1)
-    other.settle(req, None, Reply(True, "application/json", b'{"done":true}'))
+    other.settle(req, None, Completion(Reply(True, "application/json", b'{"done":true}')))
     result = await self.http.post("retrieve_future", json={"request_id": req})
     self.assertEqual(result.json(), {"done": True})
 

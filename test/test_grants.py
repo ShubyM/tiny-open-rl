@@ -1,9 +1,14 @@
 import unittest
 from dataclasses import replace
 
-from tinyrl.control.grants import QUANTUM_MS, plan_node, projected_lag
-from tinyrl.control.scheduler import Job, State
-from tinyrl.types import MAX_SEQS, Assignment, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
+from tinyrl.control.scheduler import QUANTUM_MS, Job, Slot, State, demand, projected_lag
+from tinyrl.types import MAX_SEQS, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
+
+
+def project(state, claims):
+  slots = [Slot(node, wid, state.jobs[wave[0][0]].spec, claims=wave) for (wid, node, _), wave in claims.items()]
+  capacity = sum(state.nodes.values())
+  return projected_lag(state, slots, capacity, demand(state, capacity))
 
 
 class TestFleetGrants(unittest.TestCase):
@@ -12,60 +17,18 @@ class TestFleetGrants(unittest.TestCase):
     sampler = WorkerSpec(Role.SAMPLER)
     state = State(nodes={"east": 1, "west": 1}, jobs={"a": Job(sampler, backlog=512), "b": Job(trainer, backlog=1)})
     wave = {("sampler", "east", "1"): [("a", (0,))] * 12}
-    east = projected_lag(state, wave)
+    east = project(state, wave)
     self.assertEqual((east("a"), east("b")), (-QUANTUM_MS / 2, QUANTUM_MS / 2))
-    both = projected_lag(state, wave | {("trainer", "west", "1"): [("b", (0,))]})
+    both = project(state, wave | {("trainer", "west", "1"): [("b", (0,))]})
     self.assertEqual((both("a"), both("b")), (0, 0))
-    self.assertEqual(projected_lag(state, {})("a"), 0)
+    self.assertEqual(project(state, {})("a"), 0)
     self.assertEqual((state.service, state.lag, state.seen), ({}, {}, {}))
 
   def test_mixed_account_wave_projects_only_one_quantum_for_its_physical_slot(self):
     spec = WorkerSpec(Role.SAMPLER)
     state = State(nodes={"east": 1}, jobs={r: Job(spec, backlog=10) for r in ("a", "b")})
-    east = projected_lag(state, {("w", "east", "1"): [("a", (0,))] * 3 + [("b", (0,))]})
+    east = project(state, {("w", "east", "1"): [("a", (0,))] * 3 + [("b", (0,))]})
     self.assertEqual((east("a"), east("b")), (-QUANTUM_MS / 4, QUANTUM_MS / 4))
-
-  def test_pending_work_reserves_its_exact_block_even_under_exclusive_contention(self):
-    spec = WorkerSpec(Role.SAMPLER)
-    assignments = [Assignment("w", spec), Assignment("x", WorkerSpec(exclusive=True), ready=True, lag=10000)]
-    observed = {"w": LocalWorker(current=(1,), holding=("request",))}
-    blocks, _, _ = plan_node(assignments, observed, 2)
-    self.assertEqual(blocks, {"w": (1,), "x": (0,)})
-    observed["closing"] = LocalWorker(current=(0,), busy=True)
-    blocks, _, _ = plan_node(assignments, observed, 2)
-    self.assertEqual(blocks, {"w": (1,)})
-
-  def test_running_exclusive_leaves_a_usable_block_for_a_waiting_gang(self):
-    assignments = [
-      Assignment("full", WorkerSpec(exclusive=True)),
-      Assignment("active", WorkerSpec()),
-      Assignment("gang", WorkerSpec(gpus=2), ready=True, lag=100),
-      Assignment("small", WorkerSpec(), ready=True),
-    ]
-    observed = {
-      "full": LocalWorker(current=(0,), holding=("full/1",)),
-      "active": LocalWorker(current=(3,), holding=("active/1",)),
-    }
-    blocks, _, _ = plan_node(assignments, observed, 4)
-    self.assertEqual(blocks, {"full": (0,), "active": (3,), "small": (1,)})
-    observed["active"] = LocalWorker(current=(3,))
-    self.assertEqual(plan_node(assignments, observed, 4)[0], {"full": (0,), "gang": (2, 3), "small": (1,)})
-
-  def test_parked_wide_trainer_rebinds_only_with_an_alternative_block(self):
-    assignments = [
-      Assignment("exclusive", WorkerSpec(exclusive=True)),
-      Assignment("wide", WorkerSpec(gpus=2), ready=True),
-    ]
-    observed = {"exclusive": LocalWorker(current=(0,)), "wide": LocalWorker(bound=(0, 1))}
-    self.assertEqual(plan_node(assignments, observed, 2)[2], set())
-    self.assertEqual(plan_node(assignments, observed, 4)[2], {"wide"})
-
-  def test_only_ready_work_protects_a_residents_quantum(self):
-    a = Assignment("resident", WorkerSpec(Role.SAMPLER), ready=True)
-    b = Assignment("waiting", WorkerSpec(), ready=True, lag=10.0)
-    local = {"resident": LocalWorker(current=(0,), resident_s=QUANTUM_MS / 1000 - 0.25)}
-    self.assertEqual(plan_node([a, b], local, 1)[:2], ({"resident": (0,)}, 0.25))
-    self.assertEqual(plan_node([replace(a, ready=False), b], local, 1)[:2], ({"waiting": (0,)}, None))
 
 
 class TestNodePull(unittest.IsolatedAsyncioTestCase):
@@ -127,7 +90,7 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     plan = await self.ledger.take("node", "boot", NodeStatus(2))
     grants = [g for g in plan.grants if g.work]
     self.assertEqual({g.gpus for g in grants}, {(0,), (1,)})
-    self.assertEqual({self.ledger.plan_state.account(w.cmd.run) for g in grants for w in g.work}, {"A", "B"})
+    self.assertEqual({self.ledger.state().account(w.cmd.run) for g in grants for w in g.work}, {"A", "B"})
 
   async def test_busy_sampler_tops_up_for_its_account_and_drains_for_a_waiting_trainer(self):
     self.ledger.create_run(Run("rollout", "base", 8, account="A", role=Role.SAMPLER))

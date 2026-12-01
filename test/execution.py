@@ -5,7 +5,6 @@ import asyncio
 from test.helpers import FakeEngine, tiny
 from tinyrl.control import scheduler
 from tinyrl.node import NodeDaemon
-from tinyrl.types import Role
 from tinyrl.workers.model import Model
 from tinyrl.workers.trainer import Trainer
 
@@ -63,24 +62,29 @@ class TestNode(NodeDaemon):
     return [t for w in self.workers.values() for t in (*w.running.values(), w.op_task) if t]
 
   async def bind(self, proc: str, *runs: str):
-    """Pin `proc` hosting `runs` onto this node in the controller's plan and announce this node."""
-    state = self.control.state()
-    for r in runs:
-      spec = state.jobs[r].spec
-      if spec.role == Role.SAMPLER:
-        for old in [n for n, p in list(state.procs.items()) if n != proc and p.spec == spec]:
-          state.procs.pop(old, None)
-      state.procs[proc] = scheduler.Proc(spec, self.id)
-      if spec.role == Role.TRAINER:
-        state.home[r] = proc
-    self.control.plan_state, self.control.plan_due = state, 0.0
+    """Choose readable identities on the first real grant to these test models."""
+    if not hasattr(self.control, "named_slots"):
+      self.control.named_slots = {}
+      base = scheduler.Match
+
+      class NamedWorkers(base):
+        def open_slot(match, node, run):
+          slot = super().open_slot(node, run)
+          slot.worker = match.db.named_slots.get(run, slot.worker)
+          return slot
+
+        def offered(match, r, w, n, block):
+          name = match.db.named_slots.get(r)
+          if name and (
+            (w and w.worker != name) or (w is None and name in match.s.procs and not match.s.procs[name].view.bound)
+          ):
+            return None
+          return super().offered(r, w, n, block)
+
+      self.control.schedule = lambda ledger, node: NamedWorkers(ledger, node).plan()
+    self.control.named_slots.update(dict.fromkeys(runs, proc))
     await self.tick()
     return self.workers.get(proc)
-
-  def drop_local(self, proc: str):
-    if p := self.control.plan_state.procs.get(proc):
-      p.node, self.control.plan_due = None, 0.0
-    self.notify()
 
   async def worker_for(self, run: str) -> str | None:
     await self.tick()

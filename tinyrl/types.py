@@ -181,6 +181,17 @@ class LocalWorker:
   gpu_ms: float = 0.0
   loaded: dict[str, Residency] = field(default_factory=dict)
   pid: int | None = None
+  spec: WorkerSpec | None = None
+
+
+@dataclass(frozen=True)
+class Completion:
+  reply: Reply
+  charge: Charge | None = None
+  attempt: int = 0
+  revision: str | None = None
+  checkpoint: Checkpoint | None = None
+  dead: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,17 +202,8 @@ class NodeStatus:
   workers: dict[str, LocalWorker] = field(default_factory=dict)
   staged: tuple[str, ...] = ()
   want_sweep: bool = False
-
-
-@dataclass(frozen=True)
-class Assignment:
-  worker: str
-  spec: WorkerSpec
-  runs: tuple[str, ...] = ()
-  versions: tuple[str, ...] = ()
-  ready: bool = False
-  closing: tuple[str, ...] = ()
-  lag: float = 0.0
+  completed: tuple[tuple[str, str, Completion], ...] = ()
+  detaching: tuple[tuple[str, str, Residency], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -239,9 +241,7 @@ class NodePlan:
   sweep: list[str] | None = None
   wake_after: float | None = None
   cancel: tuple[tuple[str, str, int], ...] = ()
-
-
-RPC_TYPES = {"take": NodePlan, "finish": bool, "detach": bool | None}
+  retry_detach: tuple[tuple[str, str], ...] = ()
 
 
 def entry_sort_key(entry_id: str) -> tuple[int, int]:

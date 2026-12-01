@@ -85,7 +85,7 @@ class TestPR139Migration(unittest.TestCase):
     self.assertEqual(cmd.stability, {"sampler/0:0": ("stability-ref@peer", 3, 15)})
     self.assertEqual(bus.db.read_stability({"sampler/0:1"}, NOW), {"sampler/0:1": ("stability-ref@peer", 18, 8)})
     self.assertEqual(
-      (bus.service, bus.plan_state.lag, bus.plan_state.seen, bus.plan_state.weights),
+      (bus.service, bus.state().lag, bus.state().seen, bus.state().weights),
       ({"alice": 223.0}, {"alice": -12.0}, {"alice": 50.0}, {"alice": 2.5}),
     )
     self.assertEqual(bus.meta["live_boots"], {"node": "boot"})

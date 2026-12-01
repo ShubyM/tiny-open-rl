@@ -11,7 +11,7 @@ from tinyrl.control.db import DB
 from tinyrl.control.ledger import Ledger
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
-from tinyrl.types import Cmd, Op, Role, Run
+from tinyrl.types import Cmd, Completion, Op, Role, Run
 from tinyrl.workers.sampler import Out, Sampler, Seq
 from tinyrl.workers.trainer import Trainer
 
@@ -68,8 +68,8 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     ledger.inbox.reclaim(lambda entry: entry.owner == previous)
     retried = ledger.inbox.claim(ledger.inbox.pending[rid], current, ())
     winner = await worker.execute(cmd)
-    self.assertTrue(ledger.settle(rid, current, winner, attempt=retried.attempt))
-    self.assertFalse(ledger.settle(rid, previous, early))
+    self.assertTrue(ledger.settle(rid, current, Completion(winner, attempt=retried.attempt)))
+    self.assertFalse(ledger.settle(rid, previous, Completion(early)))
 
     reply = await ledger.wait_for_reply(rid, 0)
     returned = pb.SampleResponse.FromString(reply.body).sequences[0].tokens

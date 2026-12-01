@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
-import inspect
 import sys
 import time
-import typing
 import uuid
 from typing import Any
 
@@ -24,7 +21,7 @@ from tinyrl.control import estimator
 from tinyrl.control.ledger import COUNTERS, TICK_MS, Ledger
 from tinyrl.control.samples import QueueFullError, RequestGoneError
 from tinyrl.helpers import getenv
-from tinyrl.types import RPC_TYPES, FencedError, Op, Role, Run, parse_uri
+from tinyrl.types import FencedError, NodeStatus, Op, Role, Run, parse_uri
 
 WAIT = getenv("WAIT", 30.0)  # how long retrieve_future waits for a reply; the SDK gives up after 45s
 CKPT_TTL = getenv("CKPT_TTL", 0)  # default TTL for unowned saves (>= 3600s; 0 keeps until deleted)
@@ -331,34 +328,19 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
   for name in vars(Tinker):
     if not name.startswith("_"):
       api.post(f"/api/v1/{name}")(getattr(service, name))
-  rpc = {name: (fn := getattr(ledger, name), inspect.signature(fn), typing.get_type_hints(fn)) for name in RPC_TYPES}
   for exc, code in ERRORS.items():
     api.add_exception_handler(exc, lambda _, err, c=code: JSONResponse({"error": f"{type(err).__name__}: {err}"}, c))
 
-  @api.post("/internal/{method}")
-  async def internal(method: str, request: Request) -> Response:
-    if (entry := rpc.get(method)) is None:
-      raise HTTPException(404)
-    fn, sig, hints = entry
-    args, kw = msgspec.msgpack.decode(await request.body())
-    bound = sig.bind(*args, **kw)
-    for k, v in bound.arguments.items():
-      if k in hints:
-        bound.arguments[k] = msgspec.convert(v, hints[k])
-    res = fn(*bound.args, **bound.kwargs)
-    out = await res if asyncio.iscoroutine(res) else res
-    return Response(msgspec.msgpack.encode(out), media_type="application/msgpack")
+  @api.post("/internal/take")
+  async def take(request: Request):
+    node, boot, status, wait = msgspec.msgpack.decode(await request.body(), type=tuple[str, str, NodeStatus, int])
+    plan = await ledger.take(node, boot, status, wait)
+    return Response(msgspec.msgpack.encode(plan), media_type="application/msgpack")
 
   @api.get("/api/v1/scheduling")
   async def scheduling():
-    nodes, state = ledger.node_status(), dataclasses.asdict(ledger.state())
-    for proc, placed in state["procs"].items():
-      if (status := nodes.get(placed["node"])) and (worker := status.workers.get(proc)):
-        if worker.pid is not None:
-          placed["pid"] = worker.pid
-        if worker.current:
-          placed["gpus"] = list(worker.current)
-    return {"nodes": {n: s.gpus for n, s in nodes.items()}, "state": state}
+    nodes = ledger.node_status()
+    return {"nodes": {n: s.gpus for n, s in nodes.items()}, "state": ledger.state().describe(nodes)}
 
   api.get("/api/v1/healthz")(lambda: {"status": "ok"})
   api.post("/api/v1/telemetry")(lambda: {"status": "accepted"})

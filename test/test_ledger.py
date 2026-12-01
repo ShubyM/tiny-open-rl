@@ -186,7 +186,7 @@ class TestLedger(BusTest):
     self.bus.delete_run(run_id)
     st = self.bus.state()
     self.assertNotIn(run_id, st.home)
-    self.assertFalse(st.busy(wid))
+    self.assertNotIn(wid, st.home.values())
     self.assertFalse((await self.bus.wait_for_reply(req, 0)).ok)
     self.assertFalse(self.bus.finish("n1", "b1", wid, req, ok(), revision=req))
 
@@ -249,9 +249,9 @@ class TestLedger(BusTest):
     self.assertIn(snap_ver, self.bus.live_versions())
 
     req3 = self.bus.submit_command(run_id, Op.OPTIM_STEP, b"{}")
-    _, mut = await self.take_one("n2", "b2")
+    w3, mut = await self.take_one("n2", "b2")
     self.assertEqual(mut.snapshot, snap_ver)
-    self.bus.finish("n2", "b2", w2, req3, ok(), revision=req3)
+    self.assertTrue(self.bus.finish("n2", "b2", w3, req3, ok(), revision=req3))
     self.assertIsNone(self.bus.get_run(run_id).get("snapshot"))
     self.assertNotIn(snap_ver, self.bus.live_versions())
 
@@ -460,9 +460,11 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         running = LocalWorker(current=a.gpus, holding=(req,))
         observed = await client.take("node-a", "boot-a", NodeStatus(1, workers={a.worker: running}))
         self.assertFalse(any(g.work for g in observed.grants))
-        self.assertTrue(
-          await client.finish("node-a", "boot-a", a.worker, req, ok(done=1), None, revision=req, checkpoint=ckpt)
-        )
+        from tinyrl.types import Completion
+
+        completed = Completion(ok(done=1), None, 0, revision=req, checkpoint=ckpt)
+        status = NodeStatus(1, workers={a.worker: LocalWorker(current=a.gpus)}, completed=((a.worker, req, completed),))
+        await client.take("node-a", "boot-a", status)
         self.assertEqual(await bus.wait_for_reply(req, 0), ok(done=1))
         self.assertEqual(bus.get_session("s1")["metadata"], {"sdk": "0.39"})
         self.assertEqual(bus.checkpoint_version("tinker://tr-1/weights/v1"), "ver1")
@@ -487,7 +489,8 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         bus.create_run(Run(rid, "tiny", 4, account="alice"))
         bus.submit_command(rid, Op.CREATE_MODEL, b'{"base_model":"tiny","rank":4,"lora":{}}')
         await node.drain(rid)
-        self.assertEqual(node.workers["p1"].resident, (0,))
+        [worker] = node.workers
+        self.assertEqual(node.workers[worker].resident, (0,))
 
         # Reopen SQLite: node keeps local GPU residency & dirty state; sampler parks trainer cleanly without overlap.
         await bus.aclose()
@@ -501,7 +504,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         )
         await node.drain("samp-1")
         self.assertTrue((await bus.wait_for_reply(sreq, 1)).ok)
-        self.assertEqual(node.workers["p1"].resident, ())
+        self.assertEqual(node.workers[worker].resident, ())
 
         # Draining the node after controller restart snapshots the dirty trainer and publishes `snap`.
         node.begin_drain()
