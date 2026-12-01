@@ -127,309 +127,275 @@ def projected_lag(state, slots, capacity, desired):
   return lambda r: projected.get(state.account(r), 0)
 
 
-@dataclass
-class FleetNode:
-  gpus: int
-  staged: set
-  workers: list = field(default_factory=list)
-  reserved: set = field(default_factory=set)
-  load: float = 0.0
-  room: int = 0
-  least_lag: float = float("inf")
-
-
-Transition = IntEnum("Transition", "RUN RESUME RESTORE START SHARE PARK TRANSFER")
+class Setup(IntEnum):
+  RESIDENT = 0
+  RESUME = 1
+  RESTORE = 2
+  START = 3
+  SNAPSHOT = 4
 
 
 class Match:
-  """A run bids for a GPU block by naming the operations that must finish before it can execute."""
+  """Each physical actor offers one local turn. The broker gives a ready turn to the least-served account."""
 
-  def __init__(self, ledger, node):
-    self.db, self.here, self.s = ledger, node, ledger.state()
-    self.inbox, self.plan_out = ledger.inbox, NodePlan()
-    self.fleet = {n: FleetNode(g, set(ledger.nodes[n].status.staged)) for n, g in sorted(self.s.nodes.items())}
-    self.capacity = sum(self.s.nodes.values())
-    self.want, self.fair = demand(self.s, self.capacity), ledger.run_priorities(self.s)
-    self.pending = {r: heads for r in self.s.jobs if (heads := self.inbox.ready(r))}
-    self.groups, self.copies = defaultdict(list), {}
-    for r, run in self.s.jobs.items():
-      if run.role == Role.SAMPLER:
-        self.groups[run.spec].append(r)
-    self.wait, self.stage = [], set()
-    for w in self.s.procs.values():
-      if w.node in self.fleet:
-        self.fleet[w.node].workers.append(w)
-        w.block = self.hold(w)
-    paired = {u.train_run for u in self.s.jobs.values() if u.train_run}
-    for h in self.fleet.values():
-      used = {g for w in h.workers for g in w.occupied()}
-      waiting = sum(
-        w.spec.gpus
-        for w in h.workers
-        if w.spec.role == Role.TRAINER and not w.spec.lora and w.view.loaded and paired.isdisjoint(w.view.loaded)
-      )
-      h.room = h.gpus - len(used) - waiting
-    for spec, runs in self.groups.items():
-      active = [self.s.backlog[r] for r in runs if self.s.backlog[r]]
-      self.copies[spec] = (
-        max(1, ceil(sum(active) / types.MAX_SEQS), ceil(len(active) / (types.MAX_LORAS if spec.lora else 1)))
+  def __init__(self, db, node):
+    self.db, self.s, self.here, self.out = db, db.state(), node, NodePlan()
+    self.actors = {wid: w for wid, w in self.s.procs.items() if w.node in self.s.nodes}
+    self.local = [w for w in self.actors.values() if w.node == node]
+    self.cached = {n: set(db.nodes[n].status.staged) | {None} for n in self.s.nodes}
+    self.ready = {r: q for r in self.s.jobs if (q := db.inbox.ready(r))}
+    self.fair = db.run_priorities(self.s)
+    self.wait, self.reserved, self.stage = [], set(), set()
+    self.pools = defaultdict(list)
+    for r, u in self.s.jobs.items():
+      if u.role == Role.SAMPLER:
+        self.pools[u.spec].append(r)
+    self.limit = {}
+    for spec, rs in self.pools.items():
+      busy = [self.s.backlog[r] for r in rs if self.s.backlog[r]]
+      self.limit[spec] = (
+        max(1, ceil(sum(busy) / types.MAX_SEQS), ceil(len(busy) / (types.MAX_LORAS if spec.lora else 1)))
         if spec.elastic
         else 1
       )
-    self.targets = self.homes()
-    self.attachments = defaultdict(list)
-    for run, node in self.targets.items():
-      if (owner := ledger.runs[run].owner) and owner[1] == node:
-        self.attachments[owner[0]].append(run)
+    for w in self.local:
+      w.block = self.lease(w)
+    self.capacity = sum(self.s.nodes.values())
+    self.want = demand(self.s, self.capacity)
+    self.routes = self.route()
 
-  def homes(self):
-    """Partition measured service entitlements across hosts. Dirty runs move one snapshot at a time."""
+  def route(self):
+    """Keep an incumbent while its host can deliver its share. Assign new and saved work to the lightest capable host."""
+    jobs = {r: u for r, u in self.s.jobs.items() if u.role == Role.TRAINER and self.s.backlog[r]}
+    counts = Counter(map(self.s.account, jobs))
     rates = waterfill(self.capacity, self.want, self.s.weights)
-    specs = {r: j.spec for r, j in self.s.jobs.items() if self.s.backlog[r] and j.spec.role == Role.TRAINER}
-    counts = Counter(map(self.s.account, specs))
-    cost = {r: rates.get(self.s.account(r), 0) / counts[self.s.account(r)] for r in specs}
-    lag = {r: self.s.ready_lag(r) for r in specs}
-    feasible = defaultdict(list)
-    for n, h in self.fleet.items():
-      fixed = {g for w in h.workers if w.spec.exclusive for g in w.occupied()}
-      for width in {s.gpus for s in specs.values()}:
-        if any(fixed.isdisjoint(b) for b in blocks(h.gpus, width)):
-          feasible[width].append(n)
-    homes = {}
-    for r, spec in specs.items():
+    share = {r: rates.get(self.s.account(r), 0) / counts[self.s.account(r)] for r in jobs}
+    lag = {r: self.s.ready_lag(r) for r in jobs}
+    load, floor, homes = Counter(), {}, {}
+    fixed = defaultdict(set)
+    occupied = defaultdict(set)
+    pair = Counter()
+    subscribed = {u.train_run for u in self.s.jobs.values() if u.train_run}
+    for w in self.actors.values():
+      occupied[w.node].update(w.occupied())
+      if w.spec.exclusive:
+        fixed[w.node].update(w.occupied())
+      if w.view.loaded and w.spec.role == Role.TRAINER and not w.spec.lora and subscribed.isdisjoint(w.view.loaded):
+        pair[w.node] += w.spec.gpus
+    allowed = {
+      width: [n for n, cap in self.s.nodes.items() if any(fixed[n].isdisjoint(b) for b in blocks(cap, width))]
+      for width in {j.gpus for j in jobs.values()}
+    }
+    for r, j in jobs.items():
       w = self.s.procs.get(self.s.home.get(r))
-      if w and (
-        w.node in feasible[spec.gpus]
-        or (w.spec.exclusive and w.occupied() in blocks(self.s.nodes.get(w.node, 0), spec.gpus))
+      if (
+        w
+        and w.node in self.s.nodes
+        and (w.node in allowed[j.gpus] or j.exclusive and w.occupied() in blocks(self.s.nodes[w.node], j.gpus))
       ):
-        homes[r] = w.node
-        h = self.fleet[w.node]
-        h.load += cost[r] / h.gpus
-        h.least_lag = min(h.least_lag, lag[r])
+        n = homes[r] = w.node
+        load[n] += share[r] / self.s.nodes[n]
+        floor[n] = min(floor.get(n, float("inf")), lag[r])
     moved = False
-    for r in sorted(specs, key=lambda r: (-cost[r], -lag[r], r)):
-      spec, before = specs[r], homes.get(r)
-      if before and (moved or spec.exclusive):
-        continue
-      if not (eligible := feasible[spec.gpus]):
-        continue
-      if before:
-        self.fleet[before].load -= cost[r] / self.fleet[before].gpus
-      pair = spec.gpus * (1 if spec.lora else 2)
 
-      def pressure(n, before=before, owed=lag[r], pair=pair):
-        h = self.fleet[n]
-        save = before and n != before and owed - h.least_lag <= REBALANCE_MS
-        return not before and h.room < pair, round(h.load, 6), bool(save), h.least_lag, n
+    def score(n, old, r):
+      room = self.s.nodes[n] - len(occupied[n]) - pair[n]
+      paid = lag[r] - floor.get(n, float("inf")) <= REBALANCE_MS
+      return (
+        not old and room < jobs[r].gpus * (1 if jobs[r].spec.lora else 2),
+        round(load[n], 6),
+        bool(old and n != old and paid),
+        floor.get(n, float("inf")),
+        n,
+      )
 
-      n = min(eligible, key=pressure)
-      moved |= before is not None and before != n
-      homes[r] = n
-      h = self.fleet[n]
-      h.load += cost[r] / h.gpus
+    for r in sorted(jobs, key=lambda r: (-share[r], -lag[r], r)):
+      old = homes.get(r)
+      if not allowed[jobs[r].gpus] or old and (moved or jobs[r].exclusive):
+        continue
+      if old:
+        load[old] -= share[r] / self.s.nodes[old]
+      n = homes[r] = min(allowed[jobs[r].gpus], key=lambda n: score(n, old, r))
+      load[n] += share[r] / self.s.nodes[n]
+      moved |= bool(old and old != n)
+    self.spare = {n: g - len(occupied[n]) - pair[n] for n, g in self.s.nodes.items()}
     return homes
 
-  def hold(self, w):
-    if w.claims:
+  def lease(self, w):
+    if w.claims or w.view.busy or w.spec.exclusive:
       return w.occupied()
     v = w.view
-    if not v.current or w.spec.exclusive or v.busy:
-      return v.current
-    ready = set(self.groups.get(w.spec, v.loaded)) & self.pending.keys()
-    closes = any(
-      r in v.loaded and v.loaded[r].open_grad and next(iter(self.pending[r].values())).cmd.op == Op.OPTIM_STEP
-      for r in ready
-    )
+    if not v.current:
+      return ()
+    ready = self.ready.keys() & set(self.pools.get(w.spec, v.loaded))
     grace = CYCLE_GRACE - v.idle_s if v.idle_s is not None and w.spec.role == Role.TRAINER else 0
     if grace > 0:
       self.wait.append(grace)
-      closes |= not ready and any(state.open_grad for state in v.loaded.values())
     if ready or grace > 0:
-      quantum = min(MAX_QUANTUM_MS / 1000, max(QUANTUM_MS / 1000, v.switch_s / SWITCH_BUDGET))
-      if v.resident_s is not None and v.resident_s < quantum:
-        self.wait.append(quantum - v.resident_s)
+      time = min(MAX_QUANTUM_MS / 1000, max(QUANTUM_MS / 1000, v.switch_s / SWITCH_BUDGET))
+      if v.resident_s is not None and time > v.resident_s:
+        self.wait.append(time - v.resident_s)
         return v.current
-      if closes:
+      if any(
+        rc.open_grad and (not ready or r in ready and next(iter(self.ready[r].values())).cmd.op == Op.OPTIM_STEP)
+        for r, rc in v.loaded.items()
+      ):
         return v.current
     return ()
 
-  def slots(self):
-    return chain.from_iterable(h.workers for h in self.fleet.values())
-
   def paired(self, r):
-    parent = self.s.procs.get(self.s.home.get(self.s.jobs[r].train_run))
-    if (
-      parent and (h := self.fleet.get(parent.node)) and h.gpus >= self.s.jobs[r].gpus and h.room >= self.s.jobs[r].gpus
-    ):
-      return parent.node
-
-  def split(self, host):
-    """Two active adapters can share a resident process until another GPU is available to run them concurrently."""
-    for w in host.workers:
-      runs = self.attachments[w.worker]
-      if not w.spec.shareable or len(runs) < 2 or w.worker in self.plan_out.release:
-        continue
-      occupied = {g for p in host.workers if p is not w for g in p.occupied()}
-      free = [set(b) for b in blocks(host.gpus, w.spec.gpus) if occupied.isdisjoint(b)]
-      held = {c.cmd.run for c in w.claims}
-      ready = (set(runs) & w.view.loaded.keys()) - held
-      if ready and len(free) >= 2 and free[0].isdisjoint(free[-1]):
-        self.plan_out.release[w.worker] = DetachRun(max(ready, key=lambda r: (self.s.ready_lag(r), r)))
-        return
+    w = self.s.procs.get(self.s.home.get(self.s.jobs[r].train_run))
+    return w.node if w and self.spare.get(w.node, 0) >= self.s.jobs[r].gpus else None
 
   def workers_for(self, r):
     spec = self.s.jobs[r].spec
-    copies = [p for p in self.slots() if p.spec == spec]
-    if owner := self.db.runs[r].owner:
-      if owner[0] in self.plan_out.release:
-        return []
-      return [self.s.procs[owner[0]]] if owner[1] == self.here else []
-    workers = [
-      p
-      for p in copies
-      if p.node == self.here and (spec.shareable or self.s.home.get(r) == p.worker or r in p.view.loaded)
-    ]
+    if (src := self.db.runs[r].owner) and src[1] != self.here:
+      return []
+    copies = [w for w in self.actors.values() if w.spec == spec]
 
     def ready(n):
-      return any(v is None or v in self.fleet[n].staged for v in self.pending[r])
+      return not self.cached[n].isdisjoint(self.ready[r])
 
-    if not copies and (parent := self.paired(r)) and parent != self.here and ready(parent):
+    if not ready(self.here) or not copies and (parent := self.paired(r)) and parent != self.here and ready(parent):
       return []
+    ws = [
+      w
+      for w in copies
+      if w.node == self.here and (spec.shareable or self.s.home.get(r) == w.worker or r in w.view.loaded)
+    ]
     if (
       spec.role == Role.TRAINER
-      or len(copies) < self.copies[spec]
-      or (not spec.exclusive and not any(ready(p.node) for p in copies))
+      or len(copies) < self.limit[spec]
+      or not spec.exclusive
+      and not any(ready(w.node) for w in copies)
     ):
-      workers.append(None)
-    return workers if ready(self.here) else []
+      ws.append(None)
+    return ws
 
-  def turns(self, r):
-    host, spec = self.fleet[self.here], self.s.jobs[r].spec
-    options = self.workers_for(r)
-    source = self.db.runs[r].owner
-    for block in blocks(host.gpus, spec.gpus):
+  def open_slot(self, node, r):
+    return Slot(node, "p" + uuid.uuid4().hex, self.s.jobs[r].spec)
+
+  def offer(self, r):
+    spec = self.s.jobs[r].spec
+    owner = self.db.runs[r].owner
+    workers = self.workers_for(r)
+    for block in blocks(self.s.nodes[self.here], spec.gpus):
       cards = set(block)
-      if not host.reserved.isdisjoint(cards):
+      if cards & self.reserved:
         continue
-      present = {w for w in host.workers if not cards.isdisjoint(w.occupied())}
-      held = {w for w in host.workers if not cards.isdisjoint(w.block)}
-      for w in options:
-        others = present - {w}
-        locked = held - {w}
-        if any(p.spec.exclusive for p in others | locked):
-          continue
+      present = {p for p in self.local if not cards.isdisjoint(p.occupied())}
+      held = {p for p in self.local if not cards.isdisjoint(p.block)}
+      for w in workers:
         if w and (w.view.busy or w.block not in ((), block)):
           continue
-        binds = w and w.view.bound not in ((), block)
-        if binds and not source:
+        others = present - {w}
+        if any(p.spec.exclusive for p in (present | held) - {w}):
           continue
-        full = w and w.claims and (spec.role == Role.TRAINER or len(w.claims) >= types.MAX_SEQS)
-        wait = bool(locked or full)
-        if binds:
-          cost, actions = Transition.TRANSFER, {w.worker: Release.STOP}
-        elif others:
-          cost, actions = Transition.PARK, {p.worker: Release.PARK for p in others}
-        elif w is None:
-          cost, actions = Transition.START, {}
+        fixed = w and w.view.bound not in ((), block)
+        if fixed and not owner:
+          continue
+        wait = bool(held - {w} or w and w.claims and (spec.role == Role.TRAINER or len(w.claims) >= types.MAX_SEQS))
+        if owner and (not w or owner[0] != w.worker or fixed):
+          src = self.s.procs[owner[0]]
+          rebind = src.view.bound and src.view.bound != block
+          if not rebind and (not src.view.loaded or not cards.isdisjoint(src.occupied()) or others):
+            continue
+          actions = {src.worker: Release.STOP if rebind else DetachRun(r)}
+          setup = Setup.SNAPSHOT
         else:
-          snap = self.db.runs[r].snapshot
-          stale = snap and getattr(w.view.loaded.get(r), "snapshot", None) != snap
-          cost = Transition.RESTORE if stale else Transition.RUN if w.occupied() == block else Transition.RESUME
-          if not source and self.attachments[w.worker] and r not in self.attachments[w.worker]:
-            cost = Transition.SHARE
-          actions = {}
+          actions = {p.worker: Release.PARK for p in others}
+          if w is None:
+            setup = Setup.START
+          elif (snap := self.db.runs[r].snapshot) and getattr(w.view.loaded.get(r), "snapshot", None) != snap:
+            setup = Setup.RESTORE
+          else:
+            setup = Setup.RESIDENT if w.occupied() == block else Setup.RESUME
         gang = spec.exclusive and any(
-          p.spec.gpus > 1 and not cards.isdisjoint(p.view.bound) for p in host.workers if p is not w
+          p.spec.gpus > 1 and not cards.isdisjoint(p.view.bound) for p in self.local if p is not w
         )
-        yield (wait, cost, bool(gang)), block, w, actions
+        yield (wait, bool(actions), setup, bool(gang)), block, w, actions
 
-  def open_slot(self, node, run):
-    return Slot(node, "p" + uuid.uuid4().hex, self.s.jobs[run].spec)
-
-  def samples(self, w, lag):
-    local = self.fleet[w.node].staged | {None}
-    heads = [
-      c for r in self.groups[w.spec] if (c := next((v for k, v in self.pending.get(r, {}).items() if k in local), None))
-    ]
-    active = [c for p in self.slots() if p.spec == w.spec for c in p.claims]
-    return admit_samples(heads, self.inbox.queued, self.s.account, lag, self.fair, w.spec, w.claims, active)
-
-  def choose(self, r, lag):
-    if not (bid := min(self.turns(r), key=lambda b: b[0], default=None)):
+  def admit(self, r, lag):
+    if not (offer := min(self.offer(r), key=lambda o: o[0], default=None)):
       return
-    price, block, w, release = bid
-    n, spec = self.here, self.s.jobs[r].spec
-    host = self.fleet[n]
-    protected = {g for p in host.workers if not p.claims for g in p.block} if price[0] else set()
-    host.reserved.update(set(block) - protected)
-    if not price[0]:
-      self.plan_out.release.update(release)
-    if price[0] or price[1] >= Transition.PARK:
+    (wait, _, _, _), block, w, actions = offer
+    protected = {g for p in self.local if not p.claims for g in p.block} if wait else set()
+    self.reserved.update(set(block) - protected)
+    if wait:
       return
-    if w is None:
-      w = self.open_slot(n, r)
-      host.workers.append(w)
-    w.block = block
-    owner = (w.worker, n, self.db.nodes[n].boot_id)
-    if spec.role == Role.TRAINER:
+    if actions:
+      self.out.release.update(actions)
+      return
+    if not w:
+      w = self.open_slot(self.here, r)
+      self.local.append(w)
+      self.actors[w.worker] = w
+    owner = (w.worker, self.here, self.db.nodes[self.here].boot_id)
+    if w.spec.role == Role.TRAINER:
       batch = self.db.grant_training(r, owner, block)
     else:
-      batch = [self.inbox.claim(c, owner, block) for c in self.samples(w, lag)]
+      cache = self.cached[self.here]
+      heads = [
+        c for k in self.pools[w.spec] if (c := next((c for v, c in self.ready.get(k, {}).items() if v in cache), None))
+      ]
+      active = [c for p in self.actors.values() if p.spec == w.spec for c in p.claims]
+      batch = [
+        self.db.inbox.claim(c, owner, block)
+        for c in admit_samples(heads, self.db.inbox.queued, self.s.account, lag, self.fair, w.spec, w.claims, active)
+      ]
     if batch:
       if not w.view.spec and not w.claims:
-        self.db.record_event(Ev.PLACED, {"proc": w.worker, "node": n, "rule": "place.new"})
-      if spec.role == Role.TRAINER and self.s.home.get(r) != w.worker:
+        self.db.record_event(Ev.PLACED, {"proc": w.worker, "node": self.here, "rule": "place.new"})
+      if w.spec.role == Role.TRAINER and self.s.home.get(r) != w.worker:
         self.db.record_event(Ev.ASSIGNED, {"run": r, "proc": w.worker})
-      self.plan_out.grants.append(Grant(w.worker, spec, block, tuple(batch)))
-      w.claims.extend(self.inbox[item.cmd.request_id] for item in batch)
+      w.claims.extend(self.db.inbox[i.cmd.request_id] for i in batch)
+      w.block = block
+      self.out.grants.append(Grant(w.worker, w.spec, block, tuple(batch)))
 
   def plan(self):
-    if self.here not in self.fleet:
-      return NodePlan()
-    host = self.fleet[self.here]
+    if self.here not in self.s.nodes:
+      return self.out
     keep = set()
-    for spec, runs in self.groups.items():
-      replicas = sorted((w for w in self.slots() if w.spec == spec), key=lambda w: (w.node, w.worker))
-      preferred = {w.node for w in replicas}
+    staged = self.cached[self.here]
+    for spec, runs in self.pools.items():
+      copies = sorted((w for w in self.actors.values() if w.spec == spec), key=lambda w: (w.node, w.worker))
+      existing = {w.node for w in copies}
       parents = {self.paired(r) for r in runs}
       sites = sorted(
-        (n for n, h in self.fleet.items() if h.gpus >= spec.gpus),
-        key=lambda n: (n not in preferred, n not in parents, self.fleet[n].load, n),
+        (n for n, g in self.s.nodes.items() if g >= spec.gpus),
+        key=lambda n: (n not in existing, n not in parents, -self.spare[n], n),
       )
-      if self.here in sites[: self.copies[spec]]:
-        self.stage.update(v for r in runs for v in self.pending.get(r, {}) if v and v not in host.staged)
-      keep.update(w.worker for w in replicas[: self.copies[spec]])
-    for w in host.workers:
-      if w.claims:
-        missed = [
-          self.inbox.work(c, None if c.sample else self.db.runs[c.cmd.run].run)
-          for c in w.claims
-          if c.cmd.request_id not in w.view.holding
-        ]
-        if missed:
-          host.reserved.update(w.block)
-          self.plan_out.grants.append(Grant(w.worker, w.spec, w.block, tuple(missed)))
-    for r, dest in self.targets.items():
-      if (owner := self.db.runs[r].owner) and owner[1] == self.here and dest != self.here:
-        source = self.s.procs[owner[0]]
-        if all(c.cmd.run != r for c in source.claims):
-          self.plan_out.release[owner[0]] = DetachRun(r)
-    self.split(host)
-    remaining = {r for r in self.pending if self.targets.get(r, self.here) == self.here}
-    while remaining and len(host.reserved) < host.gpus:
-      lag = projected_lag(self.s, self.slots(), self.capacity, self.want)
-      heads = [next(iter(self.pending[k].values())).cmd for k in remaining]
+      keep.update(w.worker for w in copies[: self.limit[spec]])
+      if self.here in sites[: self.limit[spec]]:
+        self.stage.update(v for r in runs for v in self.ready.get(r, {}) if v and v not in staged)
+    for r, dest in self.routes.items():
+      src = self.db.runs[r].owner
+      if src and src[1] == self.here and src[1] != dest and all(c.cmd.run != r for c in self.s.procs[src[0]].claims):
+        self.out.release[src[0]] = DetachRun(r)
+    for w in self.local:
+      missed = [
+        self.db.inbox.work(c, None if c.sample else self.s.jobs[c.cmd.run])
+        for c in w.claims
+        if c.cmd.request_id not in w.view.holding
+      ]
+      if missed:
+        self.reserved.update(w.block)
+        self.out.grants.append(Grant(w.worker, w.spec, w.block, tuple(missed)))
+    remaining = {r for r in self.ready if self.routes.get(r, self.here) == self.here}
+    while remaining and len(self.reserved) < self.s.nodes[self.here]:
+      lag = projected_lag(self.s, self.actors.values(), self.capacity, self.want)
+      heads = [next(iter(self.ready[r].values())).cmd for r in remaining]
       r = rank_runs(heads, lag, self.fair, lambda k: self.s.jobs[k].exclusive)[0]
       remaining.remove(r)
-      self.choose(r, lag)
-    for w in host.workers:
-      if not w.claims and w.view.spec:
+      self.admit(r, lag)
+    for w in self.local:
+      if w.view.spec and not w.claims:
         if invalid := w.view.loaded.keys() - self.s.jobs.keys():
-          self.plan_out.release[w.worker] = DetachRun(min(invalid))
+          self.out.release[w.worker] = DetachRun(min(invalid))
         elif not w.view.loaded and w.worker not in keep:
-          self.plan_out.release[w.worker] = Release.STOP
-    return replace(self.plan_out, stage=tuple(sorted(self.stage)), wake_after=min(self.wait, default=None))
+          self.out.release[w.worker] = Release.STOP
+    return replace(self.out, stage=tuple(sorted(self.stage)), wake_after=min(self.wait, default=None))
 
 
-def schedule(ledger, node):
-  return Match(ledger, node).plan()
+def schedule(db, node):
+  return Match(db, node).plan()
