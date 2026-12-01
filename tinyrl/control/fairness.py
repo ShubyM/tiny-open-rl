@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from heapq import heapify, heappop, heappush
 
+from tinyrl import types
 from tinyrl.types import Cmd, entry_sort_key
 
 
@@ -43,39 +44,48 @@ def update_lag(lag: dict, seen: dict, service: dict, cap: float, demand: dict, w
   return {a: v for a, v in lag.items() if a in rates or v < -1e-9}, seen
 
 
-def rank_runs(heads: list[Cmd], ready_lag, service: dict[str, float]) -> list[str]:
+def rank_runs(heads: list[Cmd], ready_lag, service: dict[str, float], exclusive=lambda r: False) -> list[str]:
   """Order ready runs by account EEVDF lag, least per-run service, then numeric arrival order."""
   ready = {cmd.run: cmd for cmd in reversed(heads)}
   floor = min((service[run] for run in ready if run in service), default=0.0)
-  key = lambda cmd: (round(-ready_lag(cmd.run), 3), service.get(cmd.run, floor), entry_sort_key(cmd.entry_id))  # noqa: E731
+
+  def key(cmd):
+    return (
+      not exclusive(cmd.run),
+      round(-ready_lag(cmd.run), 3),
+      service.get(cmd.run, floor),
+      entry_sort_key(cmd.entry_id),
+      cmd.run,
+    )
+
   return [c.run for c in sorted(ready.values(), key=key)]
 
 
-def admit_samples(
-  heads, queued, account, ready_lag, service, ver_of, slots, max_loras, active=(), *, occupancy=None, adapters=True
-):
-  """Share sequence slots across accounts, and rotate each account's compatible runs."""
+def admit_samples(heads, queued, account, ready_lag, service, spec, held, active):
+  """Split this engine's available sequence slots across accounts and compatible immutable weights."""
   groups = defaultdict(deque)
-  for run in rank_runs(heads, ready_lag, service):
-    groups[account(run)].append((ver_of(run), iter(queued(run, slots))))
-  versions = {w.version for w in active if w.version is not None or not adapters}
-  counts = occupancy or {}
+  streams = {head.cmd.run: head for head in heads}
+  for r in rank_runs([h.cmd for h in heads], ready_lag, service):
+    groups[account(r)].append(iter(queued(streams[r])))
+  versions = {c.version for c in held if c.version is not None or not spec.lora}
+  counts = Counter(account(c.cmd.run) for c in active)
+  slots = types.MAX_SEQS - len(held)
   priority = [(counts.get(a, 0), i, a) for i, a in enumerate(groups)]
   heapify(priority)
   admitted = {a: [] for a in groups}
   while slots > 0 and priority:
     count, order, a = heappop(priority)
     while ring := groups[a]:
-      version, commands = ring.popleft()
+      commands = ring.popleft()
       if (cmd := next(commands, None)) is None:
         continue
-      if version is not None or not adapters:
-        if version not in versions and len(versions) >= max_loras:
+      if cmd.version is not None or not spec.lora:
+        if cmd.version not in versions and len(versions) >= (types.MAX_LORAS if spec.lora else 1):
           continue
-        versions.add(version)
+        versions.add(cmd.version)
       admitted[a].append(cmd)
       slots -= 1
-      ring.append((version, commands))
+      ring.append(commands)
       heappush(priority, (count + 1, order, a))
       break
   return [cmd for group in admitted.values() for cmd in group]

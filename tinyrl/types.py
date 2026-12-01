@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from functools import cached_property
 from time import time_ns
 
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
@@ -71,7 +72,7 @@ class Run:
   gpus: int = 1
   account: str = ""
 
-  @property
+  @cached_property
   def spec(self) -> WorkerSpec:
     tr = self.train_run if self.exclusive else None
     return WorkerSpec(self.role, self.base, self.rank > 0, self.exclusive, tr, self.gpus)

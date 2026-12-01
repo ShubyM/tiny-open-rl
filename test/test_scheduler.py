@@ -10,15 +10,11 @@ import torch
 from test.execution import InlineProcess, TestNode
 from test.helpers import BusTest, FakeEngine, new_id, tiny
 from test.test_api import proto_body
+from test.test_grants import inventory
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
 from tinyrl.control.fairness import admit_samples, rank_runs, update_lag, waterfill
-from tinyrl.control.scheduler import (
-  QUANTUM_MS,
-  Job,
-  Spec,
-  State,
-)
+from tinyrl.control.scheduler import QUANTUM_MS
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Cmd, Op, Role, Run
@@ -29,7 +25,7 @@ class TestLocalQuantum(unittest.TestCase):
   def test_ready_runs_share_service_even_when_commands_have_different_costs(self):
     heads = [Cmd(run, "1-0", Op.FORWARD_BACKWARD, b"") for run in ("slow", "fast")]
     service = {"slow": 0.0, "fast": 0.0}
-    state = State()
+    state = inventory(self, accounts={r: r for r in ("slow", "fast")})
     for _ in range(11):
       run = rank_runs(heads, state.ready_lag, service)[0]
       service[run] += 10 if run == "slow" else 1
@@ -41,16 +37,14 @@ class TestLocalQuantum(unittest.TestCase):
       Cmd("same_ms_later", "9-10", Op.OPTIM_STEP, b""),
       Cmd("first", "9-2", Op.OPTIM_STEP, b""),
     ]
-    state = State(jobs={cmd.run: Job(Spec(), account="alice") for cmd in heads})
+    state = inventory(self, accounts={cmd.run: "alice" for cmd in heads})
     self.assertEqual(rank_runs(heads, state.ready_lag, {}), ["first", "same_ms_later", "later"])
     # Sub-microsecond float drift from split waves must not outrank run service or arrival order.
     tiny_drift = {"later": 1e-12, "same_ms_later": 0.0, "first": 0.0}
     self.assertEqual(rank_runs(heads, tiny_drift.__getitem__, {})[0], "first")
 
   def test_account_lag_precedes_run_service_and_arrival(self):
-    state = State(
-      jobs={r: Job(Spec(), account=a) for r, a in (("current", "alice"), ("save", "alice"), ("waiting", "bob"))}
-    )
+    state = inventory(self, accounts={"current": "alice", "save": "alice", "waiting": "bob"})
     state.lag = {"alice": 10, "bob": 5}
     state.seen = {"alice": 100}
     state.service = {"alice": 110}
@@ -62,7 +56,7 @@ class TestLocalQuantum(unittest.TestCase):
     self.assertEqual(rank_runs(heads, state.ready_lag, {"waiting": 1000})[0], "waiting")
 
   def test_continuous_sampler_saves_share_a_trainer_with_training_work(self):
-    state = State(jobs={r: Job(Spec(), account="alice") for r in ("saving", "training")})
+    state = inventory(self, accounts={r: "alice" for r in ("saving", "training")})
     heads = [Cmd("saving", "1-0", Op.SAVE_WEIGHTS_FOR_SAMPLER, b""), Cmd("training", "2-0", Op.OPTIM_STEP, b"")]
     service = {"saving": 0, "training": 0}
     for _ in range(12):
@@ -74,14 +68,29 @@ class TestLocalQuantum(unittest.TestCase):
     queues = {
       run: [Cmd(run, f"{i}-{j}", Op.SAMPLE, b"{}") for j in range(3)] for i, run in enumerate(("a1", "a2", "a3", "b1"))
     }
-    heads = [q[0] for q in queues.values()]
+    from tinyrl.control.inbox import Call
+    from tinyrl.types import WorkerSpec
+
     versions = {"a1": "v1", "a2": "v1", "a3": "v2", "b1": "v1"}
-    admitted = admit_samples(heads, lambda r, n: queues[r][:n], lambda r: r[0], lambda r: 0, {}, versions.get, 4, 1)
-    self.assertEqual([c.run for c in admitted], ["a1", "a2", "b1", "b1"])
-    admitted = admit_samples(
-      heads, lambda r, n: queues[r][:n], lambda r: r[0], lambda r: 0, {}, versions.get, 3, 2, occupancy={"a": 2}
-    )
-    self.assertEqual([c.run for c in admitted], ["a1", "b1", "b1"])
+    rows = {r: [Call(cmd, i, version=versions[r]) for i, cmd in enumerate(q)] for r, q in queues.items()}
+    heads = [q[0] for q in rows.values()]
+
+    def admit(n, active=()):
+      with mock.patch("tinyrl.types.MAX_SEQS", n), mock.patch("tinyrl.types.MAX_LORAS", 1):
+        items = admit_samples(
+          heads,
+          lambda h: rows[h.cmd.run],
+          lambda r: r[0],
+          lambda _: 0,
+          {},
+          WorkerSpec(Role.SAMPLER, lora=True),
+          [],
+          active,
+        )
+      return [c.cmd.run for c in items]
+
+    self.assertEqual(admit(4), ["a1", "a2", "b1", "b1"])
+    self.assertEqual(admit(3, rows["a1"][:2]), ["a1", "b1", "b1"])
 
 
 class TestMultiNodeFairness(unittest.TestCase):

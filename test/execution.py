@@ -73,13 +73,16 @@ class TestNode(NodeDaemon):
           slot.worker = match.db.named_slots.get(run, slot.worker)
           return slot
 
-        def offered(match, r, w, n, block):
-          name = match.db.named_slots.get(r)
-          if name and (
-            (w and w.worker != name) or (w is None and name in match.s.procs and not match.s.procs[name].view.bound)
-          ):
-            return None
-          return super().offered(r, w, n, block)
+        def workers_for(match, run):
+          ws = super().workers_for(run)
+          if name := match.db.named_slots.get(run):
+            return [
+              w
+              for w in ws
+              if (w and w.worker == name)
+              or (w is None and (name not in match.s.procs or match.s.procs[name].view.bound))
+            ]
+          return ws
 
       self.control.schedule = lambda ledger, node: NamedWorkers(ledger, node).plan()
     self.control.named_slots.update(dict.fromkeys(runs, proc))

@@ -21,13 +21,13 @@ class TestAtomicRequests(BusTest):
       self.bus.submit_command(run, Op.CREATE_MODEL, {}, -1)
     self.assertIsNone(self.bus.model(run.id))
     self.assertFalse(self.bus.events)
-    self.assertFalse(self.bus.inbox.pending)
+    self.assertFalse(self.bus.inbox)
     conn.execute("DROP TRIGGER fail")
     req = self.bus.submit_command(run, Op.CREATE_MODEL, {}, -1)
     other = Ledger(self.db_path)
     self.addAsyncCleanup(other.aclose)
     self.assertEqual(other.submit_command(run, Op.CREATE_MODEL, {}, -1), req)
-    self.assertEqual(list(other.inbox.pending), [req])
+    self.assertEqual(list(other.inbox), [req])
 
   async def test_settling_a_sample_is_atomic_and_only_its_clone_wakes_up(self):
     run = Run("samp-test", "base", 2, role=Role.SAMPLER, account="team")
@@ -115,7 +115,7 @@ class TestAtomicRequests(BusTest):
     conn.execute("DROP TRIGGER lock_runs")
     self.assertTrue(self.bus.finish("east", "boot", grant.worker, req, OK, revision=req))
     self.assertEqual(self.bus.runs[run.id].source.revision, req)
-    self.assertFalse(self.bus.inbox.rows(run.id))
+    self.assertEqual(self.bus.inbox.depth(run.id), 0)
 
   async def test_sample_cancellation_wakes_a_node_already_waiting_for_its_next_grant(self):
     from tinyrl.types import LocalWorker

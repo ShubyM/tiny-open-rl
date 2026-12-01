@@ -30,7 +30,6 @@ from tinyrl.types import (
   Completion,
   Ev,
   Event,
-  LocalWorker,
   NodePlan,
   NodeStatus,
   Op,
@@ -98,7 +97,7 @@ class Ledger:
     self.losses = Table(self.db, "custom_losses")
 
     self.inbox = Inbox(self.db, self.losses)
-    self.seq = max(self.meta.get("seq", 0), max((c.seq for c in self.inbox.pending.values()), default=0))
+    self.seq = max(self.meta.get("seq", 0), max((c.seq for c in self.inbox.values()), default=0))
     self.nodes = NodeTable(
       self.meta, chain((c.owner for c in self.inbox.owned()), (r.owner for r in self.runs.values() if r.live))
     )
@@ -141,6 +140,12 @@ class Ledger:
   def is_sampler(self, rid: str, req_id: str = "") -> bool:
     return self.runs[rid].run.role == Role.SAMPLER if rid in self.runs else req_id.startswith("samp-")
 
+  def account(self, rid):
+    run = self.runs[rid].run
+    if not run.account and run.train_run and (parent := self.runs.get(run.train_run)):
+      run = parent.run
+    return run.account or run.session or run.id
+
   def bill(self, row: RunRow, cmd: Cmd, reply: Reply, charge: Charge | None, service: dict[str, float]) -> None:
     c = row.counters
     c["failed"], c["steps"] = c["failed"] + (not reply.ok), c["steps"] + (reply.ok and cmd.op == Op.OPTIM_STEP)
@@ -150,10 +155,8 @@ class Ledger:
       c["cmds"], c["busy_ms"] = c["cmds"] + 1, c["busy_ms"] + charge.busy_ms
       c["wait_ms"] += max(0, charge.started_ms - entry_sort_key(cmd.entry_id)[0])
       c["tokens"] += cmd.cost if reply.ok else 0
-    run = row.run
-    if not run.account and run.train_run and (trainer := self.runs.get(run.train_run)):
-      run = trainer.run
-    if charge and charge.gpu_ms and (acct := run.account or run.session or run.id):
+    if charge and charge.gpu_ms:
+      acct = self.account(cmd.run)
       service[acct] = service.get(acct, 0.0) + charge.gpu_ms
 
   def clear_owners(self, pred) -> None:
@@ -356,15 +359,15 @@ class Ledger:
 
   def cancel_request(self, req_id):
     error = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
-    if (entry := self.inbox.pending.get(req_id)) and entry.sample:
+    if (entry := self.inbox.get(req_id)) and entry.sample:
       return self.settle(req_id, entry.owner, Completion(error, attempt=entry.attempt))
     with self.db:
-      if (item := self.inbox.pending.get(req_id)) is None:
+      if (item := self.inbox.get(req_id)) is None:
         return False
       if item.owner and not item.sample:
         if not item.cancelled:
           item.cancelled = True
-          self.inbox.pending.save(req_id)
+          self.inbox.save(req_id)
           self.inbox.store_reply(req_id, error, REPLY_TTL)
           self.notify(req_id)
       else:
@@ -374,7 +377,7 @@ class Ledger:
 
   def queue_state(self, req_id):
     rid = req_id.partition("/")[0]
-    if not (row := self.runs.get(rid)) or not row.live or req_id not in self.inbox.pending:
+    if not (row := self.runs.get(rid)) or not row.live or req_id not in self.inbox:
       return "active"
     return "active" if any(n >= row.run.gpus for n in self.nodes.active_gpus().values()) else "paused_capacity"
 
@@ -483,7 +486,7 @@ class Ledger:
       return Reply.error(KeyError(f"model {rid} lost its unsaved steps when its trainer stopped; call load_state"))
 
   def _reject_heads(self):
-    for run in tuple(self.inbox.pending.by_run):
+    for run in tuple(self.inbox.streams):
       head = self.inbox.head(run)
       if head.sample or head.owner or (head.cmd.op != Op.LOAD_WEIGHTS and self.runs[run].status != RunStatus.LOST):
         continue
@@ -492,43 +495,8 @@ class Ledger:
           if not (reply := self.rejection(item)) or not self.settle(item.cmd.request_id, None, Completion(reply)):
             break
 
-  def state(self) -> scheduler.State:
-    jobs = {}
-    for rid, r in sorted(self.runs.items()):
-      if r.live:
-        u = r.run
-        qlen = len(self.inbox.rows(rid))
-        jobs[rid] = scheduler.Job(u.spec, u.train_run, u.account or ("" if u.train_run else u.session), r.owner, qlen)
-    jobs = {r: j for r, j in jobs.items() if not j.spec.train_run or j.spec.train_run in jobs}
-    state = scheduler.State(nodes=self.nodes.active_gpus(), jobs=jobs, service=self.service)
-    balances = self.meta.get("plan", {})
-    state.lag, state.seen, state.weights = [balances.get(k, {}) for k in ("lag", "seen", "weights")]
-
-    def slot(wid, node, spec):
-      if wid not in state.procs:
-        st = self.nodes[node].status if node in self.nodes else NodeStatus(0)
-        state.procs[wid] = scheduler.Slot(node, wid, spec, st.workers.get(wid, LocalWorker()))
-      return state.procs[wid]
-
-    for node, n in self.nodes.items():
-      for wid, view in n.status.workers.items():
-        if view.spec:
-          slot(wid, node, view.spec)
-        for rid, receipt in view.loaded.items():
-          if rid in jobs and (not self.runs[rid].snapshot or self.runs[rid].snapshot == receipt.snapshot):
-            state.home[rid] = wid
-    for rid, job in jobs.items():
-      if job.owner:
-        wid, node, _ = job.owner
-        slot(wid, node, job.spec)
-        state.home[rid] = wid
-    for call in self.inbox.owned():
-      if (rid := call.cmd.run) in jobs:
-        wid, node, _ = call.owner
-        slot(wid, node, jobs[rid].spec).claims.append((rid, call.block))
-        if not call.sample:
-          state.home[rid] = wid
-    return state
+  def state(self):
+    return scheduler.State(self)
 
   def live_nodes(self) -> dict[str, int]:
     self.expire_nodes()
@@ -594,7 +562,7 @@ class Ledger:
 
   def run_priorities(self, state):
     """Newly backlogged runs join compatible peers at their current minimum virtual service."""
-    ready = {r: (state.account(r), job.spec) for r, job in state.jobs.items() if job.backlog}
+    ready = {r: (state.account(r), job.spec) for r, job in state.jobs.items() if state.backlog[r]}
     floors = {}
     for r, group in ready.items():
       if (v := self.runs[r].fair_ms) is not None:
@@ -620,7 +588,7 @@ class Ledger:
       for wid, w in st.workers.items()
       if isinstance(w.holding, dict)
       for rid, attempt in w.holding.items()
-      if (entry := self.inbox.pending.get(rid)) is None or (entry.owner, entry.attempt) != ((wid, node, boot), attempt)
+      if (entry := self.inbox.get(rid)) is None or (entry.owner, entry.attempt) != ((wid, node, boot), attempt)
     )
     if st.draining:
       return NodePlan(release={wid: Release.STOP for wid in st.workers}, cancel=cancel)
@@ -709,7 +677,7 @@ class Ledger:
   def settle(self, key, owner, result: Completion):
     reply = result.reply
     with self.db:
-      if (call := self.inbox.pending.get(key)) is None or (call.owner, call.attempt) != (owner, result.attempt):
+      if (call := self.inbox.get(key)) is None or (call.owner, call.attempt) != (owner, result.attempt):
         return False
       cmd = call.cmd
       row = self.runs[cmd.run]
@@ -720,7 +688,7 @@ class Ledger:
           self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
       self.bill(row, cmd, reply, result.charge, balances)
       self.flush(balances)
-      if len(self.inbox.rows(cmd.run)) == 1:
+      if self.inbox.depth(cmd.run) == 1:
         row.fair_ms = None
       if not call.sample:
         self.inbox.remove(call)

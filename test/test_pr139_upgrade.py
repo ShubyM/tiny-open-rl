@@ -72,14 +72,14 @@ class TestPR139Migration(unittest.TestCase):
     claimed, queued, done = (f"r/2700000000000-{i}" for i in (1, 2, 3))
     self.assertEqual([bus.seen_request("r", i) for i in (6, 7, 8)], [claimed, queued, done])
     self.assertEqual(asyncio.run(bus.wait_for_reply(done, 0)), Reply(True, "opaque/binary", b"\x00\x81\x05"))
-    self.assertEqual(list(bus.inbox.heads({"r"})), [])
-    held = bus.inbox.pending[claimed]
+    self.assertEqual(list(bus.inbox.ready("r")), [])
+    held = bus.inbox[claimed]
     self.assertEqual(
       (held.owner, held.block, held.claimed_at, held.snapshot, held.version),
       (owner, (3, 5), NOW, "saved@peer", "new-version"),
     )
-    self.assertEqual(bus.inbox.work(bus.inbox.pending[claimed]).cmd.body, b"{}")
-    cmd = bus.inbox.work(bus.inbox.pending[queued], row.run).cmd
+    self.assertEqual(bus.inbox.work(bus.inbox[claimed]).cmd.body, b"{}")
+    cmd = bus.inbox.work(bus.inbox[queued], row.run).cmd
     self.assertEqual((cmd.request_id, cmd.op, cmd.cost, cmd.body), (queued, Op.FORWARD_BACKWARD, 7, b"\x00\x04"))
     self.assertEqual(cmd.custom_loss["session_id"], "sess")
     self.assertEqual(cmd.stability, {"sampler/0:0": ("stability-ref@peer", 3, 15)})
@@ -94,7 +94,7 @@ class TestPR139Migration(unittest.TestCase):
     self.assertEqual(bus.submit_command("r", Op.OPTIM_STEP, b"{}"), "r/2700000000000-4")
     bus.expire_node("node", "boot")
     self.assertFalse(asyncio.run(bus.wait_for_reply(claimed, 0)).ok)
-    self.assertEqual(bus.inbox.heads({"r"})["r"].cmd.request_id, queued)
+    self.assertEqual(bus.inbox.ready("r")[None].cmd.request_id, queued)
 
   def test_failed_conversion_rolls_back_renames_copies_and_version(self):
     with closing(sqlite3.connect(self.path)) as conn:

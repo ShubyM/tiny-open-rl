@@ -193,7 +193,8 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
         await self.node.step_once()
         await local.op_task
     model.call.assert_awaited_once()
-    self.assertIn(("a", (0,)), ledger.state().procs["w"].claims)
+    [held] = ledger.state().procs["w"].claims
+    self.assertEqual((held.cmd.run, held.block), ("a", (0,)))
     self.assertEqual(local.loaded["a"].revision, "a/1")
 
   async def test_early_transport_timeout_preserves_boot_and_empty_sweep_collects_all_objects(self):
@@ -324,7 +325,7 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.bus.meta["live_boots"], {"east": "boot"})
     self.assertFalse(self.bus.meta.get("expired_boots"))
     self.assertIsNone(self.bus.inbox.read_reply(req, False, 1))
-    self.assertEqual(self.bus.inbox.pending[req].owner, (grant.worker, "east", "boot"))
+    self.assertEqual(self.bus.inbox[req].owner, (grant.worker, "east", "boot"))
     self.bus.db.conn.execute("DROP TRIGGER fail_release")
     self.bus.expire_node("east", "boot")
     self.assertFalse((await self.bus.wait_for_reply(req, 0)).ok)

@@ -82,7 +82,9 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     resident = LocalWorker(
       current=trainer.gpus, bound=trainer.gpus, spec=trainer.spec, loaded={"train": Residency(revision=req)}
     )
+    await self.pull("b", 2, {trainer.worker: resident})
     self.submit(Run("sample", "base", 0, role=Role.SAMPLER, train_run="train"), Op.SAMPLE)
+    self.assertFalse((await self.pull("a", 1)).grants)
     [sample] = (await self.pull("b", 2, {trainer.worker: resident})).grants
     self.assertTrue(set(sample.gpus).isdisjoint(trainer.gpus))
 

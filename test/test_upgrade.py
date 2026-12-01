@@ -64,17 +64,17 @@ class TestPopulatedUpgrade(BusTest):
     self.assertEqual(self.bus.get_run("s")["status"], "deleted")
     self.assertEqual(self.bus.get_run("t")["steps"], 1)
     self.assertEqual(self.bus.queued_and_in_flight("t")["in_flight"][0]["request_id"], claimed)
-    row = self.bus.inbox.pending[claimed]
+    row = self.bus.inbox[claimed]
     self.assertEqual(row.owner[1:], ("node", "boot"))
     self.assertEqual(row.block, (0,))
     self.assertEqual(len(row.version), 32)
-    self.assertEqual(self.bus.inbox.work(self.bus.inbox.pending[stable]).cmd.stability, {"sample/1:0": b"top-k"})
+    self.assertEqual(self.bus.inbox.work(self.bus.inbox[stable]).cmd.stability, {"sample/1:0": b"top-k"})
 
     # The old worker was executing the save. Expiry fails it once, preserving the untouched FIFO tail.
     self.bus.expire_node("node", "boot")
     self.assertFalse((await self.bus.wait_for_reply(claimed, 0)).ok)
     self.assertEqual(self.bus.get_run("t")["status"], "lost")
-    load = self.bus.inbox.heads({"t"})["t"]
+    load = self.bus.inbox.ready("t")[None]
     self.assertEqual((load.cmd.request_id, load.uri), (queued, "tinker://t/weights/model"))
     self.assertEqual(self.bus.checkpoint_version(load.uri), "f" * 32)
     # The Bus persisted the *actual* LoRA targets in the checkpoint object, including omitted/tied heads.
@@ -87,7 +87,7 @@ class TestPopulatedUpgrade(BusTest):
       self.assertEqual(meta["flags"], {"train_unembed": False, "train_attn": True, "train_mlp": False})
     await self.bus.aclose()
     self.bus = Ledger(self.db_path)
-    self.assertEqual(self.bus.inbox.heads({"t"})["t"].cmd.request_id, queued)
+    self.assertEqual(self.bus.inbox.ready("t")[None].cmd.request_id, queued)
     self.assertEqual(self.bus.seen_request("t", 1), done)
 
   async def test_new_owner_fails_old_pending_command_and_keeps_the_queued_tail(self):

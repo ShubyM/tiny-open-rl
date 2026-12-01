@@ -1,12 +1,32 @@
 import unittest
 from dataclasses import replace
 
-from tinyrl.control.scheduler import QUANTUM_MS, Job, Slot, State, demand, projected_lag
-from tinyrl.types import MAX_SEQS, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
+from tinyrl.control.inbox import Call
+from tinyrl.control.ledger import Ledger
+from tinyrl.control.nodes import Node
+from tinyrl.control.scheduler import QUANTUM_MS, Slot, demand, projected_lag
+from tinyrl.types import MAX_SEQS, Cmd, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
+
+
+def inventory(test, *, accounts=None, specs=None, backlogs=None, nodes=None):
+  db = Ledger(":memory:")
+  test.addCleanup(db.db.conn.close)
+  for n, width in (nodes or {}).items():
+    db.nodes[n] = Node("boot", float("inf"), NodeStatus(width))
+  for r in (accounts or {}).keys() | (specs or {}).keys():
+    spec = (specs or {}).get(r, WorkerSpec())
+    db.create_run(Run(r, spec.base, int(spec.lora), role=spec.role, account=(accounts or {}).get(r, "")))
+    for _ in range((backlogs or {}).get(r, 0)):
+      db.submit_command(r, Op.SAMPLE if spec.role == Role.SAMPLER else Op.OPTIM_STEP, b"{}")
+  return db.state()
 
 
 def project(state, claims):
-  slots = [Slot(node, wid, state.jobs[wave[0][0]].spec, claims=wave) for (wid, node, _), wave in claims.items()]
+  slots = []
+  for (wid, node, _), wave in claims.items():
+    spec = state.jobs[wave[0][0]].spec
+    calls = [Call(Cmd(run, "0-0", Op.SAMPLE, b""), 0, block=block) for run, block in wave]
+    slots.append(Slot(node, wid, spec, claims=calls))
   capacity = sum(state.nodes.values())
   return projected_lag(state, slots, capacity, demand(state, capacity))
 
@@ -15,7 +35,9 @@ class TestFleetGrants(unittest.TestCase):
   def test_one_sample_wave_reserves_the_same_gpu_time_as_one_trainer_turn(self):
     trainer = WorkerSpec(Role.TRAINER)
     sampler = WorkerSpec(Role.SAMPLER)
-    state = State(nodes={"east": 1, "west": 1}, jobs={"a": Job(sampler, backlog=512), "b": Job(trainer, backlog=1)})
+    state = inventory(
+      self, nodes={"east": 1, "west": 1}, specs={"a": sampler, "b": trainer}, backlogs={"a": 512, "b": 1}
+    )
     wave = {("sampler", "east", "1"): [("a", (0,))] * 12}
     east = project(state, wave)
     self.assertEqual((east("a"), east("b")), (-QUANTUM_MS / 2, QUANTUM_MS / 2))
@@ -26,7 +48,7 @@ class TestFleetGrants(unittest.TestCase):
 
   def test_mixed_account_wave_projects_only_one_quantum_for_its_physical_slot(self):
     spec = WorkerSpec(Role.SAMPLER)
-    state = State(nodes={"east": 1}, jobs={r: Job(spec, backlog=10) for r in ("a", "b")})
+    state = inventory(self, nodes={"east": 1}, specs={r: spec for r in ("a", "b")}, backlogs={"a": 10, "b": 10})
     east = project(state, {("w", "east", "1"): [("a", (0,))] * 3 + [("b", (0,))]})
     self.assertEqual((east("a"), east("b")), (-QUANTUM_MS / 4, QUANTUM_MS / 4))
 
