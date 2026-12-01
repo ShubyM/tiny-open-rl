@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import glob
 import json
 import os
@@ -62,7 +61,8 @@ def score_rows(raw, *, prompt=False):
   return rows
 
 
-def parse(body: bytes, keep_top: bool = True) -> Out:
+def parse(body: bytes, job: dict) -> Out:
+  keep_top = job["topk_sample"] or job.get("record_stability_info")
   choices = sorted(msgspec.json.decode(body, type=Completions).choices, key=lambda c: c.index)
   seqs = [
     Seq(
@@ -214,7 +214,7 @@ class VLLM:
   async def wake(self) -> None:
     await self.post("/wake_up")
 
-  async def sample_deferred(self, job: dict, name: str | None):
+  async def request_sample(self, job: dict, name: str | None) -> bytes:
     strs, ids = split_stop(job["stop"])
     alt_k = int(job.get("prompt_alt_tokens_k") or 0)
     expanded = job.get("target_prompt_logprobs") is not None or alt_k > 0
@@ -230,11 +230,8 @@ class VLLM:
       "return_token_ids": True,
       "return_tokens_as_token_ids": True,  # so logprobs are keyed "token_id:<id>", not by text two tokens can share
     }
-    # off the event loop, which every worker on the node shares: a wave's replies are seconds of parsing
-    body = await self.post("/v1/completions", json=req)
-    return functools.partial(parse, body, bool(job["topk_sample"] or job.get("record_stability_info")))
+    return await self.post("/v1/completions", json=req)
 
   async def sample(self, job: dict, name: str | None) -> Out:
-    return await asyncio.to_thread(await self.sample_deferred(job, name))
-
-  sample.deferred = sample_deferred  # Subclass overrides of sample keep their own execution semantics.
+    body = await self.request_sample(job, name)
+    return await asyncio.to_thread(parse, body, job)

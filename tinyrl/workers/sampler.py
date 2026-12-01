@@ -16,6 +16,7 @@ from tinyrl.types import Cmd, Reply
 from tinyrl.wire import Out as Out
 from tinyrl.wire import Seq as Seq
 from tinyrl.wire import sample_output as encode
+from tinyrl.workers import vllm
 
 
 class Sampler:
@@ -45,13 +46,18 @@ class Sampler:
       raw = msgspec.json.decode(cmd.body)
       job = msgspec.convert(raw, type=wire.SampleJob)
       params = msgspec.structs.asdict(job) | raw
-      deferred = getattr(getattr(type(self.running), "sample", None), "deferred", None)
-      call = deferred(self.running, params, name) if deferred else self.running.sample(params, name)
-      out = await gpu_timer.run(call, charge) if gpu_timer is not None else await call
+      engine = self.running
+      # Custom engines, including vLLM subclasses that override sample(), return decoded samples.
+      if isinstance(engine, vllm.VLLM) and type(engine).sample is vllm.VLLM.sample:
+        call = engine.request_sample(params, name)
+      else:
+        call = engine.sample(params, name)
+      result = await gpu_timer.run(call, charge) if gpu_timer is not None else await call
 
       def encode_reply() -> Reply:
+        out = vllm.parse(result, params) if isinstance(result, bytes) else result
         chunks = [] if job.record_stability_info else None
-        body = encode(job, out() if deferred else out, chunks)
+        body = encode(job, out, chunks)
         if chunks is None:
           return Reply(True, wire.PROTO, body)
         version = self.store.put_blob(b"".join(chunks), durable=True) if self.store else None

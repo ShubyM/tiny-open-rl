@@ -107,6 +107,18 @@ class TestSampler(ControllerTest):
     )
     await sampler.close()
 
+  async def test_vllm_subclass_can_override_sample(self):
+    class CustomVLLM(VLLM):
+      async def sample(self, job, name):
+        return Out([Seq([17], [-0.5], [], False)], [])
+
+    sampler = Sampler("base", False)
+    sampler.running = CustomVLLM("http://unused", "base", False, client=object())
+    reply = await sampler.execute(Cmd("s", "1-1", Op.SAMPLE, b'{"prompt":[1]}'))
+    self.assertTrue(reply.ok, reply.body)
+    sequence = pb.SampleResponse.FromString(reply.body).sequences[0]
+    self.assertEqual(np.frombuffer(sequence.tokens, np.int32).tolist(), [17])
+
   async def test_throttled_native_reply_releases_its_gpu_before_converting_the_wire(self):
     gpu_timer, charge = GpuTimer(1), Charge()
     arrived, resume = asyncio.Event(), asyncio.Event()
