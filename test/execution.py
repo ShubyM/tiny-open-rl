@@ -4,9 +4,8 @@ import asyncio
 
 from test.helpers import FakeEngine, tiny
 from tinyrl.node import NodeDaemon
+from tinyrl.trainer import Model, Trainer
 from tinyrl.types import WorkerGoal
-from tinyrl.workers.model import Model
-from tinyrl.workers.trainer import Trainer
 
 
 class InlineProcess:
@@ -60,8 +59,7 @@ class TestNode(NodeDaemon):
 
   def tasks(self) -> list[asyncio.Task]:
     return [
-      *(tk for _, tk in self.active_train.values()),
-      *(tk for _, tk in self.active_sample.values()),
+      *(tk for _, _, tk in self.active.values()),
       *self.maint_tasks.values(),
       *self.staging.values(),
       *((self.sweep_task,) if self.sweep_task else ()),

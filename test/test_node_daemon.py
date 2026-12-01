@@ -17,7 +17,7 @@ from test.test_api import proto_body
 from test.test_process import require_unix
 from test.test_sampler import JOB
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
 from tinyrl.types import Checkpoint, NodeSnapshot, Op, Reply, Role, Run, SampleDone, WorkerSpec, WorkerView
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
@@ -365,7 +365,7 @@ class TestNodeDaemon(BusTest):
     self.assertLessEqual(len(parks), 3)
 
   async def test_a_swap_waits_for_an_open_training_step_to_finish(self):
-    self.enterContext(patch("tinyrl.control.policy.QUANTUM_MS", 40))
+    self.enterContext(patch("tinyrl.policy.QUANTUM_MS", 40))
     node = self.node(gpus=1)
     a, b = new_id(), new_id()
     self.bus.create_run(Run(a, "tiny-a", 4, account="acct-a", lora=LORA))

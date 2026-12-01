@@ -6,7 +6,7 @@ COPY pyproject.toml README.md ./
 COPY tinyrl tinyrl
 RUN pip install --no-cache-dir ".[gcs]"
 
-CMD ["python3", "-m", "tinyrl.api.gateway"]
+CMD ["python3", "-m", "tinyrl.gateway"]
 
 # Default GPU node-daemon image (`docker build .`)
 FROM vllm/vllm-openai:v0.32.0 AS node

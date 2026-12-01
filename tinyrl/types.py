@@ -1,13 +1,66 @@
-"""Domain and level-triggered node-wire types shared across gateway, controller, node daemon, and workers (stdlib only)."""
+"""Stdlib-only domain types, level-triggered wire frames, helpers, GPU Wave accounting, and FX loss validation."""
 
 from __future__ import annotations
 
+import functools
 import json
+import os
+import shutil
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
-from time import time_ns
+from time import monotonic_ns, time_ns
+from typing import Any
 
-MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
+try:
+  import nvtx
+except ImportError:
+  nvtx = None
+
+
+def check(cond: Any, msg: str) -> None:
+  """Raise `ValueError(msg)` when `cond` is falsy."""
+  if not cond:
+    raise ValueError(msg)
+
+
+@functools.cache
+def getenv(key: str, default: Any = 0):
+  return type(default)(os.getenv(key, default))
+
+
+def atomic_dir(folder: str, fill) -> str:
+  """Populate `folder` atomically via a sibling tempdir if absent."""
+  if os.path.isdir(folder):
+    return folder
+  os.makedirs(parent := os.path.dirname(folder), exist_ok=True)
+  tmp = tempfile.mkdtemp(dir=parent)
+  try:
+    fill(tmp)
+    try:
+      os.rename(tmp, folder)
+    except OSError:
+      if not os.path.isdir(folder):
+        raise
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+  return folder
+
+
+@contextmanager
+def span(name: str):
+  tok = nvtx.start_range(name, domain="tinyrl") if nvtx else None
+  try:
+    yield
+  finally:
+    if tok is not None:
+      nvtx.end_range(tok)
+
+
+DEBUG = getenv("DEBUG")
+LEASE_MS, SWEEP_S = getenv("LEASE_MS", 10000), getenv("SWEEP_S", 60.0)
+MAX_LORAS, MAX_SEQS = 16, 256
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
 Role = StrEnum("Role", "TRAINER SAMPLER")
 Ev = StrEnum("Ev", "RUN_CREATED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
@@ -17,7 +70,7 @@ Op = StrEnum(
   "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE",
 )
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
-StabSlice = tuple[str, int, int]  # (store_reference, byte_offset, byte_length)
+StabSlice = tuple[str, int, int]  # (store_ref, byte_offset, byte_length)
 
 
 class FencedError(RuntimeError):
@@ -34,9 +87,35 @@ class QueueFullError(RuntimeError):
 
 @dataclass
 class Charge:
-  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)  # entry ids start with Unix time
+  started_ms: int = field(default_factory=lambda: time_ns() // 1_000_000)
   busy_ms: int = 0
   gpu_ms: float = 0.0
+
+
+@dataclass
+class Wave:
+  """Splits GPU-ms equally across overlapping model calls on one worker."""
+
+  gpus: int
+  active: int = 0
+  last_ns: int = 0
+  service_ms: float = 0.0
+
+  def _change_active(self, delta: int) -> tuple[int, float]:
+    now = monotonic_ns()
+    if self.active:
+      self.service_ms += (now - self.last_ns) * self.gpus / (1_000_000 * self.active)
+    self.last_ns, self.active = now, self.active + delta
+    return now, self.service_ms
+
+  async def run(self, call, charge: Charge):
+    start, initial_ms = self._change_active(1)
+    try:
+      return await call
+    finally:
+      end, final_ms = self._change_active(-1)
+      charge.busy_ms += (end - start) // 1_000_000
+      charge.gpu_ms += final_ms - initial_ms
 
 
 @dataclass(frozen=True)
@@ -47,18 +126,9 @@ class WorkerSpec:
   exclusive: bool = False
   train_run: str | None = None
   gpus: int = 1
-
-  @property
-  def shareable(self) -> bool:
-    return self.role == Role.SAMPLER or (self.lora and not self.exclusive)
-
-  @property
-  def movable(self) -> bool:
-    return self.role == Role.TRAINER and self.gpus == 1 and self.lora
-
-  @property
-  def elastic(self) -> bool:
-    return self.role == Role.SAMPLER and not self.exclusive
+  shareable = property(lambda s: s.role == Role.SAMPLER or (s.lora and not s.exclusive))
+  movable = property(lambda s: s.role == Role.TRAINER and s.gpus == 1 and s.lora)
+  elastic = property(lambda s: s.role == Role.SAMPLER and not s.exclusive)
 
 
 @dataclass(frozen=True)
@@ -74,12 +144,9 @@ class Run:
   train_run: str | None = None
   gpus: int = 1
   account: str = ""
-
-  @property
-  def spec(self) -> WorkerSpec:
-    return WorkerSpec(
-      self.role, self.base, self.rank > 0, self.exclusive, self.train_run if self.exclusive else None, self.gpus
-    )
+  spec = property(
+    lambda s: WorkerSpec(s.role, s.base, s.rank > 0, s.exclusive, s.train_run if s.exclusive else None, s.gpus)
+  )
 
 
 @dataclass(frozen=True)
@@ -91,10 +158,7 @@ class TrainingRun:
   snapshot: str | None = None
   deleted_at: float = 0.0
   counters: dict[str, int] = field(default_factory=lambda: dict.fromkeys(COUNTERS, 0))
-
-  @property
-  def live(self) -> bool:
-    return self.status != RunStatus.DELETED
+  live = property(lambda s: s.status != RunStatus.DELETED)
 
 
 @dataclass(frozen=True)
@@ -106,10 +170,7 @@ class Cmd:
   cost: int = 1
   stability: dict[str, StabSlice] | None = None
   custom_loss: dict | None = None
-
-  @property
-  def request_id(self) -> str:
-    return f"{self.run}/{self.entry_id}"
+  request_id = property(lambda s: f"{s.run}/{s.entry_id}")
 
 
 @dataclass(frozen=True)
@@ -117,7 +178,6 @@ class TrainCmd:
   seq: int
   cmd: Cmd
   uri: str | None = None
-  stab_vers: tuple[str, ...] = ()
   owner: Owner | None = None
   claimed_at: float = 0.0
   gpus: tuple[int, ...] = ()
@@ -154,12 +214,8 @@ class Checkpoint:
   def model_info(meta: dict) -> dict:
     info = {k: meta[k] for k in ("base", "rank", "lora") if k in meta}
     if info.get("rank"):
-      targets = meta.get("targets", ())
-      info["flags"] = {
-        "train_unembed": "lm_head" in targets,
-        "train_mlp": "gate_proj" in targets,
-        "train_attn": "q_proj" in targets,
-      }
+      t = meta.get("targets", ())
+      info["flags"] = {"train_unembed": "lm_head" in t, "train_mlp": "gate_proj" in t, "train_attn": "q_proj" in t}
     return info
 
 
@@ -179,9 +235,6 @@ class Event:
   body: dict
 
 
-# --- Level-triggered Node <-> Controller wire frames ---
-
-
 @dataclass(frozen=True)
 class WorkerView:
   id: str
@@ -196,8 +249,8 @@ class WorkerView:
 @dataclass(frozen=True)
 class WorkerGoal:
   spec: WorkerSpec
-  gpus: tuple[int, ...] = ()  # () = park on host; non-empty = hold GPU block
-  keep_runs: tuple[str, ...] = ()  # absent loaded run = save if dirty, then drop
+  gpus: tuple[int, ...] = ()
+  keep_runs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -271,7 +324,7 @@ class NodeSnapshot:
   train_done: tuple[TrainDone, ...] = ()
   sample_done: tuple[SampleDone, ...] = ()
   saved: tuple[SavedSnap, ...] = ()
-  parked: tuple[tuple[str, float], ...] = ()  # (worker_id, park_duration_s)
+  parked: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -292,13 +345,10 @@ def entry_sort_key(entry_id: str) -> tuple[int, int]:
 
 
 def parse_uri(uri: str) -> tuple[str, str]:
-  if not uri.startswith("tinker://"):
-    raise ValueError(f"bad checkpoint URI {uri}")
-  run, sep, checkpoint_id = uri.removeprefix("tinker://").partition("/")
-  parts = f"{run}/{checkpoint_id}".split("/")
-  if not sep or "" in parts or ".." in parts:
-    raise ValueError(f"bad checkpoint URI {uri}")
-  return run, checkpoint_id
+  run, sep, cid = uri.removeprefix("tinker://").partition("/")
+  parts = f"{run}/{cid}".split("/")
+  check(uri.startswith("tinker://") and sep and "" not in parts and ".." not in parts, f"bad checkpoint URI {uri}")
+  return run, cid
 
 
 CUSTOM_LOSS_ROOTS = frozenset({"torch", "math", "operator", "_operator"})
@@ -306,42 +356,45 @@ CUSTOM_LOSS_BLOCKED_METHODS = frozenset({"item", "numpy", "tolist", "backward"})
 
 
 def safe_getattr(obj, attr, *default):
-  if not isinstance(attr, str) or not attr or attr.startswith("_"):
-    raise ValueError(f"disallowed custom loss attribute {attr!r}")
+  check(isinstance(attr, str) and attr and not attr.startswith("_"), f"disallowed custom loss attribute {attr!r}")
   return getattr(obj, attr, *default)
 
 
 def validate_custom_loss_fn(target: str, args=None) -> None:
   if target == "builtins.getattr":
-    if args is not None and len(args) >= 2 and (not isinstance(args[1], str) or not args[1] or args[1].startswith("_")):
-      raise ValueError(f"disallowed custom loss attribute {args[1]!r}")
+    if args is not None and len(args) >= 2:
+      a = args[1]
+      check(isinstance(a, str) and a and not a.startswith("_"), f"disallowed custom loss attribute {a!r}")
     return
   head, *parts = target.split(".")
-  if head not in CUSTOM_LOSS_ROOTS or not parts or any(p.startswith("_") for p in parts):
-    raise ValueError(f"disallowed custom loss function {target!r}")
+  check(
+    head in CUSTOM_LOSS_ROOTS and parts and not any(p.startswith("_") for p in parts),
+    f"disallowed custom loss function {target!r}",
+  )
 
 
 def validate_custom_loss_method(target: str) -> None:
-  if target in CUSTOM_LOSS_BLOCKED_METHODS or target.startswith("_"):
-    raise ValueError(f"disallowed custom loss method {target!r}")
+  check(
+    target not in CUSTOM_LOSS_BLOCKED_METHODS and not target.startswith("_"),
+    f"disallowed custom loss method {target!r}",
+  )
 
 
 def validate_custom_loss(spec: dict) -> None:
   inputs = spec.get("inputs") or []
-  if not inputs or inputs[0].get("name") != "logprobs" or inputs[0].get("rank") not in (1, 2):
-    raise ValueError("custom loss must declare 'logprobs' first with rank 1 or 2")
-  for inp in inputs:
-    if inp.get("rank") not in (0, 1, 2) or not inp.get("name"):
-      raise ValueError(f"invalid custom loss input {inp!r}")
+  check(
+    inputs and inputs[0].get("name") == "logprobs" and inputs[0].get("rank") in (1, 2),
+    "custom loss must declare 'logprobs' first with rank 1 or 2",
+  )
+  check(all(i.get("rank") in (0, 1, 2) and i.get("name") for i in inputs), "invalid custom loss input")
   graph = spec.get("graph") or {}
   nodes = graph.get("nodes") or []
-  if graph.get("format") != 1 or not nodes or nodes[-1].get("op") != "output":
-    raise ValueError("invalid custom loss graph")
+  check(graph.get("format") == 1 and nodes and nodes[-1].get("op") == "output", "invalid custom loss graph")
   for node in nodes:
     op, target = node.get("op"), str(node.get("target") or "")
     if op == "call_function":
       validate_custom_loss_fn(target, node.get("args"))
     elif op == "call_method":
       validate_custom_loss_method(target)
-    elif op not in ("placeholder", "output"):
-      raise ValueError(f"disallowed custom loss op {op!r}")
+    else:
+      check(op in ("placeholder", "output"), f"disallowed custom loss op {op!r}")

@@ -6,11 +6,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from test.execution import TestNode
 from test.helpers import BusTest
-from tinyrl.control import pager
+from tinyrl import pager
 from tinyrl.node import WorkerHandle
-from tinyrl.storage.store import Store
+from tinyrl.sampler import Sampler
+from tinyrl.store import Store
 from tinyrl.types import Effect, Op, Reply, Role, Run
-from tinyrl.workers.sampler import Sampler
 
 
 class TestAccounting(BusTest):
@@ -64,7 +64,7 @@ class TestAccounting(BusTest):
     node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
     for run in ("short", "long"):
       self.bus.submit_command(run, Op.SAMPLE, b"{}", cost=999)
-    with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 0, 10_000_000, 30_000_000]):
+    with patch("tinyrl.types.monotonic_ns", side_effect=[0, 0, 10_000_000, 30_000_000]):
       await self.step_turn(node)
     self.assertEqual({r: self.gpu_ms(r) for r in ("short", "long")}, {"short": 10, "long": 50})
     self.assertEqual(self.worker_gpu_ms(), 60)
@@ -93,7 +93,7 @@ class TestAccounting(BusTest):
 
       async def sample(self, job, name):
         DummyEngine.sample_count += 1
-        from tinyrl.workers.sampler import Out, Seq
+        from tinyrl.sampler import Out, Seq
 
         return Out([Seq([1], [-0.1], [], True)], [None])
 
@@ -118,7 +118,7 @@ class TestAccounting(BusTest):
     sampler.load = AsyncMock(side_effect=load)  # type: ignore[method-assign]
     job = b'{"prompt":[1],"num_samples":1,"max_tokens":1,"prompt_logprobs":false,"prompt_logprobs_last_n":null,"topk_prompt":0,"topk_sample":0}'
     node.workers["worker"] = WorkerHandle("worker", spec, sampler, resident=(0, 1), bound=(0, 1))
-    with patch("tinyrl.workers.accounting.monotonic_ns", lambda: now):
+    with patch("tinyrl.types.monotonic_ns", lambda: now):
       for _ in range(2):
         for run in ("a1", "a1", "a2", "b"):
           self.bus.submit_command(run, Op.SAMPLE, job)
@@ -150,7 +150,7 @@ class TestAccounting(BusTest):
     node.workers["worker"] = WorkerHandle("worker", spec, model, resident=(0, 1), bound=(0, 1))
     with (
       patch("tinyrl.types.MAX_SEQS", 2),
-      patch("tinyrl.workers.accounting.monotonic_ns", lambda: now),
+      patch("tinyrl.types.monotonic_ns", lambda: now),
     ):
       for run in accounts:
         for _ in range(6):
@@ -182,7 +182,7 @@ class TestAccounting(BusTest):
       for _ in range(4):
         self.bus.submit_command(run, Op.OPTIM_STEP, b"{}")
       await asyncio.sleep(0.002)
-    with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=range(0, 16_000_000, 1_000_000)):
+    with patch("tinyrl.types.monotonic_ns", side_effect=range(0, 16_000_000, 1_000_000)):
       await node.tick()
       for _ in range(8):
         if ts := node.tasks():
@@ -209,7 +209,7 @@ class TestAccounting(BusTest):
     self.assertEqual(self.worker_gpu_ms(), 0)
     self.assertEqual(self.service(), {})
     self.bus.submit_command("run", Op.OPTIM_STEP, b"{}")
-    with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 250_000]):
+    with patch("tinyrl.types.monotonic_ns", side_effect=[0, 250_000]):
       await self.step_turn(node)
     self.assertEqual(self.gpu_ms("run"), 0.5)
     self.assertEqual(self.worker_gpu_ms(), 0.5)

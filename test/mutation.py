@@ -11,11 +11,11 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTROLLER = "tinyrl/control/controller.py"
-SAMPLES = "tinyrl/control/samples.py"
+CONTROLLER = "tinyrl/control.py"
+SAMPLES = "tinyrl/control.py"
 LEDGER = CONTROLLER
-POLICY = "tinyrl/control/policy.py"
-ACCOUNTING = "tinyrl/workers/accounting.py"
+POLICY = "tinyrl/policy.py"
+ACCOUNTING = "tinyrl/types.py"
 ORDER = "test.test_scheduler.TestLocalQuantum"
 BILLING = "test.test_accounting.TestAccounting"
 CLAIM = "test.test_ledger.TestLedger.test_reaped_boot_id_is_fenced_and_gets_reset_without_overwriting_checkpoint"

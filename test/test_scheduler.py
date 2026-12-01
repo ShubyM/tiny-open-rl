@@ -16,9 +16,10 @@ from test.helpers import BusTest, FakeEngine, new_id, tiny
 from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
-from tinyrl.control import pager, policy
-from tinyrl.control.controller import Controller
-from tinyrl.control.policy import (
+from tinyrl import pager, policy
+from tinyrl.control import Controller
+from tinyrl.node import NodeDaemon, WorkerHandle
+from tinyrl.policy import (
   QUANTUM_MS,
   REBALANCE_MS,
   Demand,
@@ -38,9 +39,9 @@ from tinyrl.control.policy import (
   update_lag,
   waterfill,
 )
-from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.proto import tinker_public_pb2 as pb
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
+from tinyrl.trainer import Model
 from tinyrl.types import (
   MAX_SEQS,
   Charge,
@@ -58,7 +59,6 @@ from tinyrl.types import (
   WorkerSpec,
   WorkerView,
 )
-from tinyrl.workers.model import Model
 
 GIB = 2**30
 
@@ -1116,7 +1116,7 @@ class TestMultiNodeExecution(BusTest):
         return await super().sample(job, name)
 
     with (
-      mock.patch("tinyrl.control.policy.QUANTUM_MS", 15),
+      mock.patch("tinyrl.policy.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 2),
     ):
       await self.add_node("shared", gpus=1, engine=BusySampler)

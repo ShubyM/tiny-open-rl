@@ -14,11 +14,10 @@ import torch
 
 from test.execution import TestNode
 from test.helpers import BusTest, tiny
-from tinyrl import wire
-from tinyrl.api import gateway
-from tinyrl.control import controller as bus
+from tinyrl import control as bus
+from tinyrl import gateway, wire
 from tinyrl.proto import tinker_public_pb2 as pb
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
 from tinyrl.types import NodeSnapshot
 
 PROTO = {"content-type": wire.PROTO}
@@ -489,7 +488,7 @@ class TestAPI(BusTest):
 
     session = await self.post("create_sampling_session", json={"base_model": "tiny"})
     sid = session.json()["sampling_session_id"]
-    with patch("tinyrl.control.samples.SAMPLE_QUEUE_BYTES", 8):
+    with patch("tinyrl.control.SAMPLE_QUEUE_BYTES", 8):
       res = await self.post(
         "asample",
         json={

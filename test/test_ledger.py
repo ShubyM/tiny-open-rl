@@ -10,10 +10,10 @@ from unittest import mock
 import msgspec
 
 from test.helpers import BusTest, new_id, serve_control
-from tinyrl.control.controller import Controller
-from tinyrl.control.db import DB, SCHEMA_VERSION
+from tinyrl.control import Controller
+from tinyrl.db import DB, SCHEMA_VERSION
 from tinyrl.node import ControlClient, NodeDaemon, WorkerHandle
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
 from tinyrl.types import (
   MAX_SEQS,
   Charge,
@@ -313,7 +313,7 @@ class TestLedger(BusTest):
 
   async def test_sampling_backpressure_and_unknown_promise_raise_typed_errors(self):
     sid = self.new_run(role=Role.SAMPLER)
-    with mock.patch("tinyrl.control.samples.SAMPLE_QUEUE_BYTES", 16):
+    with mock.patch("tinyrl.control.SAMPLE_QUEUE_BYTES", 16):
       self.bus.submit_command(sid, Op.SAMPLE, b"0123456789")
       with self.assertRaises(QueueFullError):
         self.bus.submit_command(sid, Op.SAMPLE, b"0123456789")
@@ -426,7 +426,7 @@ class TestLedger(BusTest):
     tasks = self.bus.sync(NodeSnapshot("n1", "b1", gpus=1)).sample
     self.assertEqual([t.cmd.request_id for t in tasks], reqs)
     big = Reply(True, "application/json", b"x" * 60)
-    with mock.patch("tinyrl.control.samples.SAMPLE_REPLY_BYTES", 120):
+    with mock.patch("tinyrl.control.SAMPLE_REPLY_BYTES", 120):
       self.done("n1", "b1", tasks[0], big)
       self.done("n1", "b1", tasks[1], big)
       self.assertEqual(await self.bus.wait_for_reply(reqs[1], 0), big)
@@ -585,7 +585,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
       plan = bus.sync(NodeSnapshot("n1", "b1", gpus=2))
       self.assertEqual(len(plan.train), 2)
       await bus.aclose()
-      with mock.patch("tinyrl.control.controller.LEASE_MS", 0):
+      with mock.patch("tinyrl.control.LEASE_MS", 0):
         bus = Controller(f"{tmp}/tinyrl.db")
       bus.maintain()
       self.assertEqual([e.kind for e in bus.read_events()].count(Ev.NODE_LOST), 1)
@@ -648,7 +648,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
 
   async def test_reopen_redelivers_exact_trainer_claim_and_preserves_drain_ownership(self):
     from test.execution import TestNode
-    from tinyrl.storage.store import Store
+    from tinyrl.store import Store
 
     with tempfile.TemporaryDirectory() as tmp:
       db_path = f"{tmp}/tinyrl.db"

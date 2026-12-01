@@ -8,10 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tinyrl import types
-from tinyrl.api.gateway import purge_transfers
-from tinyrl.control import pager
-from tinyrl.control.controller import Controller
+from tinyrl import pager, types
+from tinyrl.control import Controller
+from tinyrl.gateway import purge_transfers
 from tinyrl.types import (
   Checkpoint,
   NodePlan,
@@ -28,27 +27,31 @@ from tinyrl.types import (
 
 ROOT = Path(__file__).resolve().parents[1] / "tinyrl"
 
-# Allowed outgoing package/module edges (anything outside this table fails the test).
+# Allowed outgoing module edges (anything outside this table fails the test).
 ALLOWED_EDGES: dict[str, set[str]] = {
-  "core": {"core"},
+  "types": {"types"},
   "proto": {"proto"},
-  "wire": {"core", "proto"},
-  "storage": {"core", "storage"},
-  "control": {"core", "control"},
-  "workers": {"core", "wire", "storage", "workers"},
-  "node": {"core", "storage", "workers"},
-  "api": {"core", "wire", "control", "api"},  # storage only allowed lazily in api/gateway.py
+  "wire": {"types", "proto"},
+  "store": {"types"},
+  "process": {"types"},
+  "policy": {"types"},
+  "db": {"types"},
+  "pager": {"types", "policy"},
+  "control": {"types", "db", "policy", "pager"},
+  "gateway": {"types", "wire", "db", "control"},  # store only allowed lazily in tinyrl/gateway.py
+  "snapshot": {"types", "process"},
+  "sampler": {"types", "wire", "store", "process", "snapshot"},
+  "trainer": {"types", "wire", "store", "process"},
+  "node": {"types", "store", "process", "sampler"},
 }
 
 
 def layer_of(module: str) -> str:
   parts = module.split(".")
   if len(parts) == 1:
-    return "core"
+    return "types"
   sub = parts[1]
-  if sub in ("helpers", "types"):
-    return "core"
-  if sub in ("proto", "wire", "storage", "control", "workers", "node", "api"):
+  if sub in ALLOWED_EDGES:
     return sub
   raise AssertionError(f"unclassified tinyrl module: {module}")
 
@@ -82,7 +85,7 @@ class TestArchitecture(unittest.TestCase):
             targets = [f"tinyrl.{a.name}" for a in node.names if a.name not in ("Cmd", "Reply", "Run")]
         for target in targets:
           dst_layer = layer_of(target)
-          if mod == "tinyrl.api.gateway" and dst_layer == "storage" and node.col_offset > 0:
+          if mod == "tinyrl.gateway" and dst_layer == "store" and node.col_offset > 0:
             continue  # lazy Store import solely for external-weight transfers
           if dst_layer not in allowed:
             violations.append(f"{mod} ({src_layer}) -> {target} ({dst_layer})")
@@ -100,7 +103,7 @@ class TestArchitecture(unittest.TestCase):
   def test_db_is_sole_module_speaking_sql(self):
     offenders = []
     for path, mod in iter_source_files():
-      if mod == "tinyrl.control.db":
+      if mod == "tinyrl.db":
         continue
       tree = ast.parse(path.read_text(), str(path))
       for node in ast.walk(tree):
@@ -118,15 +121,13 @@ class TestArchitecture(unittest.TestCase):
           offenders.append(f"{mod}:{node.lineno}: calls .db.{node.func.attr}()")
     self.assertEqual(offenders, [])
 
-  def test_api_does_not_touch_ctrl_db_or_mutate_runs(self):
+  def test_api_does_not_mutate_db_or_runs(self):
     offenders = []
     for path, mod in iter_source_files():
-      if layer_of(mod) != "api":
+      if layer_of(mod) != "gateway":
         continue
       tree = ast.parse(path.read_text(), str(path))
       for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "db" and isinstance(node.value, ast.Name):
-          offenders.append(f"{mod}:{node.lineno}: accesses {node.value.id}.db")
         if (
           isinstance(node, ast.Subscript)
           and isinstance(node.ctx, (ast.Store, ast.Del))

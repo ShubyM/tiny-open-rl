@@ -13,7 +13,7 @@ from unittest import mock
 from test.helpers import BusTest, new_id, serve_control, tiny
 from test.test_process import require_unix
 from tinyrl.node import NodeDaemon
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
 from tinyrl.types import Op, Reply, Run
 
 LEASE_MS = 2000

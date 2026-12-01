@@ -7,7 +7,7 @@ import uuid
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from tinyrl.control.controller import Controller
+from tinyrl.control import Controller
 from tinyrl.types import Checkpoint
 
 
@@ -35,7 +35,7 @@ async def serve_control(ledger: Controller, host: str = "127.0.0.1", port: int =
 
   import uvicorn
 
-  from tinyrl.api import gateway
+  from tinyrl import gateway
 
   sock = socket.socket()
   sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -118,7 +118,7 @@ class FakeEngine:
     pass
 
   async def sample(self, job: dict, name: str | None):
-    from tinyrl.workers.sampler import Out, Seq
+    from tinyrl.sampler import Out, Seq
 
     tokens = [(job["prompt"][-1] + 1 + i) % 32 for i in range(job["max_tokens"])]
     top = [{t: -1.0, 0: -2.0} for t in tokens]

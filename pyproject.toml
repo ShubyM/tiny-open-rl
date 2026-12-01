@@ -26,7 +26,7 @@ gcs = ["gcsfs"]
 testing = ["tinyrl[worker]", "httpx", "ruff", "tabulate"]
 
 [project.scripts]
-tinyrl-gateway = "tinyrl.api.gateway:main"
+tinyrl-gateway = "tinyrl.gateway:main"
 tinyrl-node = "tinyrl.node:main"
 
 [tool.setuptools.packages.find]

@@ -32,10 +32,9 @@ from test.test_api import proto_body
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
 from tinyrl.node import ControlClient
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
+from tinyrl.trainer import Model, Trainer
 from tinyrl.types import Op, Role, Run
-from tinyrl.workers.model import Model
-from tinyrl.workers.trainer import Trainer
 
 SEED, CHAOS, STEPS = int(os.getenv("SEED", 0)), os.getenv("CHAOS", "0") == "1", int(os.getenv("STEPS", 8))
 BLOCK = float(os.getenv("BLOCK", 0))
@@ -239,12 +238,7 @@ class Stress(BusTest):
       if action in ("cancel", "crash"):
         node = self.nodes[self.rng.choice(nodes)]
         if action == "cancel":
-          live = [
-            (wid, rid, tk)
-            for reg in (node.active_train, node.active_sample)
-            for rid, (wid, tk) in reg.items()
-            if not tk.done()
-          ]
+          live = [(wid, rid, tk) for rid, (wid, _, tk) in node.active.items() if not tk.done()]
           if not live:
             continue
           wid, rid, tk = self.rng.choice(live)
@@ -432,11 +426,11 @@ class Stress(BusTest):
     self.started = started
     self.abandoned, self.finished = [], []
     patches = [
-      mock.patch("tinyrl.control.policy.QUANTUM_MS", 100),
-      mock.patch("tinyrl.control.policy.REBALANCE_MS", 1000),
+      mock.patch("tinyrl.policy.QUANTUM_MS", 100),
+      mock.patch("tinyrl.policy.REBALANCE_MS", 1000),
     ]
     if CHAOS:  # so that a node cut off from the controller is given up on in seconds
-      patches += [mock.patch("tinyrl.control.controller.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
+      patches += [mock.patch("tinyrl.control.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
     for p in patches:
       p.start()
       self.addCleanup(p.stop)

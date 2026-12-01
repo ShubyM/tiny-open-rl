@@ -10,7 +10,7 @@ import unittest
 import urllib.request
 
 from test.helpers import tiny
-from tinyrl.control.controller import Controller
+from tinyrl.control import Controller
 from tinyrl.types import Checkpoint
 
 EXAMPLE = pathlib.Path(__file__).parent.parent / "examples" / "tinker_sdk.py"
@@ -52,7 +52,7 @@ class TestTinkerSDK(unittest.TestCase):
     }
     procs = []
     try:
-      procs.append(subprocess.Popen([sys.executable, "-m", "tinyrl.api.gateway"], env=env))
+      procs.append(subprocess.Popen([sys.executable, "-m", "tinyrl.gateway"], env=env))
       wait_until_up(f"http://127.0.0.1:{port}/api/v1/healthz")
       procs.append(subprocess.Popen([sys.executable, "-m", "tinyrl.node"], env=env))
 
@@ -256,7 +256,7 @@ print("ALL TINKER PARITY CHECKS PASSED")
 
     procs = []
     try:
-      procs.append(subprocess.Popen([sys.executable, "-m", "tinyrl.api.gateway"], env=env))
+      procs.append(subprocess.Popen([sys.executable, "-m", "tinyrl.gateway"], env=env))
       wait_until_up(f"http://127.0.0.1:{port}/api/v1/healthz")
       procs.append(subprocess.Popen([sys.executable, "-m", "tinyrl.node"], env=env))
 

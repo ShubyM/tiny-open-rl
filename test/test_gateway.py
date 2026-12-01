@@ -11,8 +11,8 @@ import httpx
 import msgspec
 
 from test.helpers import BusTest, serve_control
-from tinyrl.api import gateway
-from tinyrl.control import estimator
+from tinyrl import control as estimator
+from tinyrl import gateway
 from tinyrl.node import ControlClient
 from tinyrl.types import NodePlan, NodeSnapshot, Op, Run
 
@@ -70,7 +70,7 @@ class TestGatewayDedupe(BusTest):
       self.bus.delete_run("r1")
       return await orig_to_thread(fn, *args, **kwargs)
 
-    with patch("tinyrl.api.gateway.asyncio.to_thread", side_effect=delete_during_estimate):
+    with patch("tinyrl.gateway.asyncio.to_thread", side_effect=delete_during_estimate):
       res = await self.http.post(
         "/api/v1/save_weights_for_sampler", json={"model_id": "r1", "sampling_session_seq_id": 0}
       )
@@ -144,7 +144,7 @@ class TestEstimator(unittest.TestCase):
     self.assertEqual(vllm_gpus, 1)
     self.assertGreater(vllm_bytes, 16_000_000_000)
 
-    check = "import sys, tinyrl.api.gateway, tinyrl.node; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
+    check = "import sys, tinyrl.gateway, tinyrl.node; assert not ({'torch', 'transformers', 'peft', 'safetensors', 'huggingface_hub', 'redis'} & sys.modules.keys())"
     res = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True)
     self.assertEqual(res.returncode, 0, res.stderr)
 

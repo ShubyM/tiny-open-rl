@@ -11,15 +11,14 @@ import torch
 from peft import PeftModel
 from transformers import LlamaForCausalLM
 
-import tinyrl.workers.model
+import tinyrl.trainer
 from test.execution import TestNode
 from test.helpers import BusTest, new_id, tiny
 from test.test_api import proto_body
 from tinyrl import wire
-from tinyrl.storage.store import Store
+from tinyrl.store import Store
+from tinyrl.trainer import LOSSES, Model, Trainer, batches, target_logprobs
 from tinyrl.types import Cmd, Op, Run
-from tinyrl.workers.model import LOSSES, Model, batches, target_logprobs
-from tinyrl.workers.trainer import Trainer
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
 
@@ -73,7 +72,7 @@ class TestForwardPass(unittest.TestCase):
 
   def test_chunked_logprobs_are_the_full_softmax(self):
     lm = tiny().eval()
-    shape = (3, tinyrl.workers.model.CHUNK // 2 + 1)  # enough positions to cross a chunk boundary
+    shape = (3, tinyrl.trainer.CHUNK // 2 + 1)  # enough positions to cross a chunk boundary
     ids, targets = torch.randint(0, 96, shape), torch.randint(0, 96, shape)
     mask = torch.ones_like(ids)
     mask[2, 7:] = 0
@@ -566,7 +565,7 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
     import sys
 
     from test.test_process import require_unix
-    from tinyrl.workers.process import Process
+    from tinyrl.process import Process
 
     require_unix()
     base = tempfile.mkdtemp()
@@ -577,7 +576,7 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
       single = Trainer(store=store)
       env = {**os.environ, "CKPT": ckpt, "CUDA_VISIBLE_DEVICES": ""}
       args = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2"]
-      multi = Process([*args, "-m", "tinyrl.workers.trainer"], env)
+      multi = Process([*args, "-m", "tinyrl.trainer"], env)
       try:
         saved_versions = []
         for run in (r1, r2):
@@ -643,7 +642,7 @@ class TestCheckpointNames(unittest.TestCase):
     with safe_open(f"{path}/model.safetensors", "pt") as f:
       names = set(f.keys())
 
-    model, run = Model(tinyrl.workers.model.load), new_id()
+    model, run = Model(tinyrl.trainer.load), new_id()
     model.create_run(run, path, 4, LORA)
     train(model, run, steps=1)
     tensors, meta = model.sampler_weights(run)
@@ -673,7 +672,7 @@ class TestCheckpointNames(unittest.TestCase):
     path = tempfile.mkdtemp()
     Gemma4ForConditionalGeneration(cfg).save_pretrained(path)
 
-    model, a, b = Model(tinyrl.workers.model.load), new_id(), new_id()
+    model, a, b = Model(tinyrl.trainer.load), new_id(), new_id()
     model.create_run(a, path, 4, LORA)
     model.create_run(b, path, 4, LORA)
     tensors, _ = model.sampler_weights(b)

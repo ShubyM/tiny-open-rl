@@ -9,7 +9,7 @@ import uuid
 import torch
 
 from test.helpers import BusTest, new_id
-from tinyrl.storage.store import SHARD_BYTES, Store
+from tinyrl.store import SHARD_BYTES, Store
 from tinyrl.types import Checkpoint, Effect, NodeSnapshot, Op, Reply, Run, TrainDone
 
 
@@ -220,7 +220,7 @@ class TestStore(unittest.TestCase):
     old = store.put({"w": torch.ones(64)})
     store.upload_pending_saves()
     pending = store.put({"w": torch.ones(64)})
-    with patch("tinyrl.storage.store.CACHE_BYTES", 1):
+    with patch("tinyrl.store.CACHE_BYTES", 1):
       store.trim_cache()
     self.assertFalse(os.path.exists(f"{store.cache}/{old}"))
     self.assertTrue(os.path.isdir(f"{store.cache}/{pending}"))

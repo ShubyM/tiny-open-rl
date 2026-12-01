@@ -11,14 +11,13 @@ import numpy as np
 from test.execution import TestNode
 from test.helpers import BusTest, FakeEngine, tiny
 from tinyrl import wire
-from tinyrl.api.gateway import app
-from tinyrl.control.controller import Controller
-from tinyrl.control.db import DB
+from tinyrl.control import Controller
+from tinyrl.db import DB
+from tinyrl.gateway import app
 from tinyrl.proto import tinker_public_pb2 as pb
-from tinyrl.storage.store import Store
-from tinyrl.types import Charge, Cmd, NodeSnapshot, Op, Role, Run
-from tinyrl.workers.accounting import Wave
-from tinyrl.workers.sampler import Out, Sampler, Seq, encode
+from tinyrl.sampler import Out, Sampler, Seq, encode
+from tinyrl.store import Store
+from tinyrl.types import Charge, Cmd, NodeSnapshot, Op, Role, Run, Wave
 
 JOB = {
   "prompt": [1, 2, 3],
@@ -294,7 +293,7 @@ class TestSampler(BusTest):
 
     node = self.node(Store(tempfile.mkdtemp()), gpus=1, engine=Recording)
     with (
-      mock.patch("tinyrl.control.policy.QUANTUM_MS", 15),
+      mock.patch("tinyrl.policy.QUANTUM_MS", 15),
       mock.patch("tinyrl.types.MAX_SEQS", 1),
     ):
       first = self.bus.submit_command("busy", Op.SAMPLE, json.dumps(JOB | {"prompt": [11]}).encode(), cost=10)
