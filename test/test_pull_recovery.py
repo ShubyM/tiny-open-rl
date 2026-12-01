@@ -1,5 +1,7 @@
 import asyncio
+import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,7 @@ from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.types import (
   Charge,
   Cmd,
+  DetachRun,
   FencedError,
   Grant,
   LocalWorker,
@@ -27,6 +30,7 @@ from tinyrl.types import (
   WorkerSpec,
 )
 from tinyrl.wire import Out, Seq
+from tinyrl.workers.process import Process
 from tinyrl.workers.sampler import Sampler
 
 
@@ -70,7 +74,7 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       await finish_close.wait()
 
     a = self.node.workers["cancel"] = WorkerHandle("cancel", held, SimpleNamespace(close=AsyncMock()))
-    a.running["job", 1] = asyncio.create_task(slow_cancel())
+    a.tasks["job", 1] = asyncio.create_task(slow_cancel())
     self.node.workers["close"] = WorkerHandle("close", held, SimpleNamespace(close=slow_close))
     self.node.workers["other"] = WorkerHandle("other", held, SimpleNamespace(close=AsyncMock(side_effect=stopped.set)))
     await asyncio.sleep(0)
@@ -85,33 +89,95 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       await reset
     self.assertFalse(self.node.workers)
 
+  async def test_failed_save_transport_reaps_the_living_trainer(self):
+    child = """
+from multiprocessing.connection import Connection
+import socket, time
+connection = Connection(0)
+connection.recv()
+socket.socket(fileno=0).shutdown(socket.SHUT_RDWR)
+time.sleep(60)
+"""
+    model = Process([sys.executable, "-c", child], dict(os.environ))
+    self.addAsyncCleanup(model.close)
+    worker = self.node.workers["w"] = WorkerHandle("w", WorkerSpec(), model, resident=(0,))
+    worker.loaded["run"] = Residency(revision="run/1")
+    with patch("tinyrl.node.TICK", 0):
+      self.node.apply(NodePlan(release={"w": Release.STOP}))
+      await asyncio.wait_for(worker.tasks[None], 10)
+      async with asyncio.timeout(2):
+        while model.proc.poll() is None:
+          await asyncio.sleep(0.01)
+      self.node.apply(NodePlan())
+      self.assertIn(None, worker.tasks)
+      await asyncio.wait_for(worker.tasks[None], 10)
+    self.assertNotIn("w", self.node.workers)
+    self.assertIsNotNone(model.proc.poll())
+
+  async def test_transport_error_after_local_deadline_fences_immediately(self):
+    async def blocked(*args, **kwargs):
+      try:
+        await asyncio.Event().wait()
+      except asyncio.CancelledError as exc:
+        raise ConnectionResetError("transport closed during timeout") from exc
+
+    self.control.take = blocked
+    old = self.node.boot_id
+    process = SimpleNamespace(close=AsyncMock(), proc=None)
+    self.node.workers["old"] = WorkerHandle("old", WorkerSpec(), process, resident=(0,))
+    with patch("tinyrl.node.LEASE_MS", 50):
+      self.assertFalse(await asyncio.wait_for(self.node.step_once(), 1))
+    process.close.assert_awaited_once()
+    self.assertNotEqual(old, self.node.boot_id)
+
+  async def test_cancelled_cold_sampler_waiter_does_not_restart_its_siblings_engine(self):
+    entered, ready = asyncio.Event(), asyncio.Event()
+
+    async def resume(gpus):
+      entered.set()
+      await ready.wait()
+
+    model = SimpleNamespace(resume=AsyncMock(side_effect=resume), close=AsyncMock())
+    worker = self.node.workers["s"] = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
+    first, second = [asyncio.create_task(worker.ensure_gpu((0,))) for _ in range(2)]
+    try:
+      await entered.wait()
+      first.cancel()
+      await asyncio.gather(first, return_exceptions=True)
+      self.assertFalse(second.done())
+      self.assertEqual(worker.observe(0).current, (0,))
+    finally:
+      ready.set()
+      await second
+    model.resume.assert_awaited_once()
+
   async def test_races_and_stale_grants_never_admit_overlapping_physical_work(self):
     first = self.grant("first", (0,))
     other = self.grant("other", (0,))
     parked = asyncio.Event()
     first_model = SimpleNamespace(park=AsyncMock(side_effect=parked.wait), close=AsyncMock(), proc=None)
     worker = self.node.workers["first"] = WorkerHandle("first", first.spec, first_model, resident=(0,))
-    self.node.spawn = Mock(side_effect=AssertionError("overlapping process opened"))
+    self.node.open_model = Mock(side_effect=AssertionError("overlapping process opened"))
     self.node.apply(NodePlan([other], {"first": Release.PARK}))
     await asyncio.sleep(0)
     self.node.apply(NodePlan([other]))
-    self.node.spawn.assert_not_called()
+    self.node.open_model.assert_not_called()
     parked.set()
-    await worker.op_task
+    await worker.tasks[None]
     self.assertFalse(worker.resident)
     startup = asyncio.Event()
-    self.node.spawn.side_effect = lambda w, s, g: WorkerHandle(
-      w, s, SimpleNamespace(resume=AsyncMock(side_effect=startup.wait), close=AsyncMock(), proc=None)
+    self.node.open_model.side_effect = lambda w, s, g: SimpleNamespace(
+      resume=AsyncMock(side_effect=startup.wait), close=AsyncMock(), proc=None
     )
     self.node.apply(NodePlan([other, self.grant("third", (0,)), self.grant("bad", (1, 2))]))
     self.assertEqual(set(self.node.workers), {"first", "other"})
     self.assertEqual(self.node.workers["other"].observe(0).current, (0,))
 
   async def test_failed_spawn_terminates_the_claim_with_its_original_error(self):
-    self.node.spawn = Mock(side_effect=OSError("launcher failed"))
+    self.node.open_model = Mock(side_effect=OSError("launcher failed"))
     turn = self.grant("trainer", (1,))
     self.node.apply(NodePlan([turn]))
-    await asyncio.gather(*self.node.workers["trainer"].running.values())
+    await asyncio.gather(*self.node.workers["trainer"].tasks.values())
     self.control.take = AsyncMock(return_value=NodePlan())
     self.assertTrue(await self.node.step_once())
     [(wid, rid, result)] = self.control.take.await_args.args[2].completed
@@ -129,13 +195,13 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
 
     def spawn(wid, spec, gpus):
       model = SimpleNamespace(resume=AsyncMock(side_effect=RuntimeError("CUDA init failed")), close=close, proc=None)
-      return WorkerHandle(wid, spec, model)
+      return model
 
-    self.node.spawn = Mock(side_effect=spawn)
+    self.node.open_model = Mock(side_effect=spawn)
     bad, other = self.grant("bad", (0,)), self.grant("other", (0,))
     self.node.apply(NodePlan([bad]))
     worker = self.node.workers["bad"]
-    await asyncio.gather(*worker.running.values())
+    await asyncio.gather(*worker.tasks.values())
     self.control.take = AsyncMock(return_value=NodePlan([other]))
     self.assertTrue(await self.node.step_once())
     await close_started.wait()
@@ -145,7 +211,7 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       self.assertNotIn("other", self.node.workers)
     finally:
       release.set()
-      await worker.op_task
+      await worker.tasks[None]
     self.node.apply(NodePlan([other]))
     self.assertIn("other", self.node.workers)
 
@@ -166,8 +232,8 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       return Completion(response, Charge(gpu_ms=1), work.attempt)
 
     for item in grant.work:
-      worker.running[item.cmd.request_id, item.attempt] = asyncio.create_task(finish(item))
-    await asyncio.gather(*worker.running.values())
+      worker.tasks[item.cmd.request_id, item.attempt] = asyncio.create_task(finish(item))
+    await asyncio.gather(*worker.tasks.values())
     payloads = []
 
     async def take(*args, **kw):
@@ -180,11 +246,11 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     self.control.take = take
     self.node.swept = float("inf")
     self.assertFalse(await self.node.step_once())
-    self.assertEqual(len(worker.running), 3)
+    self.assertEqual(len(worker.tasks), 3)
     self.assertTrue(await self.node.step_once())
     self.assertEqual(payloads[0], payloads[1])
     self.assertEqual([key for _, key, _ in payloads[0]], requests)
-    self.assertFalse(worker.running)
+    self.assertFalse(worker.tasks)
     self.assertFalse(ledger.node_status()[node].completed)
     self.assertEqual(ledger.service["team"], 3)
     self.assertEqual([await ledger.wait_for_reply(req, 0) for req in requests], [response] * 3)
@@ -196,9 +262,9 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
       folder.mkdir()
       self.node.staged = {"version-a": str(folder)}
       folder.rmdir()
-      self.node.spawn = Mock()
+      self.node.open_model = Mock()
       self.node.apply(NodePlan([sample]))
-      self.node.spawn.assert_not_called()
+      self.node.open_model.assert_not_called()
       self.control.take = AsyncMock(return_value=NodePlan())
       await self.node.step_once()
       self.assertFalse(self.control.take.await_args.args[2].staged)
@@ -215,13 +281,13 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(ledger.grant_training("a", owner, (0,)))
     self.control.take = ledger.take
     self.node.swept = float("inf")
-    local.op_task = asyncio.create_task(self.node.run_op(local, "detach", "a"))
+    task = self.node.start(local.tasks, None, self.node.release(local, DetachRun("a")))
     with patch("tinyrl.node.TICK", 0):
       async with asyncio.timeout(1):
         while not self.node.detaching:
           await asyncio.sleep(0)
         await self.node.step_once()
-        await local.op_task
+        await task
     model.call.assert_awaited_once()
     [held] = ledger.state().procs["w"].claims
     self.assertEqual((held.cmd.run, held.block), ("a", (0,)))
@@ -248,24 +314,57 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
     model = SimpleNamespace(load=AsyncMock(side_effect=load), close=AsyncMock())
     worker = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
     ref = ("/tmp/checkpoint", "version")
-    first, second = [asyncio.create_task(worker.load_shared(ref, Charge())) for _ in range(2)]
+    first, second = [asyncio.create_task(worker.share(ref, lambda: worker.model.load(ref), Charge())) for _ in range(2)]
     await started.wait()
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
     self.assertEqual(worker.wave.active, 1)
-    third = asyncio.create_task(worker.load_shared(ref, Charge()))
+    third = asyncio.create_task(worker.share(ref, lambda: worker.model.load(ref), Charge()))
     await asyncio.sleep(0)
     release.set()
     await asyncio.gather(second, third)
     model.load.assert_awaited_once()
-    self.assertEqual((worker.wave.active, worker.loads), (0, {}))
+    self.assertEqual((worker.wave.active, worker.shared_calls), (0, {}))
     release.clear()
     started.clear()
-    last = asyncio.create_task(worker.load_shared(ref, Charge()))
+    last = asyncio.create_task(worker.share(ref, lambda: worker.model.load(ref), Charge()))
     await started.wait()
     last.cancel()
     await asyncio.gather(last, return_exceptions=True)
-    self.assertEqual((worker.wave.active, worker.loads), (0, {}))
+    self.assertEqual((worker.wave.active, worker.shared_calls), (0, {}))
+
+  async def test_new_worker_start_waits_for_a_cancelled_start_to_finish_reaping(self):
+    entered, reaping, leave = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def resume(gpus):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        entered.set()
+        try:
+          await asyncio.Event().wait()
+        finally:
+          reaping.set()
+          await leave.wait()
+      self.assertTrue(leave.is_set())
+
+    model = SimpleNamespace(resume=resume, close=AsyncMock())
+    worker = self.node.workers["s"] = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
+    first = asyncio.create_task(worker.ensure_gpu((0,)))
+    await entered.wait()
+    first.cancel()
+    await reaping.wait()
+    second = asyncio.create_task(worker.ensure_gpu((0,)))
+    try:
+      await asyncio.sleep(0)
+      self.assertFalse(second.done())
+      self.assertEqual(calls, 1)
+    finally:
+      leave.set()
+      await asyncio.gather(first, return_exceptions=True)
+    await second
+    self.assertEqual(calls, 2)
 
   async def test_gpu_charge_ends_before_durable_stability_upload(self):
     stages = []

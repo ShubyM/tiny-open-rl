@@ -99,7 +99,7 @@ class TestNodeDaemon(BusTest):
       await self.until(lambda: len(entered) == 3, node)
 
       def active():
-        return {rid: task for w in node.workers.values() for (rid, _), task in w.running.items()}
+        return {key[0]: task for w in node.workers.values() for key, task in w.tasks.items() if key}
 
       tasks = active()
       await node.step_once()
@@ -316,7 +316,7 @@ class TestNodeDaemon(BusTest):
       request = self.bus.submit_command(
         b, Op.CREATE_MODEL, json.dumps({"base_model": base, "rank": 0, "lora": {}}).encode()
       )
-      await self.until(lambda: node.workers[pa].op_task is not None, node)
+      await self.until(lambda: node.workers[pa].tasks.get(None) is not None, node)
       self.assertEqual(holder.resident, (0,))
       self.assertEqual(set(node.workers), {pa})  # A new worker waits for the holder to finish parking.
       before = self.bus.nodes[node.id].until

@@ -28,11 +28,11 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
   async def test_stop_saves_other_runs_and_retries_only_the_failed_snapshot(self):
     self.model.call.side_effect = [OSError("storage unavailable"), "snapshot-b", "snapshot-a"]
     with patch("tinyrl.node.TICK", 0):
-      await self.finish_release(asyncio.create_task(self.node.run_op(self.worker, "stop")))
+      await self.finish_release(asyncio.create_task(self.node.release(self.worker, "stop")))
     self.assertIs(self.node.workers["w"], self.worker)
     self.assertEqual(self.worker.loaded, {"a": Residency(revision="a/1")})
     self.model.close.assert_not_awaited()
-    await self.finish_release(asyncio.create_task(self.node.run_op(self.worker, "stop")))
+    await self.finish_release(asyncio.create_task(self.node.release(self.worker, "stop")))
     physical = [
       (w, rid, image) for call in self.control.take.await_args_list for w, rid, image in call.args[2].detaching
     ]

@@ -110,6 +110,7 @@ class Process:
         result = await self.exchange(method, args)
       except BaseException:
         self.conn.close()  # this call may already have reached the model
+        reap(self.proc)  # a failed transport can no longer detach or control its live CUDA process
         raise
       if isinstance(result, RemoteError):
         raise result
