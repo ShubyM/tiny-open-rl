@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from tinyrl import wire
 from tinyrl.api.resources import check_ttl, install_resources
-from tinyrl.control import estimator
+from tinyrl.control import estimator, scheduler
 from tinyrl.control.ledger import COUNTERS, TICK_MS, Ledger
 from tinyrl.control.samples import QueueFullError, RequestGoneError
 from tinyrl.helpers import getenv
@@ -362,15 +362,18 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
 
   @api.get("/api/v1/runs/{run_id}")
   async def run_info(run_id: str):
-    run, ps = required(ledger.get_run(run_id), f"no model {run_id}"), ledger.state().procs_of(run_id)
+    run, ps = (
+      required(ledger.get_run(run_id), f"no model {run_id}"),
+      scheduler.State(ledger, planning=True).procs_of(run_id),
+    )
     return {**run, "procs": ps, **({"worker": ps[0]} if ps else {}), **ledger.queued_and_in_flight(run_id)}
 
   @api.get("/metrics")
   async def metrics():
-    nodes, state, lines = ledger.node_status(), ledger.state(), []
+    nodes, state, lines = ledger.node_status(), scheduler.State(ledger, planning=True), []
     for run in state.jobs:
       if ps := state.procs_of(run):
-        info = ledger.get_run(run)
+        info = state.records[run].counters
         for k in COUNTERS:
           lbl, v = (f"{k[:-3]}_seconds", info[k] / 1000) if k.endswith("_ms") else (k, info[k])
           lines.append(f'tinyrl_{lbl}_total{{worker="{ps[0]}",run="{run}"}} {v}')

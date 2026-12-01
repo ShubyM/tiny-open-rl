@@ -51,8 +51,8 @@ def index_catalog(conn):
 def page(sql, kind, doc, source, order, params, limit, offset):
   with ExitStack() as cleanup:
     if not sql.in_transaction:
-      cleanup.enter_context(sql)
       sql.execute("BEGIN")
+      cleanup.callback(sql.rollback)
     n = sql.execute("SELECT count(*) " + source, params).fetchone()[0]
     lo, hi, _ = slice(offset, offset + max(0, limit)).indices(n)
     rows = sql.execute(
@@ -86,15 +86,15 @@ def training_runs(ledger, run_id=None, project=None, limit=20, offset=0):
 
   doc = f"""json_set({MODEL_DOC},'$.last_checkpoint',json({latest("training")}),'$.last_sampler_checkpoint',json({latest("sampler")}),
                   '$.user_metadata',json(CASE WHEN s.id IS NOT NULL THEN sdk_meta(s.user_meta,s.meta) END))"""
-  return page(ledger.db.conn, "training_runs", doc, source, "r.created DESC,r.id", params, limit, offset)
+  return page(ledger.db, "training_runs", doc, source, "r.created DESC,r.id", params, limit, offset)
 
 
 def checkpoints(ledger, run=None, limit=100, offset=0):
   params = {"run": run, "now": time.time()}
   source = f"FROM checkpoints c WHERE {VISIBLE}"
   if run is None:
-    return page(ledger.db.conn, "checkpoints", WEIGHTS_DOC, source, "c.time DESC,c.uri DESC", params, limit, offset)
-  rows = ledger.db.conn.execute(f"SELECT {WEIGHTS_DOC} {source} AND c.run_id=:run ORDER BY c.time,c.rowid", params)
+    return page(ledger.db, "checkpoints", WEIGHTS_DOC, source, "c.time DESC,c.uri DESC", params, limit, offset)
+  rows = ledger.db.execute(f"SELECT {WEIGHTS_DOC} {source} AND c.run_id=:run ORDER BY c.time,c.rowid", params)
   return {"checkpoints": [msgspec.json.decode(v) for (v,) in rows]}
 
 
@@ -142,7 +142,7 @@ def search(ledger, kind, q):
   sql = (
     f"SELECT {uid},{t},{doc} FROM {source} WHERE " + " AND ".join(where) + f" ORDER BY {t} DESC,{uid} DESC LIMIT :limit"
   )
-  rows = ledger.db.conn.execute(sql, args).fetchall()
+  rows = ledger.db.execute(sql, args).fetchall()
   more = None
   if len(rows) == args["limit"]:
     rows.pop()

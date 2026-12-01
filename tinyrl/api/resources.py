@@ -162,7 +162,7 @@ def install_resources(api: FastAPI, ledger, *, store=None):
 
   @router.get("/sessions")
   async def list_sessions(limit: int = 20, offset: int = 0, access_scope: str = "owned"):
-    rows = ledger.db.conn.execute(
+    rows = ledger.db.execute(
       "SELECT id FROM sessions ORDER BY created DESC,id LIMIT ? OFFSET ?",
       (max(0, limit), max(0, offset)),
     )

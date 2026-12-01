@@ -9,25 +9,24 @@ import time
 import uuid
 import weakref
 from collections import deque
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 
 import msgspec
 
 from tinyrl import types
-from tinyrl.control import scheduler
+from tinyrl.control import samples, scheduler
 from tinyrl.control.catalog import KINDS
 from tinyrl.control.db import COUNTERS, DB
 from tinyrl.control.fairness import update_lag
-from tinyrl.control.inbox import COLUMNS, Inbox
-from tinyrl.control.nodes import NodeTable
+from tinyrl.control.inbox import PAYLOAD, Inbox, Sample
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
-from tinyrl.helpers import SWEEP_S, getenv
+from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import (
   Checkpoint,
-  Cmd,
   Completion,
   Ev,
   Event,
+  FencedError,
   NodePlan,
   NodeStatus,
   Op,
@@ -44,11 +43,20 @@ LIVE_SECONDS, SESSION_GRACE, GC_S, TICK_MS = 30, getenv("SESSION_GRACE", 60), 10
 REPLY_TTL, READ_REPLY_TTL, SESSION_TTL = getenv("REPLY_TTL", 3600), 60, getenv("SESSION_TTL", 7 * 24 * 3600)
 
 
+@dataclass
+class Node:
+  boot_id: str
+  until: float
+  status: NodeStatus
+
+
 class Ledger:
   def __init__(self, path=None, *, scheduler=None):
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
     self.sql, self.one = self.db.sql, self.db.one
-    self.inbox, self.nodes = Inbox(self.db), NodeTable(self.db)
+    self.inbox = Inbox(self.db)
+    until = time.monotonic() + LEASE_MS / 1000
+    self.nodes = {n: Node(boot, until, NodeStatus(0)) for n, boot in self.sql("SELECT id,boot FROM live_nodes")}
     self.schedule = scheduler or globals()["scheduler"].schedule
     self.events, self.waiters = deque(maxlen=100_000), weakref.WeakValueDictionary()
     self.plan_due = self.gc_due = self.sweep_due = 0.0
@@ -56,7 +64,7 @@ class Ledger:
 
   async def aclose(self):
     if self.db:
-      self.db.conn.close()
+      self.db.close()
       self.db = None
 
   def record(self, rid):
@@ -94,7 +102,7 @@ class Ledger:
     if r := self.record(rid):
       head = None if r.sample or r.owner else self.inbox.head(rid)
       owner = r.owner or (head.owner if head else None)
-      fields = {"created": r.created, "status": r.status} | (r.counters if r.sample else {k: r[k] for k in COUNTERS})
+      fields = {"created": r.created, "status": r.status} | (r.counters)
       if owner:
         fields["owner"] = list(owner)
       if r.snapshot:
@@ -189,54 +197,67 @@ class Ledger:
       (key, time.time() + REPLY_TTL, msgspec.msgpack.encode(reply)),
     )
 
-  def seen_request(self, rid, seq_id):
-    return self.inbox.seen(rid, seq_id, self.is_sampler(rid))
+  def seen_request(self, rid, seq):
+    if seq is None:
+      return None
+    if session := self.inbox.sessions.get(rid):
+      hit = session.seen.get(seq)
+      return hit[0] if hit and hit[1] > time.time() else None
+    hit = self.one("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (rid, seq, time.time()))
+    return hit[0] if hit else None
 
   def submit_command(self, target, op, body, seq_id=None, cost=1, uri=None, stability_refs=None, *, sampler=None):
-    rid = target.id if isinstance(target, Run) else target
-    volatile = target.role == Role.SAMPLER if isinstance(target, Run) else rid in self.inbox.sessions
+    model = target if isinstance(target, Run) else None
+    rid = model.id if model else target
+    volatile = model.role == Role.SAMPLER if model else rid in self.inbox.sessions
     with contextlib.nullcontext() if volatile else self.db:
-      row = self.record(rid)
-      sample = target.role == Role.SAMPLER if isinstance(target, Run) else bool(row and row.sample)
-      if existing := self.inbox.seen(rid, seq_id, sample):
+      if existing := self.seen_request(rid, seq_id):
         return existing
-      new = row is None and isinstance(target, Run)
-      if new:
-        if sample:
-          row = SamplingSession(target, time.time())
-        else:
-          self.insert_model(target)
-          row = self.record(rid)
-      if not row or row.status == "deleted":
-        return None
-      if sample != row.sample:
+      row = self.record(rid)
+      if row and row.sample != volatile:
         raise ValueError(f"conflicting roles for run {rid}")
-      if not sample:
+      if (not row and not model) or (row and row.status == "deleted"):
+        return None
+      if not volatile:
         self.seq = max(self.seq, self.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0])
       self.seq += 1
-      cmd = Cmd(
-        rid,
-        f"{time.time_ns() // 1_000_000}-{self.seq}",
-        Op(op),
-        msgspec.json.encode(body) if isinstance(body, dict) else body,
-        cost,
-      )
-      ckpt = self.get_checkpoint(row.model.model_path) if sample and row.model.model_path else None
-      pins = self.db.read_stability(stability_refs, time.time()) if stability_refs else None
-      self.inbox.submit(
-        cmd, self.seq, seq_id, SESSION_TTL, uri, pins, ckpt.version if ckpt else None, row if sample else None
-      )
-      if sample and row.model.model_path and not ckpt:
-        self.settle(
-          cmd.request_id, None, Completion(Reply.error(ValueError(f"no checkpoint at {row.model.model_path}")))
+      entry = f"{time.time_ns() // 1_000_000}-{self.seq}"
+      req, payload = f"{rid}/{entry}", msgspec.json.encode(body) if isinstance(body, dict) else body
+      expires = time.time() + SESSION_TTL
+      if volatile:
+        session = row or SamplingSession(model, time.time())
+        path = session.model.model_path
+        checkpoint = self.get_checkpoint(path) if path else None
+        value = Sample(
+          rid, entry, payload, cost, checkpoint.version if checkpoint else None, max(0, seq_id or 0) // 1_000_000_000
         )
-    if new:
-      self._created(target)
+        if self.inbox.queued_bytes + len(payload) > samples.SAMPLE_QUEUE_BYTES:
+          raise samples.QueueFullError("sampling queue memory limit reached")
+        self.inbox.sessions[rid] = session
+        session.calls[req] = session.streams[value.version][req] = value
+        self.inbox.queued_bytes += len(payload)
+        if seq_id is not None:
+          session.seen[seq_id] = (req, expires)
+        if path and not checkpoint:
+          self.settle(req, None, Completion(Reply.error(ValueError(f"no checkpoint at {path}"))))
+      else:
+        if not row:
+          self.insert_model(model)
+        pins = self.db.read_stability(stability_refs, time.time()) if stability_refs else None
+        saved_pins = msgspec.msgpack.encode(pins) if pins else None
+        self.sql(
+          "INSERT INTO commands(seq,id,run_id,op,cost,uri,body,stab) VALUES(?,?,?,?,?,?,?,?)",
+          (self.seq, req, rid, Op(op), cost, uri, payload, saved_pins),
+        )
+        if seq_id is not None:
+          self.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (rid, seq_id, req, expires))
+    if not row:
+      self._created(model)
     if sampler:
       self.insert_model(sampler)
       self._created(sampler)
     self.notify()
-    return cmd.request_id
+    return req
 
   def cancel_request(self, req):
     with contextlib.nullcontext() if req.partition("/")[0] in self.inbox.sessions else self.db:
@@ -266,7 +287,7 @@ class Ledger:
       (c := self.inbox.get(req))
       and (r := self.record(c.run))
       and r.status != "deleted"
-      and max(self.nodes.active_gpus().values(), default=0) < r.model.gpus
+      and max(self.available_gpus().values(), default=0) < r.model.gpus
     ):
       return "paused_capacity"
     return "active"
@@ -274,8 +295,14 @@ class Ledger:
   def queued_and_in_flight(self, rid):
     if not (r := self.record(rid)) or r.status == "deleted":
       return {"live": False}
-    calls = list(self.inbox.rows(rid))
-    return flight_status(len(calls), [(c.id, c.owner[0], c.claimed_at) for c in calls if c.owner], time.time())
+    if r.sample:
+      held = [(c.id, c.owner[0], c.claimed_at) for c in self.inbox.active.values() if c.run == rid]
+      return flight_status(r.depth, held, time.time())
+    n = self.one("SELECT count(*) FROM commands WHERE run_id=?", (rid,))[0]
+    held = self.sql(
+      "SELECT id,owner_wid,claimed_at FROM commands WHERE run_id=? AND owner_wid IS NOT NULL ORDER BY seq", (rid,)
+    )
+    return flight_status(n, held, time.time())
 
   def put_checkpoint(self, c):
     rid, name = parse_uri(c.uri)
@@ -316,15 +343,23 @@ class Ledger:
 
   def live_versions(self):
     with self.db:
-      roots = {
-        r[0]
-        for r in self.sql(
-          "SELECT version FROM checkpoints UNION SELECT snapshot FROM training_runs WHERE status='saved' AND snapshot IS NOT NULL UNION SELECT version FROM transfers WHERE expires>?",
-          (time.time(),),
+      roots = {v for s in self.inbox.sessions.values() for v in s.streams if v}
+      roots.update(
+        v
+        for (v,) in self.sql(
+          """
+        SELECT version FROM checkpoints UNION ALL SELECT snapshot FROM training_runs WHERE status='saved'
+        UNION ALL SELECT version FROM commands UNION ALL SELECT snapshot FROM commands
+        UNION ALL SELECT version FROM transfers WHERE expires>:now
+        UNION ALL SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>:now
+      """,
+          {"now": time.time()},
         )
-      }
-      roots.update(self.inbox.versions(time.time()))
-      return sorted({v.partition("@")[0] for v in roots if v})
+        if v
+      )
+      for (raw,) in self.sql("SELECT stab FROM commands WHERE stab IS NOT NULL"):
+        roots.update(ref[0] for ref in msgspec.msgpack.decode(raw).values() if not isinstance(ref, bytes))
+      return sorted({v.partition("@")[0] for v in roots})
 
   def delete_run(self, rid, owned=False):
     with self.db:
@@ -333,10 +368,7 @@ class Ledger:
       if owned:
         self.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
       if not r.sample:
-        self.sql(
-          """UPDATE training_runs SET status='deleted',deleted_at=?,owner_wid=NULL,owner_node=NULL,owner_boot=NULL,snapshot=NULL,revision=NULL WHERE id=?""",
-          (time.time(), rid),
-        )
+        self.set_source("deleted", "id=?", (rid,))
         error = msgspec.msgpack.encode(Reply.error(RuntimeError(f"run {rid} was deleted")))
         self.sql(
           """INSERT INTO replies SELECT id,?,? FROM commands WHERE run_id=?
@@ -385,60 +417,59 @@ class Ledger:
 
   def rejection(self, c):
     if c.op == Op.LOAD_WEIGHTS:
-      try:
-        self.checkpoint_version(c.uri or "")
-      except ValueError as err:
-        return Reply.error(err)
-    elif self.record(c.run).status == "lost" and c.op != Op.CREATE_MODEL:
+      if c.source_version is None or c.source_expires is not None and c.source_expires <= time.time():
+        try:
+          parse_uri(c.uri or "")
+        except ValueError as err:
+          return Reply.error(err)
+        return Reply.error(ValueError(f"no checkpoint at {c.uri}"))
+    elif c.run_status == "lost" and c.op != Op.CREATE_MODEL:
       if c.op == Op.DELETE_MODEL:
         return Reply(True, "application/json", msgspec.json.encode(dict(type=c.op, model_id=c.run)))
       return Reply.error(KeyError(f"model {c.run} lost its unsaved steps when its trainer stopped; call load_state"))
 
   def _reject_heads(self):
-    runs = self.sql(
-      "SELECT DISTINCT c.run_id FROM commands c JOIN training_runs r ON r.id=c.run_id WHERE c.op='load_weights' OR r.status='lost'"
-    )
-    for (rid,) in list(runs):
-      with self.db:
-        while (c := self.inbox.head(rid)) and not c.owner and (reply := self.rejection(c)):
+    with self.db:
+      candidates = self.sql(
+        "SELECT * FROM training_heads WHERE owner_wid IS NULL AND (run_status='lost' OR op='load_weights')"
+      ).fetchall()
+      for c in candidates:
+        while c and not c.owner and (reply := self.rejection(c)):
           self.settle(c.id, None, Completion(reply))
+          c = self.inbox.head(c.run)
 
-  def claim(self, c, owner, block):
+  def reserve(self, c, owner, block):
     if c.sample:
       if c.owner or self.inbox.get(c.id) is not c:
         return None
       c.owner, c.block, c.claimed_at = owner, block, time.time()
       self.inbox.active[c.id] = c
-      return self.inbox.work(c)
+      return c
     with self.db:
-      run = self.record(c.run)
-      if not run or run.owner not in (None, owner) or any(s.owner == owner for s in self.inbox.active.values()):
+      head = self.inbox.head(c.run)
+      if not head or head.id != c.id or head.owner:
         return None
-      if reply := self.rejection(c):
+      run = self.record(c.run)
+      if run.owner not in (None, owner) or any(s.owner == owner for s in self.inbox.active.values()):
+        return None
+      if reply := self.rejection(head):
         self.settle(c.id, None, Completion(reply))
         return None
-      version = self.checkpoint_version(c.uri) if c.op == Op.LOAD_WEIGHTS else None
+      version = head.source_version
       if c.op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_EXTERNAL, Op.SAVE_WEIGHTS_FOR_SAMPLER):
         version = uuid.uuid4().hex
-      snapshot = None if c.op == Op.LOAD_WEIGHTS else run.snapshot
+      snapshot = None if c.op == Op.LOAD_WEIGHTS else head.saved
       claimed = self.one(
-        f"""UPDATE commands SET owner_wid=:wid,owner_node=:node,owner_boot=:boot,gpus=:gpus,claimed_at=:at,snapshot=:snapshot,version=:version
-        WHERE id=:id AND owner_wid IS NULL AND seq=(SELECT min(seq) FROM commands WHERE run_id=:run)
-        AND NOT EXISTS(SELECT 1 FROM commands WHERE owner_wid=:wid AND owner_node=:node AND owner_boot=:boot)
-        RETURNING {COLUMNS},0 AS sample""",
-        dict(
-          wid=owner[0],
-          node=owner[1],
-          boot=owner[2],
-          gpus=",".join(map(str, block)),
-          at=time.time(),
-          snapshot=snapshot,
-          version=version,
-          id=c.id,
-          run=c.run,
-        ),
+        f"""UPDATE commands SET owner_wid=?,owner_node=?,owner_boot=?,gpus=?,claimed_at=?,snapshot=?,version=?
+        WHERE id=? AND owner_wid IS NULL AND NOT EXISTS(SELECT 1 FROM commands WHERE (owner_wid,owner_node,owner_boot)=(?,?,?))
+        RETURNING {PAYLOAD},0 AS sample""",
+        (*owner, ",".join(map(str, block)), time.time(), snapshot, version, c.id, *owner),
       )
-      return self.inbox.work(claimed, run.model) if claimed else None
+      return claimed
+
+  def claim(self, c, owner, block):
+    claimed = self.reserve(c, owner, block)
+    return self.inbox.work(claimed, None if c.sample else self.model(c.run)) if claimed else None
 
   def settle(self, key, owner, result):
     with self.db:
@@ -474,12 +505,9 @@ class Ledger:
         if c.op == Op.DELETE_MODEL and reply.ok:
           self.delete_run(c.run, True)
         elif result.residency and result.residency.revision == key and owner:
-          self.sql(
-            "UPDATE training_runs SET status='live',owner_wid=?,owner_node=?,owner_boot=?,snapshot=NULL,revision=? WHERE id=?",
-            (*owner, key, c.run),
-          )
+          self.set_source("live", "id=?", (c.run,), owner=owner, revision=key)
         if result.dead and owner:
-          self.clear_owners(owner[1], owner[2], [owner[0]])
+          self.lose_trainers(owner[1], owner[2], [owner[0]])
     if c.sample:
       self.inbox.remove_sample(c)
       session = self.inbox.sessions[c.run]
@@ -492,20 +520,23 @@ class Ledger:
     self.notify()
     return True
 
-  def clear_owners(self, node, boot, workers=None):
+  def set_source(self, state, where, args, *, owner=(None, None, None), revision=None, snapshot=None):
     self.sql(
-      """UPDATE training_runs SET status='lost',revision=NULL,snapshot=NULL,owner_wid=NULL,owner_node=NULL,owner_boot=NULL
-      WHERE status='live' AND owner_node=? AND owner_boot=? AND (? IS NULL OR owner_wid IN (SELECT value FROM json_each(?)))""",
-      (node, boot, workers is not None or None, json.dumps(list(workers or ()))),
+      f"""UPDATE training_runs SET status=?,snapshot=?,revision=?,owner_wid=?,owner_node=?,owner_boot=?,
+      deleted_at=coalesce(?,deleted_at) WHERE {where}""",
+      (state, snapshot, revision, *owner, time.time() if state == "deleted" else None, *args),
     )
 
   def lose_trainers(self, node, boot, workers=None):
+    where, args = "owner_node=? AND owner_boot=?", (node, boot)
+    if workers is not None:
+      where += " AND owner_wid IN (SELECT value FROM json_each(?))"
+      args += (json.dumps(list(workers)),)
     with self.db:
-      for c in self.sql("SELECT * FROM pending WHERE owner_node=? AND owner_boot=?", (node, boot)).fetchall():
-        if workers is None or c.owner_wid in workers:
-          error = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {c.op}"))
-          self.settle(c.id, c.owner, Completion(error, dead=True))
-      self.clear_owners(node, boot, workers)
+      for c in self.sql("SELECT * FROM pending WHERE " + where, args).fetchall():
+        error = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {c.op}"))
+        self.settle(c.id, c.owner, Completion(error))
+      self.set_source("lost", "status='live' AND " + where, args)
 
   def detach(self, node, boot, wid, rid, snapshot=None, *, revision=None):
     self.fence(node, boot)
@@ -523,10 +554,7 @@ class Ledger:
         return False
       if r.revision and revision != r.revision:
         return None
-      self.sql(
-        "UPDATE training_runs SET status=?,snapshot=?,revision=NULL,owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE id=?",
-        ("saved" if snapshot else "lost", snapshot, rid),
-      )
+      self.set_source("saved" if snapshot else "lost", "id=?", (rid,), snapshot=snapshot)
     self.notify()
     return True
 
@@ -600,6 +628,9 @@ class Ledger:
   def state(self):
     return scheduler.State(self)
 
+  def available_gpus(self):
+    return {n: h.status.gpus for n, h in self.nodes.items() if h.status.gpus and not h.status.draining}
+
   def live_nodes(self) -> dict[str, int]:
     self.expire_nodes()
     return {nid: n.status.gpus for nid, n in self.nodes.items() if n.status.gpus}
@@ -610,7 +641,9 @@ class Ledger:
 
   def expire_node(self, node_id: str, boot_id: str) -> None:
     with self.db:
-      self.nodes.mark_fenced(node_id, boot_id)
+      self.sql("DELETE FROM live_nodes WHERE id=? AND boot=?", (node_id, boot_id))
+      self.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgspec.msgpack.encode((node_id, boot_id)),))
+      self.sql("DELETE FROM fenced WHERE seq<=(SELECT max(seq)-1024 FROM fenced)")
       self.lose_trainers(node_id, boot_id)
     if (cur := self.nodes.get(node_id)) and cur.boot_id == boot_id:
       for wid in cur.status.workers:
@@ -621,8 +654,10 @@ class Ledger:
     self.notify()
 
   def expire_nodes(self) -> None:
-    for nid, bid in self.nodes.expired():
-      self.expire_node(nid, bid)
+    now = time.monotonic()
+    for n, state in list(self.nodes.items()):
+      if state.until <= now:
+        self.expire_node(n, state.boot_id)
 
   def dispatch(self, node: str, boot: str, st: NodeStatus) -> NodePlan:
     staged = set(st.staged)
@@ -643,15 +678,7 @@ class Ledger:
 
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
     now = time.monotonic()
-    self.expire_nodes()
-    self.nodes.check_fence(node, boot_id)
-    if self.nodes.boot(node) != boot_id:
-      previous = self.nodes.boot(node) or (cur.boot_id if (cur := self.nodes.get(node)) else None)
-      if previous and previous != boot_id:
-        self.expire_node(node, previous)
-      with self.db:
-        self.nodes.fence(node, boot_id)
-        self.sql("INSERT OR REPLACE INTO live_nodes VALUES (?,?)", (node, boot_id))
+    previous = self.fence(node, boot_id, register=True)
     if st.completed:
       for wid, rid, result in st.completed:
         self.settle(rid, (wid, node, boot_id), result)
@@ -663,7 +690,7 @@ class Ledger:
     )
     # A first delivery can be retried without a reported process. A vanished
     # trainer or its last dirty revision cannot be recreated from initial weights.
-    expected = set(previous.status.workers) if (previous := self.nodes.get(node)) else set()
+    expected = set(previous.status.workers) if previous else set()
     expected.update(
       w
       for (w,) in self.sql(
@@ -674,10 +701,10 @@ class Ledger:
       self.lose_trainers(node, boot_id, missing)
       for wid in sorted(missing):
         self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.emptied"})
-    is_new, changed = self.nodes.record(node, boot_id, st, now)
-    if is_new:
+    self.nodes[node] = Node(boot_id, now + LEASE_MS / 1000, st)
+    if not previous or not previous.status.gpus:
       self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
-    elif changed:
+    elif (st.gpus, st.draining) != (previous.status.gpus, previous.status.draining):
       self.plan_due = 0.0
     if now >= self.plan_due:
       self.reconcile()
@@ -707,7 +734,7 @@ class Ledger:
     parse_uri(uri)
     with self.db:
       return (
-        self.db.conn.execute(
+        self.db.execute(
           sql + " WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (*values, uri, time.time())
         ).rowcount
         > 0
@@ -726,15 +753,40 @@ class Ledger:
   def delete_checkpoint(self, uri):
     return self.edit_checkpoint(uri, "DELETE FROM checkpoints")
 
-  def fence(self, node, boot):
+  def fence(self, node, boot, *, register=False):
     self.expire_nodes()
-    return self.nodes.fence(node, boot)
+    active, denied = self.one(
+      """SELECT (SELECT boot FROM live_nodes WHERE id=?),
+      EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))""",
+      (node, boot, msgspec.msgpack.encode((node, boot))),
+    )
+    if denied:
+      raise FencedError(f"fenced boot {node}/{boot}")
+    local = self.nodes.get(node)
+    for old in dict.fromkeys((active, local.boot_id if local else None)):
+      if old not in (None, boot):
+        if not register:
+          raise FencedError(f"superseded boot {node}/{boot}")
+        self.expire_node(node, old)
+        local = None
+    if register and active != boot:
+      with self.db:
+        self.sql(
+          """INSERT OR IGNORE INTO live_nodes SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))""",
+          (node, boot, boot, msgspec.msgpack.encode((node, boot))),
+        )
+        row = self.one("SELECT boot FROM live_nodes WHERE id=?", (node,))
+        if not row or row[0] != boot:
+          raise FencedError(f"superseded boot {node}/{boot}")
+    if local and local.boot_id == boot:
+      local.until = time.monotonic() + LEASE_MS / 1000
+      return local
 
   def reconcile(self):
     self._reject_heads()
     self.plan_due = time.monotonic() + TICK_MS / 1000
     with self.db:
-      state = self.state()
+      state = scheduler.State(self, planning=True)
       cap = sum(state.nodes.values())
       lag, seen = update_lag(state.lag, state.seen, state.service, cap, scheduler.demand(state, cap), state.weights)
       if (lag, seen) != (state.lag, state.seen):

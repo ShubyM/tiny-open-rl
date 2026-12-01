@@ -13,7 +13,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCHEDULER = "tinyrl/control/scheduler.py"
 LEDGER = "tinyrl/control/ledger.py"
-NODES = "tinyrl/control/nodes.py"
 FAIRNESS = "tinyrl/control/fairness.py"
 ACCOUNTING = "tinyrl/workers/accounting.py"
 ORDER = "test.test_scheduler.TestLocalQuantum"
@@ -37,7 +36,7 @@ CASES = [
   (ACCOUNTING, "_change_active", "1_000_000 * self.active", "1_000_000", BILLING),
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "settle", "if gpu:", "if gpu and reply.ok:", BILLING),
-  (NODES, "check_fence", "if self.db.one(", "if False and self.db.one(", CLAIM),
+  (LEDGER, "fence", "if denied:", "if False:", CLAIM),
   ("tinyrl/control/inbox.py", "consume", "(c.owner, c.attempt) == (owner, attempt)", "c.attempt == attempt", DEDUP),
   (
     LEDGER,

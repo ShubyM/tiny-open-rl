@@ -59,11 +59,11 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       if not changed and query.startswith("SELECT json_object") and "FROM checkpoints" in query:
         changed.append(other.delete_checkpoint(checkpoint.uri))
 
-    self.db.db.conn.set_trace_callback(remove_after_count)
+    self.db.db.set_trace_callback(remove_after_count)
     try:
       page = (await self.http.get("checkpoints")).json()
     finally:
-      self.db.db.conn.set_trace_callback(None)
+      self.db.db.set_trace_callback(None)
     self.assertEqual(changed, [True])
     self.assertEqual(page["cursor"]["total_count"], 1)
     self.assertEqual([r["tinker_path"] for r in page["checkpoints"]], [checkpoint.uri])
@@ -172,7 +172,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       self.db.put_checkpoint(c)
     cat = self.db
     args = {"source_path": c.uri, "session_id": "dest", "model_seq_id": 7}
-    self.db.db.conn.execute(
+    self.db.db.execute(
       "CREATE TEMP TRIGGER reject BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'reject'); END"
     )
     with self.assertRaises(sqlite3.IntegrityError):
@@ -183,12 +183,12 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     def copy():
       ledger = Ledger(str(self.path / "ledger.db"))
       try:
-        ledger.db.conn.set_trace_callback(lambda q: copying.set() if q.startswith("BEGIN") else None)
+        ledger.db.set_trace_callback(lambda q: copying.set() if q.startswith("BEGIN") else None)
         ready.set()
         self.assertTrue(deleting.wait(5))
         return ledger.copy_weights(args, None)
       finally:
-        ledger.db.conn.close()
+        ledger.db.close()
 
     with ThreadPoolExecutor(1) as pool:
       result = pool.submit(copy)

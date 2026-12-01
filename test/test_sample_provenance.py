@@ -19,7 +19,7 @@ from tinyrl.workers.trainer import Trainer
 class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
   def test_stability_budget_evicts_oldest_and_keeps_one_oversized_record(self):
     db = DB(":memory:")
-    self.addCleanup(db.conn.close)
+    self.addCleanup(db.close)
     now = time.time()
     with db:
       db.record_stability({"a": b"aaa", "b": b"bbb", "c": b"c"}, now + 60, 5)
@@ -57,7 +57,7 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       "record_stability_info": True,
     }
     rid = ledger.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
-    cmd = ledger.inbox.work(ledger.inbox.ready(ledger.model("sample"))[None]).cmd
+    cmd = ledger.inbox.work(ledger.inbox.ready({"sample"})["sample"][None]).cmd
     worker = Sampler("base", True, engine=AsyncMock())
     worker.running = AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]

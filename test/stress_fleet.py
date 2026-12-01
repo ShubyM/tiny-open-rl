@@ -434,7 +434,7 @@ class Stress(BusTest):
       mock.patch("tinyrl.control.scheduler.REBALANCE_MS", 1000),
     ]
     if CHAOS:  # so that a node cut off from the controller is given up on in seconds
-      patches += [mock.patch("tinyrl.control.nodes.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
+      patches += [mock.patch("tinyrl.control.ledger.LEASE_MS", 3000), mock.patch("tinyrl.node.LEASE_MS", 3000)]
     for p in patches:
       p.start()
       self.addCleanup(p.stop)
@@ -482,7 +482,9 @@ class Stress(BusTest):
         [r.id for r in self.bus.sql("SELECT id FROM commands")]
         + [rid for s in self.bus.inbox.sessions.values() for rid in s.calls]
       ),
-      "writing": sorted(self.bus.inbox.versions(time.time())),
+      "unexpected version pins": sorted(
+        set(self.bus.live_versions()) - {c.version.partition("@")[0] for c in self.bus.list_checkpoints()}
+      ),
       "owners": [r for r in trainers if (row := self.bus.record(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},
     }

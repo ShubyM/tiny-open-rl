@@ -25,7 +25,7 @@ class TestDirectScheduler(unittest.IsolatedAsyncioTestCase):
       if not ledger.nodes[node].status.gpus or any(ledger.inbox.owned()):
         return NodePlan()
       call = min(
-        (head for run in ledger.state().jobs.values() for head in ledger.inbox.ready(run).values()),
+        (head for heads in ledger.inbox.ready(ledger.state().jobs).values() for head in heads.values()),
         key=lambda c: entry_sort_key(c.entry_id),
         default=None,
       )
@@ -74,6 +74,36 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(grant.gpus, (0, 1))
     self.assertEqual(self.ledger.state().home, {"wide": grant.worker})
     self.assertFalse(self.ledger.one("SELECT 1 FROM sqlite_master WHERE name='home'"))
+
+  async def test_published_adapter_waits_for_the_new_host_after_the_source_polls_again(self):
+    await self.pull("source", 1)
+    runs = [Run(r, "base", 4) for r in ("a", "b")]
+    loaded = {}
+    for run in runs:
+      req = self.submit(run)
+      call = self.ledger.inbox.head(run.id)
+      self.assertIsNotNone(self.ledger.claim(call, ("shared", "source", "boot"), (0,)))
+      self.assertTrue(self.ledger.finish("source", "boot", "shared", req, Reply(True, "json", b"{}"), revision=req))
+      loaded[run.id] = Residency(open_grad=True, revision=req)
+    active = LocalWorker(spec=runs[0].spec, current=(0,), loaded=loaded)
+    await self.pull("source", 1, {"shared": active})
+    await self.pull("new", 1)
+    for run in runs:
+      self.submit(run)
+    self.assertFalse((await self.pull("new", 1)).grants)
+    initial = await self.pull("source", 1, {"shared": active})
+    moved = initial.release["shared"].run
+    revision = loaded[moved].revision
+    self.assertTrue(self.ledger.detach("source", "boot", "shared", moved, "saved", revision=revision))
+    retained = replace(
+      active,
+      loaded={r: v for r, v in loaded.items() if r != moved},
+      holding=tuple(job.cmd.request_id for g in initial.grants for job in g.work),
+    )
+    immediate = await self.pull("source", 1, {"shared": retained})
+    self.assertFalse(any(job.cmd.run == moved for g in immediate.grants for job in g.work))
+    [incoming] = (await self.pull("new", 1)).grants
+    self.assertEqual((incoming.work[0].cmd.run, incoming.work[0].snapshot), (moved, "saved"))
 
   async def test_full_model_and_its_sampler_prefer_a_shared_host_with_room(self):
     await self.pull("a", 1)

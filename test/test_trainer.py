@@ -74,6 +74,17 @@ class TestForwardPass(unittest.TestCase):
     model.delete_run(first)
     self.assertIs(model.activate_run(second), model.lm)
 
+  def test_collective_batches_fit_every_rank_and_admit_a_short_last_stripe(self):
+    lengths = [2, 2, 3, 4, 11, 12, 12, 20, 21, 22, 37]
+    groups = batches(lengths, 35, 3)
+    self.assertEqual(sorted(i for group in groups for i in group), list(range(len(lengths))))
+    for group in groups:
+      for rank in range(3):
+        rows = [lengths[i] for i in group[rank::3]]
+        if len(rows) > 1:
+          self.assertLessEqual(max(rows) * len(rows), 35)
+    self.assertTrue(any(len(group) % 3 for group in groups))
+
   def test_batches(self):
     self.assertEqual(batches([5, 5, 5], 100), [[0, 1, 2]])
     self.assertEqual(batches([5, 5, 5], 10), [[0, 1], [2]])
@@ -720,6 +731,20 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
           datum = uneven.data[0]
           span = datum.model_input_spans.add().sampled_tokens
           span.sequence_id, span.length = "source/0:0", len(datum.model_input[0].encoded_text.tokens) // 4
+          # The short row produces a scalar and the long row a vector on the other rank.
+          mixed = wire.parse(proto_body(run, n=1, loss_fn="custom"))
+          mixed.data[1].CopyFrom(wire.parse(proto_body(run, n=2)).data[1])
+          graph = {
+            "inputs": [{"name": "logprobs", "rank": 1}],
+            "graph": {
+              "format": 1,
+              "nodes": [
+                {"op": "placeholder", "target": "logprobs", "name": "x"},
+                {"op": "call_method", "target": "squeeze", "name": "s", "args": [{"ref": "x"}]},
+                {"op": "output", "target": "output", "name": "o", "args": [{"tuple": [{"ref": "s"}, {"dict": {}}]}]},
+              ],
+            },
+          }
           commands = [
             (Op.CREATE_MODEL, {"base_model": base, "rank": rank, "lora": lora}),
             (Op.FORWARD_BACKWARD, invalid.SerializeToString()),
@@ -736,6 +761,10 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
             result = (
               single.execute(Work(cmd)) if run == r1 else await asyncio.wait_for(multi.call("execute", Work(cmd)), 90)
             )
+            if i == 0:
+              bad = Work(Cmd(run, "bad", Op.FORWARD_BACKWARD, mixed.SerializeToString(), custom_loss=graph))
+              response = single.execute(bad) if run == r1 else await asyncio.wait_for(multi.call("execute", bad), 10)
+              self.assertIn(b"scalar tensor", response.reply.body)
             self.assertEqual(result.reply.ok, i != 1, result.reply.body)
             if checkpoint := result.checkpoint:
               saved_versions.append(checkpoint.version)

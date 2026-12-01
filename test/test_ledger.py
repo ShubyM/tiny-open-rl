@@ -117,7 +117,7 @@ class TestLedger(BusTest):
     self.bus.delete_run(run_id)
     self.assertIsNone(self.bus.submit_command(run_id, Op.OPTIM_STEP, b""))
     self.assertEqual(self.bus.queued_and_in_flight(run_id), {"live": False})
-    self.assertEqual(list(self.bus.inbox.rows(run_id)), [])
+    self.assertEqual(list(self.bus.sql("SELECT id FROM commands WHERE run_id=?", (run_id,))), [])
 
   async def test_delete_removes_owned_checkpoints_and_keeps_saved_weights(self):
     run = self.new_run()
@@ -128,7 +128,7 @@ class TestLedger(BusTest):
     wid, _ = await self.take_one()
     self.bus.finish("n1", "b1", wid, request, ok())
     self.assertEqual(await self.bus.wait_for_reply(request, 5), ok())
-    self.assertEqual(list(self.bus.inbox.rows(run)), [])
+    self.assertEqual(list(self.bus.sql("SELECT id FROM commands WHERE run_id=?", (run,))), [])
     self.assertIsNone(self.bus.get_run(run).get("snapshot"))
     self.assertIsNone(self.bus.get_run(run).get("owner"))
     self.assertNotIn(run, self.bus.state().jobs)
@@ -196,7 +196,7 @@ class TestLedger(BusTest):
     wid, _ = await self.take_one()
     saved = Checkpoint(f"tinker://{sid}/weights/bad", "v1", 1, 1.0)
     self.bus.finish("n1", "b1", wid, req, ok(), checkpoint=saved)
-    self.assertFalse(self.bus.db.conn.in_transaction)
+    self.assertFalse(self.bus.db.in_transaction)
     self.assertIsNone(self.bus.get_checkpoint(saved.uri))
 
   async def test_reaped_boot_id_is_fenced_and_gets_reset_without_overwriting_checkpoint(self):
@@ -322,8 +322,7 @@ class TestLedger(BusTest):
     self.assertEqual(self.bus.queued_and_in_flight(run_id)["queued"], 1)
     self.assertTrue(self.bus.get_session("s")["active"])
     with self.bus.db:
-      for call in list(self.bus.inbox.rows(run_id)):
-        self.bus.sql("DELETE FROM commands WHERE id=?", (call.id,))
+      self.bus.sql("DELETE FROM commands WHERE run_id=?", (run_id,))
     self.bus.end_session("s")
     self.assertEqual(self.bus.queued_and_in_flight(run_id)["queued"], 1)
     self.bus.delete_run(run_id)
@@ -422,7 +421,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
       plan = await bus.take("n1", "b1", NodeStatus(2))
       self.assertEqual(sum(len(g.work) for g in plan.grants), 2)
       await bus.aclose()
-      with mock.patch("tinyrl.control.nodes.LEASE_MS", 0):
+      with mock.patch("tinyrl.control.ledger.LEASE_MS", 0):
         bus = Ledger(f"{tmp}/tinyrl.db")
       bus.maintain()
       self.assertEqual([e.kind for e in bus.read_events()].count(Ev.NODE_LOST), 1)

@@ -79,6 +79,10 @@ class Record(sqlite3.Row):
     )
 
   @property
+  def counters(self):
+    return {k: self[k] for k in COUNTERS}
+
+  @property
   def checkpoint(self):
     meta = json.loads(self.meta)
     if self.public or "public" in meta:
@@ -90,16 +94,17 @@ class Record(sqlite3.Row):
     return Checkpoint(self.uri, self.version, self.size, self.time, self.expires_at, bool(self.owned), meta)
 
 
-class DB:
+class DB(sqlite3.Connection):
+  sql, many = sqlite3.Connection.execute, sqlite3.Connection.executemany
+
   def __init__(self, path):
     if path != ":memory:":
       Path(path).absolute().parent.mkdir(parents=True, exist_ok=True)
-    self.conn = sqlite3.connect(path, isolation_level=None)
-    self.conn.row_factory = Record
-    self.sql, self.many, self.depth = self.conn.execute, self.conn.executemany, 0
+    super().__init__(path, isolation_level=None)
+    self.row_factory, self.depth = Record, 0
     try:
-      upgrade.schema_version(self.conn)
-      index_catalog(self.conn)
+      upgrade.schema_version(self)
+      index_catalog(self)
       self.sql("PRAGMA busy_timeout=5000")
       limit = time.monotonic() + 5
       while True:
@@ -112,7 +117,7 @@ class DB:
           time.sleep(0.01)
       self.sql("PRAGMA synchronous=NORMAL")
       with self:
-        if (prev := upgrade.schema_version(self.conn)) != upgrade.SCHEMA_VERSION:
+        if (prev := upgrade.schema_version(self)) != upgrade.SCHEMA_VERSION:
           for stmt in SCHEMA.strip().rstrip(";").split(";"):
             self.sql(stmt)
           self.sql("ALTER TABLE training_runs ADD COLUMN fair_ms REAL")
@@ -130,11 +135,14 @@ class DB:
           "CREATE TABLE IF NOT EXISTS transfers(token TEXT PRIMARY KEY, version TEXT NOT NULL, expires REAL NOT NULL, files TEXT)"
         )
         self.sql("CREATE INDEX IF NOT EXISTS transfer_expiry ON transfers(expires)")
+      self.sql(
+        "CREATE INDEX IF NOT EXISTS unsettled_accounts ON accounts(id) WHERE lag!=0 OR service!=seen OR weight!=1"
+      )
       self.sql("CREATE INDEX IF NOT EXISTS active_commands ON commands(claimed_at,seq) WHERE owner_wid IS NOT NULL")
       self.sql("""CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
         (SELECT count(*) FROM commands c WHERE c.run_id=r.id) AS depth FROM training_runs r""")
     except BaseException:
-      self.conn.close()
+      self.close()
       raise
 
   def one(self, query, args=()):
@@ -143,23 +151,18 @@ class DB:
   def __enter__(self):
     if not self.depth:
       self.sql("BEGIN IMMEDIATE")
-      self.failed = None
+      self.failed = (None, None, None)
     self.depth += 1
     return self
 
   def __exit__(self, typ, err, tb):
+    if typ:
+      self.failed = typ, err, tb
     self.depth -= 1
-    if err is not None:
-      self.failed = err
     if not self.depth:
-      if self.failed is not None:
-        self.conn.rollback()
-        raise self.failed
-      try:
-        self.conn.commit()
-      except BaseException:
-        self.conn.rollback()
-        raise
+      super().__exit__(*self.failed)
+      if err is None and self.failed[1] is not None:
+        raise self.failed[1]
 
   def pin_transfer(self, token, version, expires, files=None):
     if expires:

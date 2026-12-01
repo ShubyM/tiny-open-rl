@@ -195,7 +195,7 @@ class TestMultiNodeExecution(BusTest):
     await self.bus.take("n", "bn", NodeStatus(1))
     self.bus.create_run(Run("r", "tiny", 4, lora=LORA, account="acct"))
     writes = []
-    self.bus.db.conn.set_trace_callback(
+    self.bus.db.set_trace_callback(
       lambda stmt: writes.append(stmt) if "INSERT INTO accounts(id,lag,seen)" in stmt else None
     )
     try:
@@ -215,7 +215,7 @@ class TestMultiNodeExecution(BusTest):
       await self.bus.take("m", "bm", NodeStatus(1))
       self.assertEqual(len(writes), 2)
     finally:
-      self.bus.db.conn.set_trace_callback(None)
+      self.bus.db.set_trace_callback(None)
     self.assertTrue({"home", "procs", "made"}.isdisjoint(r.name for r in self.bus.sql("PRAGMA table_info(accounts)")))
 
   async def test_new_node_rebalances_mid_accumulation_with_exact_model_parameters(self):

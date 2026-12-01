@@ -2,15 +2,14 @@ import unittest
 from dataclasses import replace
 
 from tinyrl.control.inbox import Sample
-from tinyrl.control.ledger import Ledger
-from tinyrl.control.nodes import Node
+from tinyrl.control.ledger import Ledger, Node
 from tinyrl.control.scheduler import QUANTUM_MS, Slot, demand, projected_lag
 from tinyrl.types import MAX_SEQS, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
 
 
 def inventory(test, *, accounts=None, specs=None, backlogs=None, nodes=None):
   db = Ledger(":memory:")
-  test.addCleanup(db.db.conn.close)
+  test.addCleanup(db.db.close)
   for n, width in (nodes or {}).items():
     db.nodes[n] = Node("boot", float("inf"), NodeStatus(width))
   for r in (accounts or {}).keys() | (specs or {}).keys():

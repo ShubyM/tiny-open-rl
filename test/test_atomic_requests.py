@@ -12,7 +12,7 @@ OK = Reply(True, "application/json", b"{}")
 class TestAtomicRequests(BusTest):
   async def test_first_request_and_its_model_are_one_transaction(self):
     run = Run("model", "base", 2)
-    conn = self.bus.db.conn
+    conn = self.bus.db
     conn.execute("CREATE TEMP TRIGGER fail BEFORE INSERT ON dedup BEGIN SELECT RAISE(ABORT,'failed'); END")
     with self.assertRaises(sqlite3.IntegrityError):
       self.bus.submit_command(run, Op.CREATE_MODEL, {}, -1)
@@ -40,7 +40,7 @@ class TestAtomicRequests(BusTest):
     self.assertIsNone(self.bus.inbox.sessions.get(run.id))
 
   def test_rejected_trainer_admission_never_exposes_its_dependent_sampler(self):
-    db = self.bus.db.conn
+    db = self.bus.db
     db.executescript("""
       PRAGMA foreign_keys=ON;
       CREATE TABLE parent(x PRIMARY KEY);
@@ -162,7 +162,7 @@ class TestAtomicRequests(BusTest):
   async def test_claiming_a_clean_model_leaves_its_weight_source_untouched(self):
     run = Run("new", "base", 4)
     req = self.bus.submit_command(run, Op.CREATE_MODEL, {})
-    conn = self.bus.db.conn
+    conn = self.bus.db
     conn.execute(
       "CREATE TEMP TRIGGER lock_runs BEFORE UPDATE OF status,owner_wid,owner_node,owner_boot,snapshot,revision ON training_runs BEGIN SELECT raise(ABORT,'rewrote the model'); END"
     )
@@ -172,7 +172,7 @@ class TestAtomicRequests(BusTest):
     conn.execute("DROP TRIGGER lock_runs")
     self.assertTrue(self.bus.finish("east", "boot", grant.worker, req, OK, revision=req))
     self.assertEqual(self.bus.record(run.id).revision, req)
-    self.assertEqual(len(list(self.bus.inbox.rows(run.id))), 0)
+    self.assertEqual(self.bus.one("SELECT count(*) FROM commands WHERE run_id=?", (run.id,))[0], 0)
 
   async def test_sample_cancellation_wakes_a_node_already_waiting_for_its_next_grant(self):
     from tinyrl.types import LocalWorker

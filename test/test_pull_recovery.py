@@ -452,11 +452,25 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
       await self.bus.take("east", "next", NodeStatus(1))
     self.assertEqual(self.bus.live_nodes(), {"west": 1})
 
+  async def test_gateway_with_sampler_claims_reconciles_a_durable_boot_change(self):
+    self.bus.create_run(Run("s", "tiny", 8, role=Role.SAMPLER))
+    req = self.bus.submit_command("s", Op.SAMPLE, b"{}")
+    [original] = (await self.bus.take("node", "old", NodeStatus(1))).grants
+    other = Ledger(self.path)
+    try:
+      await other.take("node", "new", NodeStatus(1))
+      [retry] = (await self.bus.take("node", "new", NodeStatus(1))).grants
+      self.assertEqual((retry.work[0].cmd.request_id, retry.work[0].attempt), (req, original.work[0].attempt + 1))
+      with self.assertRaises(FencedError):
+        self.bus.finish("node", "old", original.worker, req, Reply(True, "application/json", b"{}"))
+    finally:
+      await other.aclose()
+
   async def test_fence_and_trainer_cleanup_rollback_together(self):
     self.bus.create_run(Run("r", "tiny", 8))
     req = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
     [grant] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    self.bus.db.conn.execute("""CREATE TRIGGER fail_release BEFORE DELETE ON commands
+    self.bus.db.execute("""CREATE TRIGGER fail_release BEFORE DELETE ON commands
       BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
     with self.assertRaises(sqlite3.IntegrityError):
       self.bus.expire_node("east", "boot")
@@ -465,6 +479,6 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     self.assertFalse(self.bus.one("SELECT 1 FROM fenced"))
     self.assertIsNone(self.bus.inbox.read_reply(req, False, 1))
     self.assertEqual(self.bus.inbox.get(req).owner, (grant.worker, "east", "boot"))
-    self.bus.db.conn.execute("DROP TRIGGER fail_release")
+    self.bus.db.execute("DROP TRIGGER fail_release")
     self.bus.expire_node("east", "boot")
     self.assertFalse((await self.bus.wait_for_reply(req, 0)).ok)

@@ -44,7 +44,7 @@ class TestPopulatedUpgrade(BusTest):
       self.assertEqual(db.one("PRAGMA user_version")[0], SCHEMA_VERSION)
       self.assertIsNone(db.model("foo"))
     finally:
-      db.db.conn.close()
+      db.db.close()
 
   async def test_new_owner_fails_old_pending_command_and_keeps_the_queued_tail(self):
     self.bus.create_run(Run("t", "base", 8, role=Role.TRAINER))

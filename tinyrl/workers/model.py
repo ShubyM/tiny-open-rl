@@ -69,17 +69,17 @@ def token_budget(lm: PreTrainedModel) -> int:
   return min(MAX_TOKEN_BUDGET, int(free_memory(lm.device) / 2 / bytes_per_token))
 
 
-def batches(lengths: list[int], budget: int) -> list[list[int]]:
-  """Group sequences into passes, shortest first so a pass pads little. A sequence starts a new pass if joining the current one would go over the token budget, or make the pass more than 25% padding."""
-  passes: list[list[int]] = []
-  real = 0
+def batches(lengths: list[int], budget: int, workers: int = 1) -> list[list[int]]:
+  """Partition one sorted batch across all ranks. Each rank must fit its share of padded rows."""
+  passes, real = [], 0
   for i in sorted(range(len(lengths)), key=lengths.__getitem__):
-    padded = lengths[i] * (len(passes[-1]) + 1) if passes else 0
-    if not passes or padded > budget or real + lengths[i] < 0.75 * padded:
+    count = len(passes[-1]) + 1 if passes else 1
+    n = lengths[i]
+    if not passes or (count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count)):
       passes.append([])
       real = 0
     passes[-1].append(i)
-    real += lengths[i]
+    real += n
   return passes
 
 
@@ -163,6 +163,22 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
       sampled_mask=column("sampled_mask"),
     )
   return args
+
+
+@contextlib.contextmanager
+def agree_on_loss(world):
+  """A custom graph can reject one row. All ranks must hear the error before any starts backward."""
+  try:
+    yield
+    error = None
+  except Exception as exc:
+    if world == 1:
+      raise
+    error = f"{type(exc).__name__}: {exc}"
+  if world > 1:
+    dist.all_gather_object(errors := [None] * world, error)
+    if message := next((e for e in errors if e), None):
+      raise ValueError(message)
 
 
 def target_logprobs(
@@ -401,43 +417,38 @@ class Model:
     if loss_fn == "stable_reinforce":
       data = align_stability(data, lengths, stability)
     lm = self.activate_run(run).train(not forward_only)
-    logprobs: list[np.ndarray] = [np.zeros(0, np.float32)] * len(data)
+    logprobs = {}
     total, custom_metrics, backward_started = 0.0, Counter(), False
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
-    mine = sorted(range(len(lengths)), key=lambda i: lengths[i])[rank::world]
-    passes = [[mine[j] for j in p] for p in batches([lengths[i] for i in mine], token_budget(lm))]
+    budget = token_budget(lm)
     if world > 1:
-      dist.all_gather_object(counts := [0] * world, len(passes))
-    steps = max(counts) if world > 1 else len(passes)
-
-    # on the gpu autocast runs the adapters' matmuls in bf16 anyway, so PEFT's upcast of each layer's input to the fp32 adapter only adds casts
+      dist.all_gather_object(budgets := [0] * world, budget)
+      budget = min(budgets)
     gpu = lm.device.type == "cuda"
-    # A short rank uses a single real token to participate in the remaining collectives.
-    # Its empty loss carries gradients through the same head with zero contribution.
-    fallback = max(range(len(lengths)), key=lengths.__getitem__) if len(passes) < steps else None
     try:
       with torch.set_grad_enabled(not forward_only), disable_input_dtype_casting(lm, active=gpu):
-        for step in range(steps):
-          batch = passes[step] if step < len(passes) else []
-          seq = [data[i] for i in batch] or [data[fallback]]
-          blens = [lengths[i] for i in batch] or [min(1, lengths[fallback])]
+        for group in batches(lengths, budget, world):
+          batch = group[rank::world]
+          # A rank without a datum participates with one token and zero loss.
+          seq = [data[i] for i in batch] or [data[group[-1]]]
+          blens = [lengths[i] for i in batch] or [min(1, lengths[group[-1]])]
           args = batch_tensors(seq, blens, lm.device, loss_fn)
           topk_ids = args.pop("topk_ids", None)
           with torch.autocast(lm.device.type, dtype=torch.bfloat16, enabled=gpu):
             lp = target_logprobs(lm, args.pop("ids"), args.pop("targets"), topk_ids)
           if topk_ids is not None:
             lp, args["train_head_logp"] = lp
-          if not batch:
-            loss = lp.flatten()[:0].sum()
-          elif loss_fn == "custom":
-            values = []
-            for row, i in enumerate(batch):
-              value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
-              values.append(value)
-              custom_metrics.update(metrics)
-            loss = sum(values[1:], values[0])
+          if loss_fn == "custom":
+            with agree_on_loss(world):
+              values = []
+              for row, i in enumerate(batch):
+                value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
+                values.append(value)
+                custom_metrics.update(metrics)
+              loss = sum(values) if values else lp.flatten()[:0].sum()
           else:
-            loss = LOSSES[loss_fn](lp, config=config, **args).sum()
+            loss = LOSSES[loss_fn](lp, config=config, **args)
+            loss = loss.sum() if batch else loss.flatten()[:0].sum()
           if not forward_only:
             backward_started = True
             self.runs[run].receipt = None
@@ -454,16 +465,18 @@ class Model:
         for p in self.runs[run].params.values() if self.lora and not forward_only else ():
           if p.grad is not None:  # FSDP doesn't manage adapters added after it wrapped the model
             dist.all_reduce(p.grad.div_(world))
-        dist.all_gather_object(gathered := [None] * world, (total, custom_metrics, [(i, logprobs[i]) for i in mine]))
-        total = sum(t for t, _, _ in gathered)
-        custom_metrics = Counter()
-        for _, cm, items in gathered:
-          custom_metrics.update(cm)
-          for i, lp_i in items:
-            logprobs[i] = lp_i
+        gathered = [None] * world if rank == 0 else None
+        dist.gather_object((total, custom_metrics, logprobs), gathered)
+        if rank:
+          return [], {}
+        total, custom_metrics, logprobs = 0.0, Counter(), {}
+        for loss_sum, metrics, values in gathered:
+          total += loss_sum
+          custom_metrics.update(metrics)
+          logprobs.update(values)
       metrics = {"loss:sum": total, "loss:mean": total / max(1, len(data))}
       metrics.update({k: v / max(1, len(data)) if k.endswith(":mean") else v for k, v in custom_metrics.items()})
-      return logprobs, metrics
+      return [logprobs[i] for i in range(len(data))], metrics
     except Exception:
       if backward_started:
         self.runs[run].needs_recovery = True

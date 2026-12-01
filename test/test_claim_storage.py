@@ -44,7 +44,7 @@ class TestClaimStorage(BusTest):
     req = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
     [grant] = [g for g in (await self.bus.take("n", "b", NodeStatus(1))).grants if g.work]
     # Fail the run update after the reply and billing writes have already succeeded.
-    self.bus.db.conn.execute(
+    self.bus.db.execute(
       """CREATE TEMP TRIGGER fail_run_write BEFORE UPDATE OF cmds ON training_runs
          BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"""
     )
@@ -52,7 +52,7 @@ class TestClaimStorage(BusTest):
       with self.assertRaisesRegex(sqlite3.IntegrityError, "injected write failure"):
         self.bus.finish("n", "b", grant.worker, req, OK, Charge(gpu_ms=5), revision=req)
     finally:
-      self.bus.db.conn.execute("DROP TRIGGER fail_run_write")
+      self.bus.db.execute("DROP TRIGGER fail_run_write")
 
     self.assertIsNone(await self.bus.wait_for_reply(req, 0))
     self.assertEqual([x["request_id"] for x in self.bus.queued_and_in_flight("r")["in_flight"]], [req])
