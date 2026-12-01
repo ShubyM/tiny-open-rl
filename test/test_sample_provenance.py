@@ -57,7 +57,7 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       "record_stability_info": True,
     }
     rid = ledger.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
-    cmd = ledger.inbox.work(ledger.inbox.ready({"sample"})["sample"][None])
+    cmd = ledger.inbox.work(next(ledger.inbox.ready_heads()))
     worker = Sampler("base", True, engine=AsyncMock())
     worker.running = AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]

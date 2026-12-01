@@ -1,9 +1,10 @@
 import unittest
+from collections import Counter
 from dataclasses import replace
 
 from tinyrl.control.inbox import Sample
 from tinyrl.control.ledger import Ledger, Node
-from tinyrl.control.scheduler import QUANTUM_MS, WorkerSlot, demand, projected_lag
+from tinyrl.control.scheduler import QUANTUM_MS, WorkerSlot, service_budget
 from tinyrl.types import MAX_SEQS, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
 
 
@@ -17,17 +18,17 @@ def inventory(test, *, accounts=None, specs=None, backlogs=None, nodes=None):
     db.create_run(Run(r, spec.base, int(spec.lora), role=spec.role, account=(accounts or {}).get(r, "")))
     for _ in range((backlogs or {}).get(r, 0)):
       db.submit_command(r, Op.SAMPLE if spec.role == Role.SAMPLER else Op.OPTIM_STEP, b"{}")
-  return db.state()
+  return db
 
 
-def project(state, claims):
+def project(ledger, claims):
+  state = ledger.state()
   slots = []
   for (wid, node, _), wave in claims.items():
-    spec = state.jobs[wave[0][0]].spec
+    spec = state.runs[wave[0][0]].spec
     calls = [Sample(run, "0-0", b"", 1, None, 0, block=block) for run, block in wave]
     slots.append(WorkerSlot(node, wid, spec, claims=calls))
-  capacity = sum(state.nodes.values())
-  return projected_lag(state, slots, capacity, demand(state, capacity))
+  return service_budget(ledger, state, slots).owed
 
 
 class TestFleetGrants(unittest.TestCase):
@@ -43,7 +44,8 @@ class TestFleetGrants(unittest.TestCase):
     both = project(state, wave | {("trainer", "west", "1"): [("b", (0,))]})
     self.assertEqual((both("a"), both("b")), (0, 0))
     self.assertEqual(project(state, {})("a"), 0)
-    self.assertEqual((state.service, state.lag, state.seen), ({}, {}, {}))
+    observed = state.state()
+    self.assertEqual((observed.service, observed.lag, observed.seen), ({}, {}, {}))
 
   def test_mixed_account_wave_projects_only_one_quantum_for_its_physical_slot(self):
     spec = WorkerSpec(Role.SAMPLER)
@@ -78,6 +80,42 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     [retried] = [g for g in replay.grants if g.work]
     [original] = [g for g in east.grants if g.work]
     self.assertEqual((retried.worker, retried.gpus, retried.work), (original.worker, original.gpus, original.work))
+
+  async def test_a_partly_full_engine_reprices_held_sequences_as_the_wave_grows(self):
+    for account in ("a", "b"):
+      self.ledger.create_run(Run(account, "base", 4, role=Role.SAMPLER, account=account))
+    for _ in range(MAX_SEQS // 4):
+      self.ledger.submit_command("a", Op.SAMPLE, {})
+    [initial] = (await self.ledger.take("node", "boot", NodeStatus(1))).grants
+    for account in ("a", "b"):
+      for _ in range(MAX_SEQS):
+        self.ledger.submit_command(account, Op.SAMPLE, {})
+    holding = {cmd.request_id: cmd.attempt for cmd in initial.work}
+    busy = LocalWorker(spec=initial.spec, current=initial.gpus, holding=holding)
+    [refill] = (await self.ledger.take("node", "boot", NodeStatus(1, workers={initial.worker: busy}))).grants
+    self.assertEqual(refill.worker, initial.worker)
+    self.assertEqual(
+      Counter(cmd.run for cmd in (*initial.work, *refill.work)), {"a": MAX_SEQS // 2, "b": MAX_SEQS // 2}
+    )
+
+  async def test_one_engine_shares_measured_service_by_weight_even_when_sample_costs_differ(self):
+    from tinyrl.types import Charge, Completion, Reply
+
+    for account, weight in (("a", 2), ("b", 1)):
+      self.ledger.create_run(Run(account, "base", 4, role=Role.SAMPLER, account=account))
+      self.ledger.sql("INSERT INTO accounts(id,weight) VALUES(?,?)", (account, weight))
+      for _ in range(MAX_SEQS):
+        self.ledger.submit_command(account, Op.SAMPLE, {})
+    for _ in range(20):
+      [grant] = (await self.ledger.take("node", "boot", NodeStatus(1))).grants
+      self.assertEqual(len(grant.work), MAX_SEQS)
+      for cmd in grant.work:
+        cost = 24 if cmd.run == "a" else 8
+        receipt = Completion(Reply(True, "json", b"{}"), Charge(gpu_ms=cost))
+        self.assertTrue(self.ledger.settle(cmd.request_id, (grant.worker, "node", "boot"), receipt))
+        self.ledger.submit_command(cmd.run, Op.SAMPLE, {})
+    service = self.ledger.service
+    self.assertAlmostEqual(service["a"] / sum(service.values()), 2 / 3, delta=0.025)
 
   async def test_cold_start_while_peers_are_idle_does_not_delay_the_next_burst(self):
     from tinyrl.types import Charge, Reply

@@ -53,6 +53,15 @@ class Inbox:
       FROM training_runs r CROSS JOIN pending p ON p.run=r.id AND p.seq=(SELECT min(seq) FROM commands WHERE run_id=r.id)
       LEFT JOIN checkpoints ck ON p.op='load_weights' AND ck.uri=p.uri WHERE r.status!='deleted'""")
 
+    # Seek the first key of each trainer FIFO in (run_id,seq). A million commands in
+    # one queue cost a single seek, and trainers with empty queues cost nothing.
+    self.sql("""CREATE TEMP VIEW ready_trainers AS
+      WITH RECURSIVE queues(id) AS (
+        SELECT min(run_id) FROM commands UNION ALL
+        SELECT (SELECT min(run_id) FROM commands WHERE run_id>queues.id) FROM queues WHERE id IS NOT NULL
+      )
+      SELECT h.* FROM queues CROSS JOIN training_heads h ON h.run=queues.id WHERE h.owner_wid IS NULL""")
+
   def get(self, req):
     if s := self.sessions.get(req.partition("/")[0]):
       return s.calls.get(req)
@@ -66,18 +75,13 @@ class Inbox:
   def head(self, run):
     return self.db.one("SELECT * FROM training_heads WHERE run=?", (run,))
 
-  def ready(self, jobs):
-    heads = {
-      c.run: {None: c} for c in self.sql("SELECT * FROM training_heads WHERE owner_wid IS NULL") if c.run in jobs
-    }
-    for r, session in self.sessions.items():
-      if r in jobs:
-        streams = {
-          v: head for v, q in session.streams.items() if (head := next((c for c in q.values() if not c.owner), None))
-        }
-        if streams:
-          heads[r] = streams
-    return heads
+  def ready_heads(self):
+    """One unclaimed head per trainer FIFO or sampler weight version."""
+    yield from self.sql("SELECT * FROM ready_trainers")
+    for session in self.sessions.values():
+      for stream in session.streams.values():
+        if head := next((c for c in stream.values() if not c.owner), None):
+          yield head
 
   def queued(self, head):
     return (c for c in self.sessions[head.run].streams[head.version].values() if not c.owner)

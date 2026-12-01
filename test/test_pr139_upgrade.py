@@ -72,7 +72,7 @@ class TestPR139Migration(unittest.TestCase):
     claimed, queued, done = (f"r/2700000000000-{i}" for i in (1, 2, 3))
     self.assertEqual([bus.seen_request("r", i) for i in (6, 7, 8)], [claimed, queued, done])
     self.assertEqual(asyncio.run(bus.wait_for_reply(done, 0)), Reply(True, "opaque/binary", b"\x00\x81\x05"))
-    self.assertEqual(list(bus.inbox.ready({"r"}).get("r", {})), [])
+    self.assertEqual(list(head for head in bus.inbox.ready_heads() if head.run == "r"), [])
     held = bus.inbox.get(claimed)
     self.assertEqual(
       (held.owner, held.block, held.claimed_at, held.snapshot, held.version),
@@ -94,7 +94,7 @@ class TestPR139Migration(unittest.TestCase):
     self.assertEqual(bus.submit_command("r", Op.OPTIM_STEP, b"{}"), "r/2700000000000-4")
     bus.expire_node("node", "boot")
     self.assertFalse(asyncio.run(bus.wait_for_reply(claimed, 0)).ok)
-    self.assertEqual(bus.inbox.ready({"r"})["r"][None].id, queued)
+    self.assertEqual(next(head for head in bus.inbox.ready_heads() if head.run == "r").id, queued)
 
   def test_failed_conversion_rolls_back_renames_copies_and_version(self):
     with closing(sqlite3.connect(self.path)) as conn:

@@ -25,7 +25,7 @@ class TestDirectScheduler(unittest.IsolatedAsyncioTestCase):
       if not ledger.nodes[node].status.gpus or any(ledger.inbox.owned()):
         return NodePlan()
       call = min(
-        (head for heads in ledger.inbox.ready(ledger.state().jobs).values() for head in heads.values()),
+        ledger.inbox.ready_heads(),
         key=lambda c: entry_sort_key(c.entry_id),
         default=None,
       )

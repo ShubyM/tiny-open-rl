@@ -136,6 +136,8 @@ class TestAPI(BusTest):
 
     save = {"model_id": run_id, "sampling_session_seq_id": 0}
     sampler = (await self.result(await self.post("save_weights_for_sampler", json=save))).json()
+    sampler_info = (await self.post("weights_info", json={"tinker_path": sampler["path"]})).json()
+    self.assertEqual(sampler_info, info)
     self.assertEqual(sampler["path"], f"tinker://{run_id}/sampler_weights/step-0")
     with open(f"{self.store.local_folder(self.bus.checkpoint_version(sampler['path']))[0]}/adapter_config.json") as f:
       self.assertEqual(json.load(f)["r"], 4)

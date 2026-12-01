@@ -370,9 +370,9 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
   @api.get("/metrics")
   async def metrics():
     nodes, state, lines = ledger.node_status(), scheduler.State(ledger, planning=True), []
-    for run in state.jobs:
+    for run, item in state.runs.items():
       if ps := state.procs_of(run):
-        info = state.records[run].counters
+        info = item.row.counters
         for k in COUNTERS:
           lbl, v = (f"{k[:-3]}_seconds", info[k] / 1000) if k.endswith("_ms") else (k, info[k])
           lines.append(f'tinyrl_{lbl}_total{{worker="{ps[0]}",run="{run}"}} {v}')

@@ -26,7 +26,7 @@ from tinyrl import wire
 from tinyrl.helpers import getenv
 from tinyrl.storage import models
 from tinyrl.storage.store import Store, nbytes, read_checkpoint
-from tinyrl.types import Residency, Run
+from tinyrl.types import LORA_TARGETS, Residency, Run
 from tinyrl.workers.losses import LOSSES, custom_objective
 
 LigerFusedLinearCrossEntropyLoss = apply_liger = None
@@ -274,13 +274,10 @@ def adapter_name(run: str) -> str:
 
 
 def lora_targets(lm: PreTrainedModel, config: dict) -> list[str]:
-  targets = ["q_proj", "k_proj", "v_proj", "o_proj"] if config.get("train_attn", True) else []
-  targets += ["gate_proj", "up_proj", "down_proj"] if config.get("train_mlp", True) else []
-
-  # vLLM can't load an adapter on an output head that is tied to the embeddings
-  tied = getattr(lm.config.get_text_config(), "tie_word_embeddings", False)
-  if config.get("train_unembed", True) and not tied:
-    targets.append("lm_head")
+  targets = {name for flag, names in LORA_TARGETS.items() if config.get(flag, True) for name in names}
+  # vLLM can't load an adapter on an output head that is tied to the embeddings.
+  if getattr(lm.config.get_text_config(), "tie_word_embeddings", False):
+    targets.discard("lm_head")
   mods = ((n, getattr(m, "base_layer", m)) for n, m in lm.named_modules())
   return [n for n, m in mods if n.rsplit(".", 1)[-1] in targets and isinstance(m, torch.nn.Linear)]
 
@@ -521,14 +518,21 @@ class Model:
       prefix + name: value if isinstance(value, DTensor) else value.detach()
       for name, value in state.named_tensors(weights_only=sampler)
     }
+    info = {"base": self.base, "rank": adapter.r if adapter else 0, "optimizer": not sampler}
+    targets = {name.rsplit(".", 1)[-1] for name in adapter.target_modules} if adapter else set()
+    if adapter:
+      info["flags"] = {flag: bool(targets & modules) for flag, modules in LORA_TARGETS.items()}
     if sampler:
       config = {k: sorted(v) if isinstance(v, set) else v for k, v in (adapter or lm.config).to_dict().items()}
-      info = {"lora": self.lora, "untouched": not self.lora and not state.updated, "config": config}
-      info["export_dtype"] = str(self.dtype).removeprefix("torch.")
+      info.update(
+        lora=self.lora,
+        config=config,
+        untouched=not self.lora and not state.updated,
+        export_dtype=str(self.dtype).removeprefix("torch."),
+      )
     else:
-      targets = sorted({n.rsplit(".", 1)[-1] for n in adapter.target_modules}) if adapter else []
-      info = {"rank": adapter.r if adapter else 0, "targets": targets, "needs_recovery": state.needs_recovery}
-    return tensors, {"base": self.base, "optimizer": not sampler, **info}
+      info.update(targets=sorted(targets), needs_recovery=state.needs_recovery)
+    return tensors, info
 
   def write_checkpoint(self, run, folder, sampler):
     """The ranks share the node's checkpoint directory. Each writes its own interval of the portable file."""

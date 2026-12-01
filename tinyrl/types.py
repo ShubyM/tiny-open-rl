@@ -58,6 +58,13 @@ class WorkerSpec:
     return self.role == Role.SAMPLER and not self.exclusive
 
 
+LORA_TARGETS = {
+  "train_attn": {"q_proj", "k_proj", "v_proj", "o_proj"},
+  "train_mlp": {"gate_proj", "up_proj", "down_proj"},
+  "train_unembed": {"lm_head"},
+}
+
+
 @dataclass(frozen=True)
 class Run:
   id: str
@@ -71,6 +78,10 @@ class Run:
   train_run: str | None = None
   gpus: int = 1
   account: str = ""
+
+  def billing_account(self, lookup):
+    owner = (lookup(self.train_run) or self) if self.train_run and not self.account else self
+    return owner.account or owner.session or owner.id
 
   @cached_property
   def spec(self) -> WorkerSpec:
@@ -139,18 +150,6 @@ class Checkpoint:
   def sampling_model(self, base, lora):
     """The physical worker configuration named by this version. Older checkpoints can omit either field."""
     return self.meta.get("base") or base, self.meta.get("lora", bool(int(self.meta.get("rank", lora) or 0)))
-
-  @staticmethod
-  def model_info(meta: dict) -> dict:
-    info = {k: meta[k] for k in ("base", "rank", "lora") if k in meta}
-    if info.get("rank"):
-      targets = meta.get("targets", ())
-      info["flags"] = {
-        "train_unembed": "lm_head" in targets,
-        "train_mlp": "gate_proj" in targets,
-        "train_attn": "q_proj" in targets,
-      }
-    return info
 
 
 @dataclass(frozen=True)

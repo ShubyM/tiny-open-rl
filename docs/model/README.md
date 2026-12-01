@@ -8,7 +8,7 @@ These specifications model and exhaustively verify the `tinyrl` control plane ac
 | --- | --- | --- |
 | `PagedFleet.tla` | Ground truth: `on` (node GPU table), `run` (`owner`, `status`, `snap`), `nodes[node].until` + `fenced`. Pure hints: `procs`, `home`. | `db.py`, `samples.py`, `controller.py`, `node.py` |
 | `ConvPaged.tla` | Finite termination rank proving deadlock-free convergence to any well-formed `(procs, home)` once crashes/plan edits stop. | `pager.py`, `NodeDaemon.serve_socket`, `WorkerHandle` |
-| `Lag.tla` | EEVDF `lag` updated from monotone `service - seen` deltas (`gpu_ms`) with minimum-quantum switch amortization `c / eps`. | `control/fairness.py` (`waterfill`, `update_lag`), `control/scheduler.py` (`Match.bids`, `Match.lease`), `node.py` (`WorkerHandle.ensure_gpu`) |
+| `Lag.tla` | The model tracks account credit from newly billed GPU milliseconds and amortizes the cost of switching workers. | `control/fairness.py` computes physical entitlements in `entitlements` and advances credit in `Budget.charge` and `Budget.owed`. In `control/scheduler.py`, `Allocator.turns` orders requests by credit and `Allocator.lease` protects an active GPU turn. |
 
 ## Verified Properties and Rule Necessity
 

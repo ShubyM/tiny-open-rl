@@ -23,16 +23,16 @@ RECOVERY = "test.test_trainer.TestTrainer.test_parked_gradients_and_the_recovery
 
 # (source, function, original expression, faulty replacement, tests that should detect it)
 CASES = [
-  (FAIRNESS, "rank_runs", "-ready_lag(cmd.run)", "ready_lag(cmd.run)", ORDER),
+  (FAIRNESS, "owed", " - committed", " + committed", ORDER),
   (
     FAIRNESS,
     "admit_samples",
-    "slots -= 1",
-    "slots = 0",
+    "len(admitted) >= slots",
+    "len(admitted) >= 1",
     ORDER + ".test_sampler_wave_obeys_account_and_version_limits_and_rotates_within_them",
   ),
   (FAIRNESS, "rank_runs", "entry_sort_key(cmd.entry_id)", "cmd.entry_id", ORDER),
-  (SCHEDULER, "ready_lag", "self.service.get(account, 0.0)", "self.seen.get(account, 0.0)", ORDER),
+  (SCHEDULER, "service_budget", "ms - state.seen.get(a, 0)", "ms - state.service.get(a, 0)", ORDER),
   (ACCOUNTING, "_change_active", "1_000_000 * self.active", "1_000_000", BILLING),
   (ACCOUNTING, "_change_active", "* self.gpus", "* 1", BILLING),
   (LEDGER, "settle", "if gpu:", "if gpu and reply.ok:", BILLING),

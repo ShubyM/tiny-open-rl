@@ -3,6 +3,7 @@ import json
 import tempfile
 import time
 import unittest
+from collections import Counter
 from unittest import mock
 
 import torch
@@ -13,7 +14,7 @@ from test.test_api import proto_body
 from test.test_grants import inventory
 from test.test_sampler import JOB
 from test.test_trainer import LORA, counting
-from tinyrl.control.fairness import admit_samples, rank_runs, update_lag, waterfill
+from tinyrl.control.fairness import Budget, admit_samples, divide, entitlements, rank_runs
 from tinyrl.control.scheduler import QUANTUM_MS
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
@@ -25,9 +26,8 @@ class TestLocalQuantum(unittest.TestCase):
   def test_ready_runs_share_service_even_when_commands_have_different_costs(self):
     heads = [Cmd(run, "1-0", Op.FORWARD_BACKWARD, b"") for run in ("slow", "fast")]
     service = {"slow": 0.0, "fast": 0.0}
-    state = inventory(self, accounts={r: r for r in ("slow", "fast")})
     for _ in range(11):
-      run = rank_runs(heads, state.ready_lag, service)[0]
+      run = rank_runs(heads, service.__getitem__)[0].run
       service[run] += 10 if run == "slow" else 1
     self.assertEqual(service, {"slow": 10.0, "fast": 10.0})
 
@@ -37,30 +37,28 @@ class TestLocalQuantum(unittest.TestCase):
       Cmd("same_ms_later", "9-10", Op.OPTIM_STEP, b""),
       Cmd("first", "9-2", Op.OPTIM_STEP, b""),
     ]
-    state = inventory(self, accounts={cmd.run: "alice" for cmd in heads})
-    self.assertEqual(rank_runs(heads, state.ready_lag, {}), ["first", "same_ms_later", "later"])
-    # Sub-microsecond float drift from split waves must not outrank run service or arrival order.
-    tiny_drift = {"later": 1e-12, "same_ms_later": 0.0, "first": 0.0}
-    self.assertEqual(rank_runs(heads, tiny_drift.__getitem__, {})[0], "first")
+    self.assertEqual([c.run for c in rank_runs(heads, lambda _: 0)], ["first", "same_ms_later", "later"])
 
   def test_account_lag_precedes_run_service_and_arrival(self):
-    state = inventory(self, accounts={"current": "alice", "save": "alice", "waiting": "bob"})
-    state.lag = {"alice": 10, "bob": 5}
-    state.seen = {"alice": 100}
-    state.service = {"alice": 110}
-    heads = [
-      Cmd("current", "1-0", Op.OPTIM_STEP, b""),
-      Cmd("save", "2-0", Op.SAVE_WEIGHTS_FOR_SAMPLER, b""),
-      Cmd("waiting", "3-0", Op.OPTIM_STEP, b""),
-    ]
-    self.assertEqual(rank_runs(heads, state.ready_lag, {"waiting": 1000})[0], "waiting")
+    from tinyrl.control.scheduler import Allocator
+
+    ledger = inventory(self, nodes={"node": 1}, accounts={"current": "alice", "save": "alice", "waiting": "bob"})
+    for run in ("current", "save", "waiting"):
+      ledger.submit_command(run, Op.OPTIM_STEP, {})
+    ledger.sql("UPDATE training_runs SET fair_ms=1000 WHERE id='waiting'")
+    ledger.sql("INSERT INTO accounts(id,service,seen,lag) VALUES('alice',110,100,10),('bob',0,0,5)")
+    allocator = Allocator(ledger, "node")
+    self.assertEqual(next(allocator.turns(Counter())), "waiting")
+    self.assertEqual(ledger.state().lag, {"alice": 5, "bob": 10})
+    # Drift smaller than the scheduler's precision still breaks ties by run service and numeric arrival.
+    ledger.sql("UPDATE accounts SET lag=CASE WHEN id='bob' THEN 1e-12 ELSE 0 END")
+    self.assertEqual(next(Allocator(ledger, "node").turns(Counter())), "current")
 
   def test_continuous_sampler_saves_share_a_trainer_with_training_work(self):
-    state = inventory(self, accounts={r: "alice" for r in ("saving", "training")})
     heads = [Cmd("saving", "1-0", Op.SAVE_WEIGHTS_FOR_SAMPLER, b""), Cmd("training", "2-0", Op.OPTIM_STEP, b"")]
     service = {"saving": 0, "training": 0}
     for _ in range(12):
-      run = rank_runs(heads, state.ready_lag, service)[0]
+      run = rank_runs(heads, service.__getitem__)[0].run
       service[run] += 3 if run == "saving" else 1
     self.assertEqual(service, {"saving": 9, "training": 9})
 
@@ -75,71 +73,82 @@ class TestLocalQuantum(unittest.TestCase):
     rows = {r: [Sample(r, cmd.entry_id, cmd.body, cmd.cost, versions[r], 0) for cmd in q] for r, q in queues.items()}
     heads = [q[0] for q in rows.values()]
 
-    def admit(n, active=()):
+    def admit(n, credit=None):
       with mock.patch("tinyrl.types.MAX_SEQS", n), mock.patch("tinyrl.types.MAX_LORAS", 1):
         items = admit_samples(
           heads,
           lambda h: rows[h.run],
           lambda r: r[0],
+          Budget({"a": 1, "b": 1}, credit or {}),
           lambda _: 0,
-          {},
           WorkerSpec(Role.SAMPLER, lora=True),
           [],
-          active,
+          n,
         )
       return [c.run for c in items]
 
-    self.assertEqual(admit(4), ["a1", "a2", "b1", "b1"])
-    self.assertEqual(admit(3, rows["a1"][:2]), ["a1", "b1", "b1"])
+    self.assertEqual(admit(4), ["a1", "b1", "a2", "b1"])
+    self.assertEqual(admit(3, {"a": -2}), ["b1", "b1", "a1"])
+
+
+def plain_fleet(capacity, demand, weights=None):
+  return divide(demand, [(capacity, Counter())], weights or {})
 
 
 class TestMultiNodeFairness(unittest.TestCase):
   def test_waterfill_equal_capped_and_weighted(self):
-    self.assertEqual(waterfill(2, {"a": 1, "b": 1, "c": 1}), {"a": 2 / 3, "b": 2 / 3, "c": 2 / 3})
-    self.assertEqual(waterfill(4, {"a": 1, "b": 4, "c": 4}), {"a": 1.0, "b": 1.5, "c": 1.5})
-    self.assertEqual(waterfill(4, {"a": 4, "b": 4}, {"a": 3.0, "b": 1.0}), {"a": 3.0, "b": 1.0})
-    self.assertEqual(waterfill(8, {"a": 1, "b": 2}), {"a": 1.0, "b": 2.0})
+    self.assertEqual(plain_fleet(2, {"a": 1, "b": 1, "c": 1}), {"a": 2 / 3, "b": 2 / 3, "c": 2 / 3})
+    self.assertEqual(plain_fleet(4, {"a": 1, "b": 4, "c": 4}), {"a": 1.0, "b": 1.5, "c": 1.5})
+    self.assertEqual(plain_fleet(4, {"a": 4, "b": 4}, {"a": 3.0, "b": 1.0}), {"a": 3.0, "b": 1.0})
+    self.assertEqual(plain_fleet(8, {"a": 1, "b": 2}), {"a": 1.0, "b": 2.0})
 
   def test_capped_accounts_leave_their_unused_capacity_to_the_weighted_tail(self):
     # Once the heavy account reaches its cap, even a tiny remaining weight must still receive the rest.
-    self.assertEqual(waterfill(3, {"heavy": 1, "small": 6}, {"heavy": 1e20, "small": 1}), {"heavy": 1, "small": 2})
+    self.assertEqual(plain_fleet(3, {"heavy": 1, "small": 6}, {"heavy": 1e20, "small": 1}), {"heavy": 1, "small": 2})
     demand = {str(n): 1 + n % 131 for n in range(1200)}
     weight = {a: 1 + int(a) % 17 for a in demand}
     capacity = sum(demand.values()) / 3
-    rates = waterfill(capacity, demand, weight)
+    rates = plain_fleet(capacity, demand, weight)
     self.assertAlmostEqual(sum(rates.values()), capacity)
     unit = max(rates[a] / weight[a] for a in rates)
     for a in demand:
       self.assertAlmostEqual(rates[a], min(demand[a], weight[a] * unit))
 
+  def test_small_jobs_can_satisfy_an_accounts_share_without_using_the_only_wide_block(self):
+    demand = {2: {"mixed": 2, "wide": 2}, 1: {"mixed": 2}}
+    self.assertEqual(entitlements(demand, (2, 1, 1), {}), {"mixed": 2, "wide": 2})
+    self.assertEqual(entitlements({2: {"wide": 10}}, (3, 3), {}), {"wide": 4})
+
+  def test_a_mixed_account_can_fill_its_small_jobs_after_the_gang_pool_is_full(self):
+    nodes = (4, 3, 2, 1)
+    demand = {3: {"a": 6, "b": 12, "c": 12}, 1: {"c": 3}}
+    weights = {"a": 9, "b": 2, "c": 3}
+    rates = entitlements(demand, nodes, weights)
+    self.assertEqual(rates["c"], 3)
+    self.assertAlmostEqual(rates["a"] + rates["b"], 6)
+    self.assertAlmostEqual(rates["a"] / rates["b"], 9 / 2)
+
   def test_update_lag_conserves_service_blocks_flicker_and_handles_async_deltas(self):
-    lag, seen = update_lag({}, {}, {"a": 300.0, "b": 0.0}, 1.0, {"a": 1.0, "b": 1.0})
-    self.assertAlmostEqual(lag["a"], -150.0)
-    self.assertAlmostEqual(lag["b"], 150.0)
+    equal = {"a": 1, "b": 1}
 
-    lag, seen = update_lag({}, {}, {"a": 200.0, "b": 0.0}, 1.0, {"b": 1.0})
-    self.assertAlmostEqual(lag["a"], -100.0)
-    self.assertAlmostEqual(lag["b"], 100.0)
+    def settle(opening, used, rates):
+      budget = Budget(rates, opening)
+      budget.charge(used, {})
+      return budget.credit
 
+    self.assertEqual(settle({}, {"a": 300}, equal), {"a": -150, "b": 150})
+    start = settle({}, {"a": 200}, equal)
+    self.assertEqual(start, {"a": -100, "b": 100})
     for _ in range(5):
-      lag, seen = update_lag(lag, seen, {"a": 200.0, "b": 0.0}, 1.0, {"a": 1.0, "b": 1.0})
-      lag, seen = update_lag(lag, seen, {"a": 200.0, "b": 0.0}, 1.0, {"b": 1.0})
-    self.assertAlmostEqual(lag["a"], -100.0)
-
-    lag2, _ = update_lag(lag, seen, {"a": 200.0, "b": 0.0}, 1.0, {})
-    self.assertNotIn("b", lag2)
-    lag, seen = update_lag(lag, seen, {"a": 200.0, "b": 200.0}, 1.0, {"b": 1.0})
-    self.assertNotIn("a", lag)
-
-    lag, seen = update_lag({}, {}, {"a": 100.0, "b": 0.0}, 1.0, {"a": 1.0, "b": 1.0})
-    lag, seen = update_lag(lag, seen, {"a": 250.0, "b": 50.0}, 1.0, {"a": 1.0, "b": 1.0})
-    self.assertAlmostEqual(lag["a"], -100.0)
-    self.assertAlmostEqual(lag["b"], 100.0)
-    # `finish_cmd` deletes `b`'s last queued entry (`demand["b"] == 0`) in the same tx that increments `service["b"]`:
-    # positive catch-up lag is conserved while `deltas["b"] > 0`, and clears only once `b` is truly idle (`deltas == 0`).
-    lag, seen = update_lag(lag, seen, {"a": 250.0, "b": 80.0}, 1.0, {"a": 1.0})
-    self.assertAlmostEqual(lag["a"], -85.0)
-    self.assertAlmostEqual(lag["b"], 85.0)
+      start = settle(start, {}, equal)
+      start = settle(start, {}, {"b": 1})
+    self.assertEqual(start["a"], -100)
+    self.assertNotIn("b", settle(start, {}, {}))
+    self.assertNotIn("a", settle(start, {"b": 200}, {"b": 1}))
+    start = settle({}, {"a": 100}, equal)
+    start = settle(start, {"a": 150, "b": 50}, equal)
+    self.assertEqual(start, {"a": -100, "b": 100})
+    self.assertEqual(settle(start, {"b": 30}, equal), {"a": -85, "b": 85})
 
 
 class TestMultiNodeExecution(BusTest):

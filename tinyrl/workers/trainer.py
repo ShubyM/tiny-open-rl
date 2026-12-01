@@ -60,7 +60,7 @@ class Trainer:
   def save(self, run: str, uri: str, sampler: bool = False, ttl_seconds=None, owned=False, version=None) -> Checkpoint:
     ver, size, meta = self.checkpoint(run, version, sampler)
     now = time.time()
-    info = Checkpoint.model_info(meta)
+    info = {key: meta[key] for key in ("base", "rank", "lora", "flags") if key in meta}
     return Checkpoint(uri, ver, size, now, now + ttl_seconds if ttl_seconds else None, bool(owned), info)
 
   def load_run(self, run: Run | str, version: str | None, optimizer: bool, gradients: bool) -> None:

@@ -131,7 +131,7 @@ class TestLedger(BusTest):
     self.assertEqual(list(self.bus.sql("SELECT id FROM commands WHERE run_id=?", (run,))), [])
     self.assertIsNone(self.bus.get_run(run).get("snapshot"))
     self.assertIsNone(self.bus.get_run(run).get("owner"))
-    self.assertNotIn(run, self.bus.state().jobs)
+    self.assertNotIn(run, self.bus.state().runs)
     self.assertIsNone(self.bus.get_checkpoint(owned))
     self.assertIsNotNone(self.bus.get_checkpoint(saved))
 

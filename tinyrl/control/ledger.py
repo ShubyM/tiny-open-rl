@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 
 import msgspec
@@ -17,11 +17,11 @@ from tinyrl import types
 from tinyrl.control import samples, scheduler
 from tinyrl.control.catalog import KINDS
 from tinyrl.control.db import COUNTERS, DB
-from tinyrl.control.fairness import update_lag
 from tinyrl.control.inbox import PAYLOAD, Inbox, Sample
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import (
+  LORA_TARGETS,
   Checkpoint,
   Completion,
   Ev,
@@ -393,32 +393,27 @@ class Ledger:
     self.notify()
 
   def account(self, rid):
-    run = self.model(rid)
-    if not run.account and run.train_run:
-      run = self.model(run.train_run) or run
-    return run.account or run.session or run.id
+    return self.model(rid).billing_account(self.model)
 
   @property
   def service(self):
     return dict(self.sql("SELECT id,service FROM accounts"))
 
-  def run_priorities(self, state):
-    ready = {r: (state.account(r), u.spec) for r, u in state.jobs.items() if state.backlog[r]}
-    floor = {}
-    for r, k in ready.items():
-      if (v := state.records[r].fair_ms) is not None:
-        floor[k] = min(floor.get(k, v), v)
-    result = {}
-    for r, k in ready.items():
-      row = state.records[r]
-      if (v := row.fair_ms) is None:
-        v = floor.get(k, 0.0)
-        if row.sample:
-          row.fair_ms = v
-        else:
-          self.sql("UPDATE training_runs SET fair_ms=? WHERE id=? AND fair_ms IS NULL", (v, r))
-      result[r] = v
-    return result
+  def start_demand(self, runs):
+    """A newly backlogged run starts at its least-served peer's clock."""
+    cohorts = defaultdict(list)
+    for run in runs:
+      if run.depth:
+        cohorts[run.account, run.spec].append(run)
+    for peers in cohorts.values():
+      floor = min((run.fair_ms for run in peers if run.fair_ms is not None), default=0)
+      for run in peers:
+        if run.fair_ms is None:
+          run.fair_ms = floor
+          if run.row.sample:
+            run.row.fair_ms = floor
+          else:
+            self.sql("UPDATE training_runs SET fair_ms=? WHERE id=? AND fair_ms IS NULL", (floor, run.model.id))
 
   def rejection(self, c):
     if c.op == Op.LOAD_WEIGHTS:
@@ -435,9 +430,7 @@ class Ledger:
 
   def _reject_heads(self):
     with self.db:
-      candidates = self.sql(
-        "SELECT * FROM training_heads WHERE owner_wid IS NULL AND (run_status='lost' OR op='load_weights')"
-      ).fetchall()
+      candidates = self.sql("SELECT * FROM ready_trainers WHERE run_status='lost' OR op='load_weights'").fetchall()
       for c in candidates:
         while c and not c.owner and (reply := self.rejection(c)):
           self.settle(c.id, None, Completion(reply))
@@ -606,7 +599,7 @@ class Ledger:
     run = Run(str(uuid.UUID(uid)), request["base_model"], rank, lora=lora)
     meta = {
       "optimizer": False,
-      "flags": {k: bool(lora.get(k, True)) for k in ("train_unembed", "train_mlp", "train_attn")},
+      "flags": {k: bool(lora.get(k, True)) for k in LORA_TARGETS},
     }
     if project := request.get("destination_project_id"):
       meta["project_id"] = project
@@ -812,15 +805,6 @@ class Ledger:
   def reconcile(self):
     self._reject_heads()
     self.plan_due = time.monotonic() + TICK_MS / 1000
-    with self.db:
-      state = scheduler.State(self, planning=True)
-      cap = sum(state.nodes.values())
-      lag, seen = update_lag(state.lag, state.seen, state.service, cap, scheduler.demand(state, cap), state.weights)
-      if (lag, seen) != (state.lag, state.seen):
-        self.db.many(
-          "INSERT INTO accounts(id,lag,seen) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET lag=excluded.lag,seen=excluded.seen",
-          ((a, lag.get(a, 0), seen.get(a, 0)) for a in lag.keys() | seen.keys() | state.lag.keys()),
-        )
     return []
 
   def maintain(self):
@@ -829,6 +813,10 @@ class Ledger:
     for (sid,) in list(self.sql("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,))):
       self.end_session(sid)
     with self.db:
+      if self.one(
+        "SELECT 1 FROM accounts WHERE (lag!=0 OR service!=seen OR weight!=1) AND (service!=seen OR lag>0) LIMIT 1"
+      ):
+        scheduler.service_budget(self, scheduler.State(self, planning=True), ())
       self.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
       if mono >= self.gc_due:
         self.gc_due = mono + GC_S

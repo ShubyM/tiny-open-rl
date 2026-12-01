@@ -145,6 +145,7 @@ class DB(sqlite3.Connection):
       self.sql(
         "CREATE INDEX IF NOT EXISTS unsettled_accounts ON accounts(id) WHERE lag!=0 OR service!=seen OR weight!=1"
       )
+      self.sql("CREATE INDEX IF NOT EXISTS resident_trainers ON training_runs(id) WHERE owner_wid IS NOT NULL")
       self.sql("CREATE INDEX IF NOT EXISTS active_commands ON commands(claimed_at,seq) WHERE owner_wid IS NOT NULL")
       self.sql("""CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
         (SELECT count(*) FROM commands c WHERE c.run_id=r.id) AS depth FROM training_runs r""")

@@ -132,6 +132,12 @@ class TestFleetService(unittest.IsolatedAsyncioTestCase):
         elif weights or len(set(accounts)) == 2:
           self.assertEqual(moves, 0)
 
+  async def test_weighted_gangs_share_the_only_capable_host(self):
+    service, moves, util = await exercise(list("aabcc"), {"a": 9}, (2, 1, 1), (2, 2, 2, 1, 1), 160)
+    wide = service["a"] + service["b"]
+    self.assertEqual((wide, service["c"], moves, util), (160_000, 160_000, 0, 1))
+    self.assertAlmostEqual(service["b"] / wide, 0.1, delta=0.025)
+
   async def test_a_skewed_live_layout_rehomes_only_what_is_needed(self):
     with patch("tinyrl.control.scheduler.REBALANCE_MS", 5000):
       service, moves, util = await exercise(list("abcd"), {}, owners=(0, 0, 0, 1))

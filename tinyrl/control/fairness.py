@@ -2,90 +2,139 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict, deque
+from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
-from itertools import accumulate
 
 from tinyrl import types
-from tinyrl.types import Cmd, entry_sort_key
+from tinyrl.types import entry_sort_key
 
 
-def waterfill(capacity: float, demand: dict[str, float], weights: dict[str, float] | None = None) -> dict[str, float]:
-  """Weighted progressive max-min fair rates `r*[a] <= demand[a]` summing to `min(capacity, sum(demand))`."""
-  weights = weights or {}
-  active = [(a, float(d), max(1e-9, float(weights.get(a, 1)))) for a, d in demand.items() if d > 0]
-  active.sort(key=lambda t: t[1] / t[2])
-  remaining_weights = list(accumulate(w for _, _, w in reversed(active)))
-  rate = 0.0
-  for (_, cap, weight), remaining in zip(active, reversed(remaining_weights)):
-    rate = capacity / remaining
-    if rate * weight <= cap:
-      break
-    capacity -= cap
-  return {a: min(cap, rate * weight) for a, cap, weight in active}
+def saturation_level(caps, smaller, capacity, weights):
+  """Find the weighted service level at which a GPU pool fills."""
+  spans = [(weights[a], smaller[a], cap) for a, cap in caps.items() if cap > smaller[a]]
+
+  def required(level):
+    return sum(max(0, min(level * weight, cap) - local) for weight, local, cap in spans)
+
+  # An account starts using the scarce pool after its smaller jobs saturate and stops at its total demand.
+  # Between those endpoints the number of GPUs required grows linearly.
+  levels = sorted({x / weight for weight, local, cap in spans for x in (local, cap)})
+  above = bisect_right(levels, capacity, key=required)
+  low, high = levels[above - 1] if above else 0, levels[above]
+  return low + (high - low) * (capacity - required(low)) / (required(high) - required(low))
 
 
-def update_lag(lag: dict, seen: dict, service: dict, cap: float, demand: dict, weights: dict | None = None):
-  """Add each account's share of newly billed GPU-ms and subtract the GPU-ms it actually received."""
-  lag = dict(lag)
-  accounts = lag.keys() | service.keys() | demand.keys()
-  used = {a: max(0.0, service.get(a, 0.0) - seen.get(a, 0.0)) for a in accounts}
-  seen = seen | {a: max(seen.get(a, 0.0), v) for a, v in service.items()}
-  rates = waterfill(max(cap, 1.0), {a: max(demand.get(a, 0), float(used[a] > 0)) for a in accounts}, weights)
-  work, total_rate = sum(used.values()), sum(rates.values())
-  if work > 0 and total_rate > 0:
-    for a, rate in rates.items():
-      lag[a] = lag.get(a, 0.0) + work * (rate / total_rate) - used[a]
-    # Idle accounts repay negative debt as active peers run, without banking positive credit.
-    weight = {a: max(1e-9, float((weights or {}).get(a, 1.0))) for a in accounts}
-    active_weight = sum(weight[a] for a in rates)
-    for a in lag.keys() - rates.keys():
-      lag[a] = min(0.0, lag[a] + work * weight[a] / (active_weight + weight[a]))
-  return {a: v for a, v in lag.items() if a in rates or v < -1e-9}, seen
+def entitlements(by_width, nodes, weights):
+  """Grow unmet demand in proportion to weight until the fleet or a gang-capable pool fills."""
+  caps = Counter()
+  for accounts in by_width.values():
+    caps.update(accounts)
+  fleet = sum(nodes)
+  pools = [(fleet, Counter())]
+  if any(size % width for width in by_width for size in nodes):
+    smaller = Counter(caps)
+    # usable[n] is the most cards jobs at least this wide can occupy on an n-card host.
+    usable = [0] * (max(nodes, default=0) + 1)
+    for width, accounts in sorted(by_width.items(), reverse=True):
+      smaller.subtract(accounts)
+      for size in range(width, len(usable)):
+        usable[size] = max(usable[size], usable[size - width] + width)
+      capacity = sum(usable[n] for n in nodes)
+      if capacity < fleet:
+        pools.append((capacity, smaller.copy()))
+
+  return divide(caps, pools, weights)
 
 
-def rank_runs(heads: list[Cmd], ready_lag, service: dict[str, float], exclusive=lambda r: False) -> list[str]:
-  """Order ready runs by account EEVDF lag, least per-run service, then numeric arrival order."""
-  ready = {cmd.run: cmd for cmd in reversed(heads)}
-  floor = min((service[run] for run in ready if run in service), default=0.0)
+def divide(caps, pools, weights):
+  """Freeze demand that needs the first saturated pool, then share the remaining capacity."""
+  caps = caps.copy()
+  weights = {a: max(1e-9, weights.get(a, 1)) for a in caps}
+  while True:
+    limits = [
+      (saturation_level(caps, smaller, capacity, weights), smaller)
+      for capacity, smaller in pools
+      if sum(max(0, cap - smaller[a]) for a, cap in caps.items()) > capacity + 1e-9
+    ]
+    if not limits:
+      return caps
+    level, smaller = min(limits, key=lambda pair: pair[0])
+    for a, cap in caps.items():
+      caps[a] = min(cap, max(smaller[a], weights[a] * level))
 
-  def key(cmd):
-    return (
-      not exclusive(cmd.run),
-      round(-ready_lag(cmd.run), 3),
-      service.get(cmd.run, floor),
-      entry_sort_key(cmd.entry_id),
-      cmd.run,
-    )
 
-  return [c.run for c in sorted(ready.values(), key=key)]
+@dataclass
+class Budget:
+  rates: dict
+  credit: dict
+
+  def __post_init__(self):
+    self.capacity = sum(self.rates.values()) or 1
+
+  def owed(self, account, work=0, committed=0):
+    """GPU milliseconds still owed after sharing this much physical work."""
+    return self.credit.get(account, 0) + work * self.rates.get(account, 0) / self.capacity - committed
+
+  def charge(self, used, weights):
+    work = sum(used.values())
+    active_weight = sum(max(1e-9, weights.get(a, 1)) for a in self.rates)
+    current = {a: self.owed(a, work, used.get(a, 0)) for a in self.rates}
+    for a in self.credit.keys() - self.rates.keys():
+      weight = max(1e-9, weights.get(a, 1))
+      if (debt := self.credit[a] + work * weight / (active_weight + weight)) < -1e-9:
+        current[a] = debt
+    self.credit = current
 
 
-def admit_samples(heads, queued, account, ready_lag, service, spec, held, active):
-  """Split this engine's available sequence slots across accounts and compatible immutable weights."""
+def account_turns(queues, budget, committed, work=0):
+  """Reprice the account just served. Its queue supplies the arrival order for the next tie."""
+
+  def priority(a):
+    return round(-budget.owed(a, work, committed[a]), 3), queues[a][0][0], a
+
+  eligible = [priority(a) for a in queues]
+  heapify(eligible)
+  while eligible:
+    _, _, account = heappop(eligible)
+    yield account
+    if queues[account]:
+      heappush(eligible, priority(account))
+
+
+def rank_runs(heads, service):
+  """Within a tenant, serve the least-used ready run, breaking ties by arrival."""
+  return sorted(heads, key=lambda cmd: (service(cmd.run), entry_sort_key(cmd.entry_id), cmd.run))
+
+
+def admit_samples(heads, queued, account, budget, service, spec, held, wave_ms):
+  """Allocate sequence slots against the same GPU service budget as a whole worker turn."""
   groups = defaultdict(deque)
-  streams = {head.run: head for head in heads}
-  for r in rank_runs(heads, ready_lag, service):
-    groups[account(r)].append(iter(queued(streams[r])))
+  for order, head in enumerate(rank_runs(heads, service)):
+    groups[account(head.run)].append((order, iter(queued(head))))
   versions = {c.version for c in held if c.version is not None or not spec.lora}
-  counts = Counter(account(c.run) for c in active)
+  counts = Counter(account(c.run) for c in held)
   slots = types.MAX_SEQS - len(held)
-  priority = [(counts.get(a, 0), i, a) for i, a in enumerate(groups)]
-  heapify(priority)
-  admitted = {a: [] for a in groups}
-  while slots > 0 and priority:
-    count, order, a = heappop(priority)
+  per_slot = wave_ms / types.MAX_SEQS
+  # The projection reserved the whole engine for held calls. Reprice them as part of the enlarged wave.
+  refund = wave_ms / len(held) - per_slot if held else 0
+  committed = {a: -counts[a] * refund for a in groups}
+  extra_work = 0 if held else wave_ms
+  admitted = []
+  for a in account_turns(groups, budget, committed, extra_work):
+    if len(admitted) >= slots:
+      break
     while ring := groups[a]:
-      commands = ring.popleft()
+      order, commands = ring.popleft()
       if (cmd := next(commands, None)) is None:
         continue
       if cmd.version is not None or not spec.lora:
         if cmd.version not in versions and len(versions) >= (types.MAX_LORAS if spec.lora else 1):
           continue
         versions.add(cmd.version)
-      admitted[a].append(cmd)
-      slots -= 1
-      ring.append(commands)
-      heappush(priority, (count + 1, order, a))
+      admitted.append(cmd)
+      ring.append((order, commands))
+      committed[a] += per_slot
       break
-  return [cmd for group in admitted.values() for cmd in group]
+  return admitted
