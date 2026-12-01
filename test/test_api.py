@@ -139,7 +139,9 @@ class TestAPI(BusTest):
     sampler_info = (await self.post("weights_info", json={"tinker_path": sampler["path"]})).json()
     self.assertEqual(sampler_info, info)
     self.assertEqual(sampler["path"], f"tinker://{run_id}/sampler_weights/step-0")
-    with open(f"{self.store.local_folder(self.bus.checkpoint_version(sampler['path']))[0]}/adapter_config.json") as f:
+    with open(
+      f"{self.store.local_folder(self.bus.catalog.get_checkpoint(sampler['path']).version)[0]}/adapter_config.json"
+    ) as f:
       self.assertEqual(json.load(f)["r"], 4)
 
     load = {"model_id": run_id, "path": "nope", "optimizer": False}
@@ -166,7 +168,7 @@ class TestAPI(BusTest):
     self.assertEqual((await self.http.put(f"{final}/ttl", json={"ttl_seconds": 60})).status_code, 400)
     self.assertEqual((await self.http.put(f"{final}/ttl", json={"ttl_seconds": None})).status_code, 200)
     self.bus.maintain()
-    self.assertEqual(len(self.bus.list_checkpoints()), 2)
+    self.assertEqual(len(list(self.bus.catalog.checkpoint_rows())), 2)
     self.assertEqual((await self.http.delete(final)).status_code, 200)
     self.assertEqual((await self.http.delete(final)).status_code, 404)
 
@@ -179,10 +181,10 @@ class TestAPI(BusTest):
     self.seed_checkpoint("tinker://r/weights/later", 10, ttl=3600)
     self.start_maintenance()
     for _ in range(100):
-      if self.bus.get_checkpoint("tinker://r/weights/soon") is None:
+      if self.bus.catalog.get_checkpoint("tinker://r/weights/soon") is None:
         break
       await asyncio.sleep(0.05)
-    self.assertEqual([c.uri for c in self.bus.list_checkpoints()], ["tinker://r/weights/later"])
+    self.assertEqual([c.uri for c in list(self.bus.catalog.checkpoint_rows())], ["tinker://r/weights/later"])
     async with asyncio.timeout(2):
       while self.bus.one("SELECT 1 FROM checkpoints WHERE uri=?", ("tinker://r/weights/soon",)):
         await asyncio.sleep(0.02)
@@ -309,7 +311,7 @@ class TestAPI(BusTest):
 
     saved = (await self.result(await self.post("save_weights", json={"model_id": run_id, "path": "final_pin"}))).json()
 
-    folder = self.store.local_folder(self.bus.checkpoint_version(saved["path"]))[0]
+    folder = self.store.local_folder(self.bus.catalog.get_checkpoint(saved["path"]).version)[0]
     files = os.listdir(folder)
     self.assertTrue(all(f.endswith(".safetensors") for f in files), f"Found non-safetensors files: {files}")
 
@@ -328,7 +330,9 @@ class TestAPI(BusTest):
     saved = (
       await self.result(await self.post("save_weights_for_sampler", json={"model_id": run, "path": "sampler"}))
     ).json()
-    files = glob.glob(f"{self.store.local_folder(self.bus.checkpoint_version(saved['path']))[0]}/*.safetensors")
+    files = glob.glob(
+      f"{self.store.local_folder(self.bus.catalog.get_checkpoint(saved['path']).version)[0]}/*.safetensors"
+    )
     self.assertTrue(files)
     for path in files:
       self.assertTrue(all(t.dtype == torch.bfloat16 for t in safetensors.torch.load_file(path).values()))

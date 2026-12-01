@@ -106,11 +106,11 @@ def install_methods(api: FastAPI, ledger: Ledger):
     source = producer or (ledger.model(train_run_id) if train_run_id else None)
     base = (source.base if source else None) or base_model
     lora = source.rank > 0 if source else not path
-    if path and not producer and (checkpoint := ledger.get_checkpoint(path)):
+    if path and not producer and (checkpoint := ledger.catalog.get_checkpoint(path)):
       base, lora = checkpoint.sampling_model(base, lora)
     if not base:
       raise ValueError("could not resolve base_model" if path else "base_model required when model_path is None")
-    session_meta = ledger.session_metadata(session_id) if session_id else {}
+    session_meta = ledger.catalog.session_metadata(session_id) if session_id else {}
     account = str((source.account if source else "") or session_meta.get("openrl.account") or "")
     gpus = await asyncio.to_thread(estimator.gpus, base, "vllm")
     return Run(
@@ -130,7 +130,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
     session = req.session_id or ""
     if "/" in session:
       raise ValueError("session_id must not contain '/'")
-    meta = ledger.session_metadata(session) | (req.user_metadata or {})
+    meta = ledger.catalog.session_metadata(session) | (req.user_metadata or {})
     if rank is None:
       rank = 0 if meta.get("openrl.fine_tuning_type") == "full" else int(lora.get("rank", 16))
     width = meta.get("openrl.gpus")
@@ -149,7 +149,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
 
   @api.post("/api/v1/session_heartbeat")
   async def session_heartbeat(session_id: str = Body(embed=True)):
-    ledger.heartbeat_session(session_id)
+    ledger.catalog.heartbeat_session(session_id)
     return {"type": "session_heartbeat"}
 
   @api.post("/api/v1/create_model")
@@ -225,10 +225,9 @@ def install_methods(api: FastAPI, ledger: Ledger):
       model_id, seq_id = f"{req.session_id}:train:{req.model_seq_id}", -1
       if existing := ledger.seen_request(model_id, seq_id):
         return {"request_id": existing, "model_id": model_id}
-      if (ckpt := ledger.get_checkpoint(req.path)) is None:
+      if (ckpt := ledger.catalog.get_checkpoint(req.path)) is None:
         raise LookupError(f"no checkpoint at {req.path}")
-      source = ledger.model(parse_uri(req.path)[0])
-      base, rank, lora = ckpt.definition(source)
+      base, rank, lora = ledger.catalog.definition(ckpt)
       base = req.base_model or base
       if not base or rank is None:
         raise ValueError(f"checkpoint {req.path} does not identify its base model and rank")
@@ -238,7 +237,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
 
   @api.post("/api/v1/weights_info")
   async def weights_info(tinker_path: str = Body(embed=True)):
-    meta = ckpt.meta if (ckpt := ledger.get_checkpoint(tinker_path)) else {}
+    meta = ckpt.meta if (ckpt := ledger.catalog.get_checkpoint(tinker_path)) else {}
     if "base" not in meta:
       raise HTTPException(404, f"no checkpoint {tinker_path} that names its base model")
     rank = int(meta.get("rank") or 0)
@@ -293,7 +292,7 @@ def install_methods(api: FastAPI, ledger: Ledger):
 
   @api.post("/api/v1/asample")
   async def asample(request: Request):
-    body = await request.json()
+    body = msgspec.json.decode(await request.body())
     job = wire.sample_options(body)
     sampler = body.get("sampling_session_id") or await make_sampler(body.get("base_model"), body.get("model_path"))
     num_samples = job.num_samples

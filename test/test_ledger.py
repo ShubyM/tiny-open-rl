@@ -132,8 +132,8 @@ class TestLedger(BusTest):
     self.assertIsNone(self.bus.get_run(run).get("snapshot"))
     self.assertIsNone(self.bus.get_run(run).get("owner"))
     self.assertNotIn(run, self.bus.state().runs)
-    self.assertIsNone(self.bus.get_checkpoint(owned))
-    self.assertIsNotNone(self.bus.get_checkpoint(saved))
+    self.assertIsNone(self.bus.catalog.get_checkpoint(owned))
+    self.assertIsNotNone(self.bus.catalog.get_checkpoint(saved))
 
   async def test_lost_take_reply_redelivers_same_command_unless_held(self):
     run_id = self.new_run()
@@ -197,7 +197,7 @@ class TestLedger(BusTest):
     saved = Checkpoint(f"tinker://{sid}/weights/bad", "v1", 1, 1.0)
     self.bus.finish("n1", "b1", wid, req, ok(), checkpoint=saved)
     self.assertFalse(self.bus.db.in_transaction)
-    self.assertIsNone(self.bus.get_checkpoint(saved.uri))
+    self.assertIsNone(self.bus.catalog.get_checkpoint(saved.uri))
 
   async def test_reaped_boot_id_is_fenced_and_gets_reset_without_overwriting_checkpoint(self):
     run = self.new_run()
@@ -221,8 +221,8 @@ class TestLedger(BusTest):
     with self.assertRaises(FencedError):
       self.bus.finish("n1", "b1", w1, first, ok(), checkpoint=stale)
     self.assertEqual(await self.bus.wait_for_reply(first, 0), failed)
-    self.assertEqual(self.bus.checkpoint_version(uri), "new")
-    self.assertIsNone(self.bus.get_checkpoint(uri).expires_at)
+    self.assertEqual(self.bus.catalog.get_checkpoint(uri).version, "new")
+    self.assertIsNone(self.bus.catalog.get_checkpoint(uri).expires_at)
 
     await self.bus.take("n1", "replacement", NodeStatus(1))
     with self.assertRaises(FencedError):
@@ -274,22 +274,24 @@ class TestLedger(BusTest):
     self.assertIsNone(info.get("owner"))
     self.assertEqual(info["snapshot"], snap_ver)
     self.assertEqual(info["status"], RunStatus.SAVED)
-    self.assertIn(snap_ver, self.bus.live_versions())
-    self.assertEqual(self.bus.list_checkpoints(run_id), [])  # parked snapshots stay out of user checkpoints
+    self.assertIn(snap_ver, self.bus.catalog.live_versions())
+    self.assertEqual(
+      list(self.bus.catalog.checkpoint_rows(run_id)), []
+    )  # parked snapshots stay out of user checkpoints
 
     # Read-only SAVE_WEIGHTS on n2 keeps parked snap; mutating OPTIM_STEP clears it.
     req2 = self.bus.submit_command(run_id, Op.SAVE_WEIGHTS, b"{}")
     w2, ro = await self.take_one("n2", "b2", 1)
     self.assertEqual(ro.snapshot, snap_ver)
     self.bus.finish("n2", "b2", w2, req2, ok(), revision=None)
-    self.assertIn(snap_ver, self.bus.live_versions())
+    self.assertIn(snap_ver, self.bus.catalog.live_versions())
 
     req3 = self.bus.submit_command(run_id, Op.OPTIM_STEP, b"{}")
     w3, mut = await self.take_one("n2", "b2")
     self.assertEqual(mut.snapshot, snap_ver)
     self.assertTrue(self.bus.finish("n2", "b2", w3, req3, ok(), revision=req3))
     self.assertIsNone(self.bus.get_run(run_id).get("snapshot"))
-    self.assertNotIn(snap_ver, self.bus.live_versions())
+    self.assertNotIn(snap_ver, self.bus.catalog.live_versions())
 
   async def test_competing_sampler_replicas_answer_and_charge_exactly_once(self):
     sid = self.new_run(role=Role.SAMPLER, account="bob")
@@ -344,26 +346,26 @@ class TestLedger(BusTest):
     self.assertEqual(self.bus.live_nodes(), {"node-a": 2})
 
   async def test_sessions(self):
-    self.bus.heartbeat_session("s")
+    self.bus.catalog.heartbeat_session("s")
     run_id = self.new_run(session="s")
-    session = self.bus.get_session("s")
+    session = self.bus.catalog.get_session("s")
     self.assertTrue(session["live"])
     self.assertEqual(session["runs"], [run_id])
-    self.assertIsNone(self.bus.get_session("nope"))
+    self.assertIsNone(self.bus.catalog.get_session("nope"))
 
   async def test_a_session_is_ended_again_until_its_training_runs_are_gone(self):
-    self.bus.heartbeat_session("s")
+    self.bus.catalog.heartbeat_session("s")
     run_id = self.new_run(session="s")
     self.bus.end_session("s")
     self.assertEqual(self.bus.queued_and_in_flight(run_id)["queued"], 1)
-    self.assertTrue(self.bus.get_session("s")["active"])
+    self.assertTrue(self.bus.catalog.get_session("s")["active"])
     with self.bus.db:
       self.bus.sql("DELETE FROM commands WHERE run_id=?", (run_id,))
     self.bus.end_session("s")
     self.assertEqual(self.bus.queued_and_in_flight(run_id)["queued"], 1)
     self.bus.delete_run(run_id)
     self.bus.end_session("s")
-    self.assertFalse(self.bus.get_session("s")["active"])
+    self.assertFalse(self.bus.catalog.get_session("s")["active"])
 
   async def test_a_deleted_run_does_not_hide_another_runs_command(self):
     run_id, gone = self.new_run(role=Role.SAMPLER), self.new_run(role=Role.SAMPLER)
@@ -476,7 +478,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
       port = int(url.rsplit(":", 1)[1])
       client = ControlClient(url)
       try:
-        bus.heartbeat_session("s1", {"sdk": "0.39"})
+        bus.catalog.heartbeat_session("s1", {"sdk": "0.39"})
         bus.create_run(Run("tr-1", "base", 4, session="s1", account="alice"))
         req = bus.submit_command("tr-1", Op.SAVE_WEIGHTS, b"\x00\xff", cost=5)
         [a] = (await client.take("node-a", "boot-a", NodeStatus(1))).grants
@@ -501,8 +503,8 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         status = NodeStatus(1, workers={a.worker: LocalWorker(current=a.gpus)}, completed=((a.worker, req, completed),))
         await client.take("node-a", "boot-a", status)
         self.assertEqual(await bus.wait_for_reply(req, 0), ok(done=1))
-        self.assertEqual(bus.get_session("s1")["metadata"], {"sdk": "0.39"})
-        self.assertEqual(bus.checkpoint_version("tinker://tr-1/weights/v1"), "ver1")
+        self.assertEqual(bus.catalog.get_session("s1")["metadata"], {"sdk": "0.39"})
+        self.assertEqual(bus.catalog.get_checkpoint("tinker://tr-1/weights/v1").version, "ver1")
         with self.assertRaises(RequestGoneError):
           await bus.wait_for_reply("samp-lost/1-1", 0)
       finally:

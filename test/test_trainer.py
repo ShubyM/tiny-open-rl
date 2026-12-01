@@ -545,7 +545,7 @@ class TestTrainer(BusTest):
       info = self.bus.get_run(run)
       self.assertIsNone(info.get("owner"))
       parked = info["snapshot"]
-      self.assertIn(parked.partition("@")[0], self.bus.live_versions())
+      self.assertIn(parked.partition("@")[0], self.bus.catalog.live_versions())
       # Clean detach after a rejected command keeps the same snapshot without rewriting or dropping it.
       [invalid] = await self.submit(run, (Op.FORWARD_BACKWARD, b"not protobuf"))
       await self.node.drain(run)
@@ -558,7 +558,7 @@ class TestTrainer(BusTest):
       self.assertTrue(same(self.model(f"ctrl-{rank}").runs[ctrl].params, self.model(f"p-{rank}").runs[run].params))
       self.assertIsNone((self.bus.get_run(run)).get("snapshot"))
       self.assertNotIn(
-        parked.partition("@")[0], self.bus.live_versions()
+        parked.partition("@")[0], self.bus.catalog.live_versions()
       )  # recovery cannot replay old state after a crash
 
   async def test_parked_gradients_and_the_recovery_warning_cannot_replay_after_a_failure(self):
@@ -584,7 +584,7 @@ class TestTrainer(BusTest):
       info = self.bus.get_run(run)
       self.assertEqual(info["status"], "live")
       self.assertIsNone(info.get("snapshot"))
-      self.assertNotIn(parked.partition("@")[0], self.bus.live_versions())
+      self.assertNotIn(parked.partition("@")[0], self.bus.catalog.live_versions())
 
     await self.drain_and_evict("p")
     [request] = await self.submit(run, step)

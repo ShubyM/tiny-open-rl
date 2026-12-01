@@ -174,8 +174,9 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
 
 
 @contextlib.contextmanager
-def agree_on_result(world, error_type=ValueError):
+def agree_on_result(error_type=ValueError):
   """A rank-local operation must succeed everywhere before any rank advances."""
+  world = dist.get_world_size() if dist.is_initialized() else 1
   try:
     yield
     error = None
@@ -390,7 +391,12 @@ class Model:
         self.lm.set_adapter(name)
     return self.lm
 
-  def forward_request(self, cmd, stability):
+  def forward_request(self, cmd, root, cache):
+    stability = None
+    if cmd.stability:
+      # All torchrun ranks on this node share the cache. Send the slice references with the command.
+      with agree_on_result():
+        stability = Store(root, cache).read_stability(cmd.stability)
     req = wire.parse(cmd.body)
     args = (cmd.run, wire.datums(req), req.loss_fn or "cross_entropy", wire.loss_config(req), req.forward_only)
     return self.forward_backward(*args, stability, cmd.custom_loss)
@@ -402,7 +408,7 @@ class Model:
     loss_fn: str,
     config: dict,
     forward_only: bool,
-    stability: dict[str, bytes] | None = None,
+    stability: dict[str, bytes | np.ndarray] | None = None,
     custom_loss: dict | None = None,
   ):
     """Run the loss over every datum, accumulating gradients unless forward_only. Returns each datum's target logprobs, and the loss metrics."""
@@ -444,7 +450,7 @@ class Model:
           if topk_ids is not None:
             lp, args["train_head_logp"] = lp
           if loss_fn == "custom":
-            with agree_on_result(world):
+            with agree_on_result():
               values = []
               for row, i in enumerate(batch):
                 value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
@@ -543,15 +549,16 @@ class Model:
 
   def write_checkpoint(self, run, folder, sampler):
     """The ranks share the node's checkpoint directory. Each writes its own interval of the portable file."""
-    world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
-    with agree_on_result(world, CheckpointWriteError):
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    with agree_on_result(CheckpointWriteError):
       tensors, meta = self.state_dict(run, sampler)
       size = Store.write_checkpoint_files(folder, tensors, meta, rank)
     return size, meta
 
   def restore_checkpoint(self, target: Run | str, paths: list[Path], optimizer: bool, gradients: bool) -> None:
     # Validate the files before allocating a cold run. Each rank maps its own local slices.
-    tensors, meta = read_checkpoint(paths)
+    with agree_on_result():
+      tensors, meta = read_checkpoint(paths)
     run = target.id if isinstance(target, Run) else target
     fresh = run not in self.runs
     if fresh:

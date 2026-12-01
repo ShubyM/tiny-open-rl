@@ -35,22 +35,45 @@ def split_stop(stop: str | list | None) -> tuple[list[str], list[int]]:
   return [s for s in stop if isinstance(s, str)], [s for s in stop if isinstance(s, int)]
 
 
-def by_id(logprobs: dict) -> dict[int, float]:
-  return {int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in logprobs.items()}
+class Choice(msgspec.Struct):
+  """vLLM repeats the prompt scores in every choice. Keep them encoded until we select the first choice."""
+
+  index: int
+  token_ids: list[int]
+  finish_reason: str | None
+  logprobs: dict[str, msgspec.Raw]
+  prompt_logprobs: msgspec.Raw = msgspec.Raw(b"null")
+
+
+class Completions(msgspec.Struct):
+  choices: list[Choice]
+
+
+def score_rows(raw, *, prompt=False):
+  rows = []
+  for value in msgspec.json.decode(raw, type=list[msgspec.Raw] | None) or ():
+    data = msgspec.json.decode(value)
+    if data:
+      rows.append(
+        {int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in data.items()}
+      )
+    else:
+      rows.append(None if prompt else {})
+  return rows
 
 
 def parse(body: bytes, keep_top: bool = True) -> Out:
-  choices = sorted(msgspec.json.decode(body)["choices"], key=lambda c: c["index"])
+  choices = sorted(msgspec.json.decode(body, type=Completions).choices, key=lambda c: c.index)
   seqs = [
     Seq(
-      c["token_ids"],
-      c["logprobs"]["token_logprobs"],
-      [by_id(d) for d in c["logprobs"]["top_logprobs"]] if keep_top else [],
-      c["finish_reason"] == "stop",
+      c.token_ids,
+      msgspec.json.decode(c.logprobs["token_logprobs"]),
+      score_rows(c.logprobs["top_logprobs"]) if keep_top else [],
+      c.finish_reason == "stop",
     )
     for c in choices
   ]
-  return Out(seqs, [by_id(d) if d else None for d in choices[0].get("prompt_logprobs") or []])
+  return Out(seqs, score_rows(choices[0].prompt_logprobs, prompt=True))
 
 
 class VLLM:

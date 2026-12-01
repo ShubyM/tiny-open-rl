@@ -11,8 +11,8 @@ import msgspec
 from filelock import FileLock, Timeout
 
 from tinyrl.control import upgrade
-from tinyrl.control.catalog import index_catalog
-from tinyrl.types import Checkpoint, FencedError, Reply, Run
+from tinyrl.control.catalog import register_catalog_functions
+from tinyrl.types import FencedError, Reply, Run
 
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
 SCHEMA = """
@@ -85,17 +85,6 @@ class Record(sqlite3.Row):
   def counters(self):
     return {k: self[k] for k in COUNTERS}
 
-  @property
-  def checkpoint(self):
-    meta = json.loads(self.meta)
-    if self.public or "public" in meta:
-      meta["public"] = bool(self.public)
-    if self.base_model is not None:
-      meta["base"] = self.base_model
-    if self.project_id is not None:
-      meta["project_id"] = self.project_id
-    return Checkpoint(self.uri, self.version, self.size, self.time, self.expires_at, bool(self.owned), meta)
-
 
 class DB(sqlite3.Connection):
   sql, many = sqlite3.Connection.execute, sqlite3.Connection.executemany
@@ -110,7 +99,7 @@ class DB(sqlite3.Connection):
     self.row_factory, self.depth, self.node_epoch = Record, 0, None
     try:
       upgrade.schema_version(self)
-      index_catalog(self)
+      register_catalog_functions(self)
       self.create_function("writing_draft", 1, self.writing_draft)
       self.sql("PRAGMA busy_timeout=5000")
       limit = time.monotonic() + 5

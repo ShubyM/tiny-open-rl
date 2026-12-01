@@ -51,13 +51,13 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.addAsyncCleanup(other.aclose)
     checkpoint = Checkpoint("tinker://r/weights/model", "v", 7, 100.0)
     with self.db.db:
-      self.db.put_checkpoint(checkpoint)
+      self.db.catalog.put_checkpoint(checkpoint)
 
     changed = []
 
     def remove_after_count(query):
       if not changed and query.startswith("SELECT") and "FROM checkpoints" in query and "ORDER BY" in query:
-        changed.append(other.delete_checkpoint(checkpoint.uri))
+        changed.append(other.catalog.delete_checkpoint(checkpoint.uri))
 
     self.db.db.set_trace_callback(remove_after_count)
     try:
@@ -69,17 +69,65 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.assertEqual([r["tinker_path"] for r in page["checkpoints"]], [checkpoint.uri])
     self.assertEqual((await self.http.get("checkpoints")).json()["checkpoints"], [])
 
+  async def test_session_read_sees_metadata_and_trainer_membership_from_the_same_commit(self):
+    self.db.catalog.heartbeat_session("s", {"rev": "old"})
+    other = Ledger(str(self.path / "ledger.db"))
+    self.addAsyncCleanup(other.aclose)
+    changes = []
+
+    def create_before_membership_read(query):
+      if not changes and query.startswith("SELECT id FROM training_runs WHERE session_id="):
+        with other.db:
+          other.catalog.heartbeat_session("s", {"rev": "new"})
+          other.create_run(Run("new", "base", 4, "s"))
+        changes.append(True)
+
+    self.db.db.set_trace_callback(create_before_membership_read)
+    try:
+      before = (await self.http.get("sessions/s")).json()
+    finally:
+      self.db.db.set_trace_callback(None)
+    self.assertEqual(changes, [True])
+    self.assertEqual((before["user_metadata"], before["training_run_ids"]), ({"rev": "old"}, []))
+    after = (await self.http.get("sessions/s")).json()
+    self.assertEqual((after["user_metadata"], after["training_run_ids"]), ({"rev": "new"}, ["new"]))
+
+  async def test_checkpoint_copies_the_native_definition_when_legacy_metadata_disagrees(self):
+    uri = "tinker://r/weights/named"
+    self.db.sql(
+      """INSERT INTO checkpoints(uri,run_id,kind,version,size,time,owned,base_model,project_id,meta)
+         VALUES(?, 'r', 'training', 'immutable', 8, 1, 0, 'real-base', 'real-project', ?)""",
+      (uri, '{"base":"obsolete","rank":4,"project_id":"old","public":true}'),
+    )
+    copied = (await self.http.post("copy_weights", json={"source_path": uri})).json()["tinker_path"]
+    row = self.db.one("SELECT base_model,project_id,public,meta FROM checkpoints WHERE uri=?", (copied,))
+    self.assertEqual((row.base_model, row.project_id, row.public), ("real-base", "real-project", 0))
+    self.assertNotIn('"base"', row.meta)
+    self.assertNotIn('"project_id"', row.meta)
+    search = await self.http.post("checkpoints/search", json={"project_ids": ["real-project"]})
+    self.assertEqual({r["tinker_path"] for r in search.json()["checkpoints"]}, {uri, copied})
+    loaded = self.db.catalog.get_checkpoint(copied)
+    self.assertEqual(
+      (loaded.meta["base"], loaded.meta["project_id"], loaded.meta["public"]), ("real-base", "real-project", False)
+    )
+
+  async def test_legacy_explicit_null_model_metadata_round_trips_without_superseding_native_columns(self):
+    for meta in ({}, {"base": None}, {"project_id": None}, {"base": None, "project_id": None}):
+      checkpoint = Checkpoint("tinker://r/weights/null", "v", 1, meta=meta)
+      self.db.catalog.put_checkpoint(checkpoint)
+      self.assertEqual(self.db.catalog.get_checkpoint(checkpoint.uri), checkpoint)
+
   async def test_training_page_reads_its_latest_checkpoint_from_the_same_snapshot(self):
     other = Ledger(str(self.path / "ledger.db"))
     self.addAsyncCleanup(other.aclose)
     self.db.create_run(Run("r", "base", 2))
     saved = Checkpoint("tinker://r/weights/last", "old", 7, 100)
-    self.db.put_checkpoint(saved)
+    self.db.catalog.put_checkpoint(saved)
     changes = []
 
     def overwrite_before_reading_weights(query):
       if not changes and "FROM checkpoints c WHERE c.uri IN" in query:
-        changes.append(other.put_checkpoint(replace(saved, version="new", size=21)))
+        changes.append(other.catalog.put_checkpoint(replace(saved, version="new", size=21)))
 
     self.db.db.set_trace_callback(overwrite_before_reading_weights)
     try:
@@ -97,7 +145,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     for run in (producer, destination):
       self.db.create_run(run)
     original = Checkpoint("tinker://original/sampler_weights/source", "a" * 32, 8).for_run(producer)
-    self.db.put_checkpoint(original)
+    self.db.catalog.put_checkpoint(original)
     copied = await self.http.post(
       "copy_weights", json={"source_path": original.uri, "session_id": "dest", "model_seq_id": 1}
     )
@@ -120,7 +168,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.db.create_run(producer)
 
     def publish(version, run):
-      self.db.put_checkpoint(Checkpoint(uri, version, 8).for_run(run))
+      self.db.catalog.put_checkpoint(Checkpoint(uri, version, 8).for_run(run))
 
     async def open_sampler():
       reply = await self.http.post("create_sampling_session", json={"model_path": uri})
@@ -155,13 +203,13 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     with self.db.db:
       for cid, t in (("weights/first", 10.0), ("weights/second", 10.0), ("weights", 20.0), ("training/head", 30.0)):
         checkpoint = Checkpoint(f"tinker://r/{cid}", "v", 1, t)
-        self.db.put_checkpoint(checkpoint)
+        self.db.catalog.put_checkpoint(checkpoint)
     run = (await self.http.get("training_runs/r")).json()
     self.assertEqual(run["last_checkpoint"]["checkpoint_id"], "weights/first")
 
   async def test_search_cursors_page_through_legacy_epoch_timestamps(self):
     for name in ("a", "b"):
-      self.db.put_checkpoint(Checkpoint(f"tinker://r/weights/{name}", name, 1))
+      self.db.catalog.put_checkpoint(Checkpoint(f"tinker://r/weights/{name}", name, 1))
       self.db.sql("INSERT INTO sessions(id,active,seen,created) VALUES(?,1,0,0)", (name,))
     for resource, key in (("sessions", "session_id"), ("checkpoints", "checkpoint_id")):
       first = (await self.http.post(f"{resource}/search", json={"limit": 1})).json()
@@ -175,13 +223,13 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
   async def test_legacy_session_search_and_equal_timestamp_cursors(self):
     with self.db.db:
       for sid in ("z", "a"):
-        self.db.heartbeat_session(sid, {"old": 2})
+        self.db.catalog.heartbeat_session(sid, {"old": 2})
         self.db.sql("UPDATE sessions SET created=1,seen=1 WHERE id=?", (sid,))
       self.db.insert_model(Run("trainer", "model", 8, "a"), 1.0)
       self.db.insert_model(Run("sampler", "model", 0, "a", role=Role.SAMPLER), 1.0)
       for name in ("c", "a", "b", "expired"):
         record = Checkpoint(f"tinker://trainer/weights/path/{name}", name, 3, 10.0, 1.0 if name == "expired" else None)
-        self.db.put_checkpoint(record)
+        self.db.catalog.put_checkpoint(record)
     self.db.record_event(Ev.RUN_CREATED, {"run": "trainer"})
     self.db.record_event(Ev.RUN_CREATED, {"run": "other"})
     self.assertEqual((await self.http.get("sessions")).json(), {"sessions": ["a", "z"]})
@@ -232,7 +280,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     with remote.db:
       remote.insert_model(Run("r", "old", 4, lora={"alpha": 32}), 1.0)
       remote.insert_model(Run("sid-9", "existing", 2), 1.0)
-      remote.put_checkpoint(c)
+      remote.catalog.put_checkpoint(c)
     query = {
       "source_path": c.uri,
       "session_id": "sid",
@@ -242,7 +290,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     }
     copied = (await self.http.post("copy_weights", json=query)).json()["tinker_path"]
     self.assertEqual(self.db.model("sid-9").base, "existing")
-    saved = self.db.get_checkpoint(copied)
+    saved = self.db.catalog.get_checkpoint(copied)
     self.assertEqual(
       (saved.version, saved.meta["public"], saved.meta["rank"], saved.meta["lora_config"]["train_attn"]),
       ("version@peer", True, 4, False),
@@ -253,9 +301,9 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     path = "training_runs/r/checkpoints/external_weights/adapter"
     self.assertEqual((await self.http.put(path + "/ttl", json={"ttl_seconds": 59})).status_code, 400)
     self.assertEqual((await self.http.delete(path + "/publish")).status_code, 200)
-    self.assertFalse(self.db.get_checkpoint(c.uri).meta["public"])
+    self.assertFalse(self.db.catalog.get_checkpoint(c.uri).meta["public"])
     with remote.db:
-      remote.put_checkpoint(replace(remote.get_checkpoint(c.uri), expires_at=1.0))
+      remote.catalog.put_checkpoint(replace(remote.catalog.get_checkpoint(c.uri), expires_at=1.0))
     self.assertEqual((await self.http.get("training_runs/r/checkpoints")).json()["checkpoints"], [])
     self.assertEqual((await self.http.post(path + "/publish")).status_code, 404)
     self.assertEqual((await self.http.post("copy_weights", json=query)).status_code, 404)
@@ -263,14 +311,14 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
   async def test_copy_waits_for_delete_and_rolls_back_on_checkpoint_failure(self):
     c = Checkpoint("tinker://train/weights/src", "version", 1, 1.0)
     with self.db.db:
-      self.db.put_checkpoint(c)
+      self.db.catalog.put_checkpoint(c)
     cat = self.db
     args = {"source_path": c.uri, "session_id": "dest", "model_seq_id": 7}
     self.db.db.execute(
       "CREATE TEMP TRIGGER reject BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'reject'); END"
     )
     with self.assertRaises(sqlite3.IntegrityError):
-      cat.copy_weights(args, None)
+      cat.catalog.copy_weights(args, None)
     self.assertIsNone(self.db.model("dest-7"))
     ready, deleting, copying = (threading.Event() for _ in range(3))
 
@@ -280,7 +328,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         ledger.db.set_trace_callback(lambda q: copying.set() if q.startswith("BEGIN") else None)
         ready.set()
         self.assertTrue(deleting.wait(5))
-        return ledger.copy_weights(args, None)
+        return ledger.catalog.copy_weights(args, None)
       finally:
         ledger.db.close()
 
@@ -288,7 +336,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       result = pool.submit(copy)
       self.assertTrue(ready.wait(5))
       with self.db.db:
-        self.db.delete_checkpoint(c.uri)
+        self.db.catalog.delete_checkpoint(c.uri)
         deleting.set()
         self.assertTrue(copying.wait(5))
       with self.assertRaises(LookupError):
@@ -328,8 +376,8 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         version = self.upload_row(uid).version
         await asyncio.sleep(0.15)  # A finish already accepted may outlive its URL.
         self.assertGreater(time.time(), self.upload_row(uid).expires)
-        self.assertIn(version, peer.live_versions())
-        reader.sweep(reader.versions() - set(peer.live_versions()), 0)
+        self.assertIn(version, peer.catalog.live_versions())
+        reader.sweep(reader.versions() - set(peer.catalog.live_versions()), 0)
       finally:
         resume.set()
       self.assertEqual((await finish).status_code, 200)
@@ -365,11 +413,11 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(entered.wait, 5))
         old = self.upload_row(uid).version
         jump = 3
-        self.assertIn(old, peer.live_versions())
-        reader.sweep(reader.versions() - set(peer.live_versions()), 0)
+        self.assertIn(old, peer.catalog.live_versions())
+        reader.sweep(reader.versions() - set(peer.catalog.live_versions()), 0)
         peer.gc_due = 0
         peer.maintain()
-        self.assertIn(old, peer.live_versions())
+        self.assertIn(old, peer.catalog.live_versions())
       finally:
         proceed.set()
       self.assertEqual((await finish).status_code, 200)
@@ -401,7 +449,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "has not landed"):
           self.store.local_folder(version)
         reply = await client.post("external_weights_upload_finish", json=finish)
-        self.assertEqual(ledger.get_checkpoint(reply.json()["tinker_path"]).version, version)
+        self.assertEqual(ledger.catalog.get_checkpoint(reply.json()["tinker_path"]).version, version)
         self.assertIsNone(self.store.cached_folder(version))
         folder = Path(self.store.local_folder(version)[0])
         self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, {n: n.encode() for n in issued["urls"]})
@@ -424,7 +472,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       self.assertEqual((a.status_code, b.status_code), (200, 200))
       self.assertEqual(a.json(), b.json())
       self.assertEqual(peer.one("SELECT count(*) FROM checkpoints")[0], 1)
-      version = peer.get_checkpoint(a.json()["tinker_path"]).version
+      version = peer.catalog.get_checkpoint(a.json()["tinker_path"]).version
       folder = Path(self.store.local_folder(version)[0])
       self.assertEqual((folder / "adapter_model.safetensors").read_bytes(), b"adapter_model.safetensors")
 
@@ -433,7 +481,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     for name, url in issued["urls"].items():
       await self.http.put(url, content=name.encode())
     args = {"upload_id": issued["upload_id"]}
-    with patch.object(self.db, "import_weights", side_effect=OSError("controller failed after publication")):
+    with patch.object(self.db.catalog, "import_weights", side_effect=OSError("controller failed after publication")):
       with self.assertRaisesRegex(OSError, "controller failed"):
         await self.http.post("external_weights_upload_finish", json=args)
     other_store = Store(self.store.root, str(self.path / "fresh-cache"))
@@ -445,7 +493,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       with patch.object(other_store.fs, "put_file", side_effect=AssertionError("a published object is immutable")):
         reply = await peer.post("external_weights_upload_finish", json=args)
       self.assertEqual(reply.status_code, 200)
-      version = self.db.get_checkpoint(reply.json()["tinker_path"]).version
+      version = self.db.catalog.get_checkpoint(reply.json()["tinker_path"]).version
       reader = Store(self.store.root, str(self.path / "reader"))
       folder, _ = reader.local_folder(version)
       self.assertEqual(
@@ -464,13 +512,13 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       with self.assertRaisesRegex(OSError, "bucket offline"):
         await self.http.post("external_weights_upload_finish", json={"upload_id": uid})
     old = self.upload_row(uid).version
-    self.assertIn(old, peer.live_versions())
+    self.assertIn(old, peer.catalog.live_versions())
     # The other gateway can expire reservations after a crashed uploader's last renewal, with no owner cleanup.
     self.db.db.pin_transfer("abandoned", "a" * 32, self.upload_row(uid).expires)
-    self.assertIn("a" * 32, peer.live_versions())
+    self.assertIn("a" * 32, peer.catalog.live_versions())
     await asyncio.sleep(0.16)
-    self.assertNotIn(old, peer.live_versions())
-    self.assertNotIn("a" * 32, peer.live_versions())
+    self.assertNotIn(old, peer.catalog.live_versions())
+    self.assertNotIn("a" * 32, peer.catalog.live_versions())
     peer.gc_due = 0
     peer.maintain()
     self.assertEqual(peer.one("SELECT COUNT(*) FROM transfers")[0], 0)
@@ -491,13 +539,32 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(original.samefile((self.db.db.drafts / uid) / name))
     self.assertEqual((await self.http.put(files[name], content=b"replacement")).status_code, 200)
     self.assertEqual(original.read_bytes(), name.encode())
-    self.assertNotIn(old, self.db.live_versions())
+    self.assertNotIn(old, self.db.catalog.live_versions())
     with patch("tinyrl.storage.store.os.link", side_effect=OSError("hard links unavailable")):
       result = await self.http.post("external_weights_upload_finish", json={"upload_id": uid})
     self.assertEqual(result.status_code, 200, result.text)
-    landed = self.db.get_checkpoint(result.json()["tinker_path"]).version
+    landed = self.db.catalog.get_checkpoint(result.json()["tinker_path"]).version
     self.assertNotEqual(landed, old)
     self.assertEqual((self.store.objects / landed / name).read_bytes(), b"replacement")
+
+  async def test_rejected_replacement_cannot_publish_old_bytes_with_the_new_files_size(self):
+    upload = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
+    uid = upload["upload_id"]
+    for name, url in upload["urls"].items():
+      await self.http.put(url, content=name.encode())
+    with patch.object(self.db.catalog, "import_weights", side_effect=OSError("retry after immutable publication")):
+      with self.assertRaises(OSError):
+        await self.http.post("external_weights_upload_finish", json={"upload_id": uid})
+    self.db.sql("""CREATE TEMP TRIGGER reject_generation BEFORE UPDATE OF version ON transfers
+                   WHEN NEW.version='' BEGIN SELECT RAISE(ABORT, 'generation rejected'); END""")
+    with self.assertRaises(sqlite3.IntegrityError):
+      await self.http.put(upload["urls"]["adapter_model.safetensors"], content=b"different bytes and size")
+    self.db.sql("DROP TRIGGER reject_generation")
+    result = (await self.http.post("external_weights_upload_finish", json={"upload_id": uid})).json()
+    checkpoint = self.db.catalog.get_checkpoint(result["tinker_path"])
+    folder = Path(self.store.local_folder(checkpoint.version)[0])
+    self.assertEqual(checkpoint.size, sum((folder / name).stat().st_size for name in upload["urls"]))
+    self.assertEqual((folder / "adapter_model.safetensors").read_bytes(), b"adapter_model.safetensors")
 
   async def test_upload_publish_retry_survives_cancellation_sweep_and_cache_eviction(self):
     upload = (
@@ -518,7 +585,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       with self.assertRaisesRegex(OSError, "bucket offline"):
         await self.http.post("external_weights_upload_finish", json=finish)
     version = self.upload_row(uid).version
-    self.assertEqual(set(self.db.live_versions()), {version})
+    self.assertEqual(set(self.db.catalog.live_versions()), {version})
     reader = Store(self.store.root, str(self.path / "reader"))
     entered, proceed = threading.Event(), threading.Event()
     original = self.store.fs.pipe_file
@@ -537,7 +604,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
           await first
         self.assertEqual(reader.versions(), {version})
-        reader.sweep(reader.versions() - set(self.db.live_versions()), 0)
+        reader.sweep(reader.versions() - set(self.db.catalog.live_versions()), 0)
         second = asyncio.create_task(self.http.post("external_weights_upload_finish", json=finish))
       finally:
         proceed.set()
@@ -545,7 +612,7 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(result, (await self.http.post("external_weights_upload_finish", json=finish)).json())
     self.assertFalse(any((self.db.db.drafts / uid).glob("*.safetensors")))
     self.assertEqual(self.db.one("SELECT count(*) FROM checkpoints")[0], 1)
-    checkpoint = self.db.get_checkpoint(result["tinker_path"])
+    checkpoint = self.db.catalog.get_checkpoint(result["tinker_path"])
     self.assertEqual(checkpoint.size, sum(map(len, upload["urls"])))
     self.assertEqual(checkpoint.version, version)
     self.assertEqual((await self.http.put(upload["urls"]["adapter_config.json"], content=b"later")).status_code, 409)
@@ -559,9 +626,9 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     download = links["adapter_model.safetensors"]
     peer = Ledger(str(self.path / "ledger.db"))
     self.addAsyncCleanup(peer.aclose)
-    self.assertTrue(peer.delete_checkpoint(result["tinker_path"]))
-    reader.sweep(reader.versions() - set(peer.live_versions()), 0)
-    self.assertEqual(set(self.db.live_versions()), {version})
+    self.assertTrue(peer.catalog.delete_checkpoint(result["tinker_path"]))
+    reader.sweep(reader.versions() - set(peer.catalog.live_versions()), 0)
+    self.assertEqual(set(self.db.catalog.live_versions()), {version})
     data = await self.http.get(download, headers={"range": "bytes=0-3"})
     self.assertEqual((data.status_code, data.content), (206, b"adap"))
     self.assertEqual((await self.http.get(download.rsplit("/", 1)[0] + "/unknown")).status_code, 404)
@@ -573,6 +640,6 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       resumed = await other.get(download, headers={"range": "bytes=4-7"})
       self.assertEqual((resumed.status_code, resumed.content), (206, b"ter_"))
       with patch("time.time", return_value=time.time() + 7200):
-        self.assertEqual(set(peer.live_versions()), set())
+        self.assertEqual(set(peer.catalog.live_versions()), set())
         self.assertEqual((await other.get(download)).status_code, 404)
     self.assertEqual((await self.http.post("external_weights_upload_finish", json=finish)).status_code, 404)

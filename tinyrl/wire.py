@@ -50,7 +50,7 @@ def pack_stability(ids: np.ndarray, lps: np.ndarray) -> bytes:
   )
 
 
-def unpack_stability(raw: bytes) -> tuple[np.ndarray, np.ndarray]:
+def unpack_stability(raw: bytes | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   n, k = struct.unpack("<II", raw[:8])
   ids = np.frombuffer(raw, np.int32, n * k, 8).reshape(n, k)
   lps = np.frombuffer(raw, np.float32, n * k, 8 + 4 * n * k).reshape(n, k)
@@ -218,27 +218,20 @@ def encode_prompt_alt(
   n = max(0, prompt_len - 1)
   rng = np.random.default_rng(seed)
   toks, lps = np.zeros((n, k), np.int32), np.full((n, k), MASK_LOGPROB, np.float32)
-  for r in range(n):
-    row = prompt_rows[r + 1] if r + 1 < len(prompt_rows) else None
-    if not row:
-      continue
-    items = sorted(row.items(), key=lambda kv: -kv[1])
-    ids = np.array([t for t, _ in items], np.int32)
-    raw_lp = np.array([lp for _, lp in items], np.float64)
-    probs = np.exp(raw_lp - raw_lp.max())
-    probs /= probs.sum()
-    picks = rng.choice(len(ids), size=k, p=probs)
-    toks[r], lps[r] = ids[picks], raw_lp[picks].astype(np.float32)
+  for r, row in enumerate(prompt_rows[1:prompt_len]):
+    if row:
+      ids, scores = zip(*sorted(row.items(), key=itemgetter(1), reverse=True))
+      weights = np.exp(np.asarray(scores, np.float64) - max(scores))
+      picks = rng.choice(len(ids), size=k, p=weights / weights.sum())
+      toks[r], lps[r] = np.take(ids, picks), np.take(scores, picks)
   return toks, lps
 
 
 def pack_topk(dst, topk: tuple[np.ndarray, np.ndarray]) -> None:
-  tk_ids, tk_lps = topk
-  dst.token_ids, dst.logprobs = (
-    tk_ids.astype(np.int32, copy=False).tobytes(),
-    tk_lps.astype(np.float32, copy=False).tobytes(),
-  )
-  dst.k, dst.length = tk_ids.shape[-1], tk_ids.shape[0]
+  ids, lps = topk
+  dst.length, dst.k = ids.shape
+  dst.token_ids = np.asarray(ids, np.int32).tobytes()
+  dst.logprobs = np.asarray(lps, np.float32).tobytes()
 
 
 PROTO_DTYPES = {np.dtype(dtype): tag for tag, dtype in NUMPY_DTYPES.items()}

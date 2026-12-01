@@ -6,6 +6,7 @@ from unittest import mock
 
 import httpx
 import numpy as np
+from aiohttp import web
 
 from test.execution import TestNode
 from test.helpers import BusTest, FakeEngine, tiny
@@ -13,8 +14,9 @@ from tinyrl import wire
 from tinyrl.api.gateway import app
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
-from tinyrl.types import Op, Role, Run
-from tinyrl.workers.sampler import Out, Seq, encode
+from tinyrl.types import Charge, Cmd, Op, Role, Run
+from tinyrl.workers.accounting import Wave
+from tinyrl.workers.sampler import Out, Sampler, Seq, encode
 from tinyrl.workers.vllm import VLLM
 
 JOB = {
@@ -83,6 +85,87 @@ class TestSampler(BusTest):
     self.assertEqual(np.frombuffer(stk.token_ids, np.int32).tolist(), [7])
     self.assertEqual(np.frombuffer(stk.logprobs, np.float32).tolist(), [-0.5])
     self.assertEqual(res.sequences[0].stop_reason, pb.STOP_REASON_LENGTH)
+
+  async def test_custom_engine_receives_legacy_fields_as_ordinary_python_values(self):
+    seen = []
+
+    class Custom(FakeEngine):
+      async def sample(self, job, name):
+        seen.append(job)
+        return Out([Seq([4], [-0.5], [], False)], [])
+
+    sampler = Sampler("base", False, engine=Custom)
+    await sampler.start()
+    target = {"dtype": "int64", "shape": [1, 1], "data": [3]}
+    raw = {"prompt": [2, 3], "target_prompt_logprobs": target, "private_engine_option": {"nested": [1]}}
+    reply = await sampler.execute(Cmd("s", "1-1", Op.SAMPLE, json.dumps(raw).encode()))
+    self.assertTrue(reply.ok, reply.body)
+    [job] = seen
+    self.assertIsInstance(job, dict)
+    self.assertEqual(
+      (job["target_prompt_logprobs"], job["private_engine_option"], job["top_p"]), (target, {"nested": [1]}, 1.0)
+    )
+    await sampler.close()
+
+  async def test_throttled_native_reply_releases_its_gpu_before_converting_the_wire(self):
+    wave, charge = Wave(1), Charge()
+    arrived, resume = asyncio.Event(), asyncio.Event()
+    payload = json.dumps(
+      {
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": None,
+            "token_ids": [4],
+            "logprobs": {"token_logprobs": [-0.25], "top_logprobs": [{"token_id:4": -0.25, "token_id:3": -0.5}]},
+            "prompt_logprobs": [None, {"3": {"logprob": -1}}],
+          }
+        ]
+      }
+    ).encode()
+
+    async def stream(request):
+      fields = await request.json()
+      self.assertEqual((fields["prompt"], fields["seed"], fields["n"]), ([2, 3], 17, 1))
+      response = web.StreamResponse()
+      await response.prepare(request)
+      await response.write(payload[:17])
+      arrived.set()
+      await resume.wait()
+      await response.write(payload[17:])
+      await response.write_eof()
+      return response
+
+    app = web.Application()
+    app.router.add_post("/v1/completions", stream)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    self.addAsyncCleanup(runner.cleanup)
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    sampler = Sampler("base", False)
+    sampler.running = VLLM(f"http://127.0.0.1:{runner.addresses[0][1]}", "base", False)
+    self.addAsyncCleanup(sampler.close)
+    raw = b'{"prompt":[2,3],"seed":17,"prompt_logprobs":true,"topk_sample":2}'
+    from tinyrl.workers import vllm
+
+    parse = vllm.parse
+
+    def decode(*args):
+      self.assertEqual(wave.active, 0)
+      return parse(*args)
+
+    with mock.patch.object(vllm, "parse", decode):
+      task = asyncio.create_task(sampler.execute(Cmd("s", "1", Op.SAMPLE, raw), wave=wave, charge=charge))
+      try:
+        await asyncio.wait_for(arrived.wait(), 5)
+        self.assertEqual(wave.active, 1)
+      finally:
+        resume.set()
+      reply = await task
+    self.assertTrue(reply.ok, reply.body)
+    result = pb.SampleResponse.FromString(reply.body)
+    self.assertEqual(np.frombuffer(result.sequences[0].topk_sampled_logprobs.token_ids, np.int32).tolist(), [4, 3])
+    self.assertTrue(np.isnan(np.frombuffer(result.prompt_logprobs, np.float32)[0]))
 
   async def test_full_finetune_engine_restores_original_base_after_trained_weights(self):
     engine = VLLM("http://unused", "base", False, client=mock.AsyncMock())

@@ -14,15 +14,14 @@ from dataclasses import asdict, dataclass, replace
 import msgspec
 
 from tinyrl import types
-from tinyrl.control import samples, scheduler
-from tinyrl.control.catalog import KINDS
+from tinyrl.control import samples
+from tinyrl.control import scheduler as fleet
+from tinyrl.control.catalog import Catalog
 from tinyrl.control.db import COUNTERS, DB
 from tinyrl.control.inbox import PAYLOAD, Inbox, Sample
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import (
-  LORA_TARGETS,
-  Checkpoint,
   Completion,
   DetachRun,
   DisplacedError,
@@ -42,7 +41,7 @@ from tinyrl.types import (
   parse_uri,
 )
 
-LIVE_SECONDS, SESSION_GRACE, GC_S, TICK_MS = 30, getenv("SESSION_GRACE", 60), 10, getenv("TICK_MS", 100)
+SESSION_GRACE, GC_S, TICK_MS = getenv("SESSION_GRACE", 60), 10, getenv("TICK_MS", 100)
 REPLY_TTL, READ_REPLY_TTL, SESSION_TTL = getenv("REPLY_TTL", 3600), 60, getenv("SESSION_TTL", 7 * 24 * 3600)
 
 
@@ -58,10 +57,12 @@ class Ledger:
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
     self.sql, self.one = self.db.sql, self.db.one
     self.inbox = Inbox(self.db)
+    self.catalog = Catalog(self.db, self.inbox.sessions)
     until = time.monotonic() + LEASE_MS / 1000
     self.nodes = {n: Node(boot, until, NodeStatus(0)) for n, boot in self.sql("SELECT id,boot FROM live_nodes")}
-    self.schedule = scheduler or globals()["scheduler"].schedule
+    self.schedule = scheduler or fleet.schedule
     self.events, self.waiters = deque(maxlen=100_000), weakref.WeakValueDictionary()
+    self.peer_version = self.one("PRAGMA data_version")[0]
     self.plan_due = self.gc_due = self.sweep_due = 0.0
     self.seq = self.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
 
@@ -83,12 +84,7 @@ class Ledger:
     if u.role == Role.SAMPLER:
       self.inbox.sessions.setdefault(u.id, SamplingSession(u, created or time.time()))
       return
-    params = asdict(u) | dict(lora=json.dumps(u.lora), created=created or time.time(), status=status)
-    self.sql(
-      """INSERT OR IGNORE INTO training_runs(id,base_model,rank,session_id,lora,exclusive,gpus,account,created,status)
-      VALUES(:id,:base,:rank,:session,:lora,:exclusive,:gpus,:account,:created,:status)""",
-      params,
-    )
+    self.catalog.add_trainer(u, created, status)
 
   def create_run(self, run):
     with self.db:
@@ -111,52 +107,6 @@ class Ledger:
       if r.snapshot:
         fields["snapshot"] = r.snapshot
       return asdict(r.model) | fields
-
-  def heartbeat_session(self, sid, metadata=None, *, finish=False, finish_reason=None, **fields):
-    now = time.time()
-    with self.db:
-      if finish:
-        self.sql("UPDATE sessions SET seen=0,finish_reason=? WHERE id=? AND active", (finish_reason or "success", sid))
-      else:
-        params = dict(
-          sid=sid,
-          seen=now,
-          created=round(now, 6),
-          project=fields.get("project_id"),
-          name=fields.get("display_name"),
-          tags=json.dumps(metadata) if metadata else None,
-          user=json.dumps(fields["user_metadata"]) if "user_metadata" in fields else None,
-        )
-        self.sql(
-          """INSERT INTO sessions(id,active,seen,created,project_id,display_name,meta,user_meta)
-          VALUES(:sid,1,:seen,:created,coalesce(:project,'default'),:name,coalesce(:tags,'{}'),coalesce(:user,'{}'))
-          ON CONFLICT(id) DO UPDATE SET active=1,seen=:seen,finish_reason=NULL,project_id=coalesce(:project,project_id),
-          display_name=coalesce(:name,display_name),meta=coalesce(:tags,meta),user_meta=coalesce(:user,user_meta)""",
-          params,
-        )
-    if finish:
-      self.notify()
-
-  def get_session(self, sid):
-    if r := self.one("SELECT * FROM sessions WHERE id=?", (sid,)):
-      trainers = [r for (r,) in self.sql("SELECT id FROM training_runs WHERE session_id=? ORDER BY id", (sid,))]
-      samplers = sorted(r for r, row in self.inbox.sessions.items() if row.model.session == sid)
-      return {k: r[k] for k in ("created", "seen", "project_id", "display_name", "finish_reason")} | dict(
-        active=bool(r.active),
-        session_id=sid,
-        metadata=json.loads(r.meta),
-        user_metadata=json.loads(r.user_meta),
-        live=time.time() - r.seen < LIVE_SECONDS,
-        runs=sorted(trainers + samplers),
-        training_run_ids=trainers,
-        sampler_ids=samplers,
-      )
-
-  def session_metadata(self, sid):
-    return json.loads(r[0]) if (r := self.one("SELECT meta FROM sessions WHERE id=?", (sid,))) else {}
-
-  def assign_project(self, sid, project):
-    return bool(self.sql("UPDATE sessions SET seen=?,project_id=? WHERE id=?", (time.time(), project, sid)).rowcount)
 
   def end_session(self, sid):
     train = False
@@ -230,7 +180,7 @@ class Ledger:
       if volatile:
         session = row or SamplingSession(model, time.time())
         path = session.model.model_path
-        checkpoint = self.get_checkpoint(path) if path else None
+        checkpoint = self.catalog.get_checkpoint(path) if path else None
         expected = session.model.base, session.model.spec.lora
         incompatible = checkpoint and checkpoint.sampling_model(*expected) != expected
         value = Sample(
@@ -311,63 +261,6 @@ class Ledger:
       "SELECT id,owner_wid,claimed_at FROM commands WHERE run_id=? AND owner_wid IS NOT NULL ORDER BY seq", (rid,)
     )
     return flight_status(n, held, time.time())
-
-  def put_checkpoint(self, c):
-    rid, name = parse_uri(c.uri)
-    kind = name.partition("/")[0]
-    args = asdict(c) | dict(
-      rid=rid,
-      kind=KINDS.get(kind, kind),
-      public=bool(c.meta.get("public")),
-      base=c.meta.get("base"),
-      project=c.meta.get("project_id"),
-      meta=json.dumps(c.meta),
-    )
-    self.sql(
-      """INSERT OR REPLACE INTO checkpoints VALUES(:uri,:rid,:kind,:version,:size,:time,:expires_at,:owned,:public,:base,:project,:meta)""",
-      args,
-    )
-
-  def bind_weights(self, run, checkpoint):
-    self.insert_model(run, checkpoint.time, "saved")
-    self.put_checkpoint(checkpoint.for_run(run))
-    return checkpoint.uri
-
-  def list_checkpoints(self, run=None):
-    where = "" if run is None else " AND run_id=:r"
-    order = "time DESC,uri DESC" if run is None else "time,rowid"
-    rows = self.sql(
-      f"SELECT * FROM checkpoints WHERE (expires_at IS NULL OR expires_at>:t){where} ORDER BY {order}",
-      dict(t=time.time(), r=run),
-    )
-    return [r.checkpoint for r in rows]
-
-  def get_checkpoint(self, uri):
-    parse_uri(uri)
-    if r := self.one(
-      "SELECT * FROM checkpoints WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (uri, time.time())
-    ):
-      return r.checkpoint
-
-  def live_versions(self):
-    with self.db:
-      roots = {v for s in self.inbox.sessions.values() for v in s.streams if v}
-      roots.update(
-        v
-        for (v,) in self.sql(
-          """
-        SELECT version FROM checkpoints UNION ALL SELECT snapshot FROM training_runs WHERE status='saved'
-        UNION ALL SELECT version FROM commands UNION ALL SELECT snapshot FROM commands
-        UNION ALL SELECT version FROM transfers WHERE expires>:now OR (json_type(files)='object' AND writing_draft(token))
-        UNION ALL SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>:now
-      """,
-          {"now": time.time()},
-        )
-        if v
-      )
-      for (raw,) in self.sql("SELECT stab FROM commands WHERE stab IS NOT NULL"):
-        roots.update(ref[0] for ref in msgspec.msgpack.decode(raw).values() if not isinstance(ref, bytes))
-      return sorted({v.partition("@")[0] for v in roots})
 
   def delete_run(self, rid, owned=False):
     with self.db:
@@ -502,7 +395,7 @@ class Ledger:
         )
       if not c.sample:
         if result.checkpoint and reply.ok:
-          self.put_checkpoint(result.checkpoint.for_run(self.model(c.run)))
+          self.catalog.put_checkpoint(result.checkpoint, self.model(c.run))
         if c.op == Op.DELETE_MODEL and reply.ok:
           self.delete_run(c.run, True)
         elif result.residency and result.residency.revision == key and owner:
@@ -591,42 +484,8 @@ class Ledger:
       req_id, lambda: self.inbox.read_reply(req_id, sample, min(REPLY_TTL, READ_REPLY_TTL)), timeout
     )
 
-  def checkpoint_version(self, uri: str) -> str:
-    if ckpt := self.get_checkpoint(uri):
-      return ckpt.version
-    raise ValueError(f"no checkpoint at {uri}")
-
-  def import_weights(self, uid, request, version, size):
-    lora = request.get("lora_config") or {}
-    rank = int(lora.get("rank", 16))
-    run = Run(str(uuid.UUID(uid)), request["base_model"], rank, lora=lora)
-    meta = {
-      "optimizer": False,
-      "flags": {k: bool(lora.get(k, True)) for k in LORA_TARGETS},
-    }
-    if project := request.get("destination_project_id"):
-      meta["project_id"] = project
-    c = Checkpoint(f"tinker://{run.id}/external_weights/uploaded", version, size, time.time(), meta=meta)
-    with self.db:
-      return self.bind_weights(run, c)
-
-  def copy_weights(self, req, ttl):
-    sid, seq = req.get("session_id"), req.get("model_seq_id")
-    rid = f"{sid}-{seq}" if sid and seq is not None else str(uuid.uuid4())
-    with self.db:
-      if (src := self.get_checkpoint(req["source_path"])) is None:
-        raise LookupError(f"no checkpoint {req['source_path']}")
-      parent, kind = parse_uri(src.uri)
-      base, rank, lora = src.definition(self.model(parent))
-      run = Run(rid, base, rank or 0, sid or "", lora=lora)
-      uri = f"tinker://{rid}/{kind.partition('/')[0]}/copy-{uuid.uuid4().hex[:8]}"
-      project = req.get("destination_project_id")
-      meta = src.meta | ({"project_id": project} if project else {})
-      now = time.time()
-      return self.bind_weights(run, Checkpoint(uri, src.version, src.size, now, now + ttl if ttl else None, meta=meta))
-
   def state(self):
-    return scheduler.State(self)
+    return fleet.State(self)
 
   def available_gpus(self):
     return {n: h.status.gpus for n, h in self.nodes.items() if h.status.gpus and not h.status.draining}
@@ -712,7 +571,7 @@ class Ledger:
       plan.release.update(commits)
       if st.want_sweep and now >= self.sweep_due:
         self.sweep_due = now + SWEEP_S
-        plan = replace(plan, sweep=self.live_versions())
+        plan = replace(plan, sweep=self.catalog.live_versions())
       return plan
 
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
@@ -738,29 +597,6 @@ class Ledger:
   def finish(self, node, boot, wid, rid, rep, ch=None, *, revision=None, **effects):
     with self.node_command(node, boot):
       return self.settle(rid, (wid, node, boot), Completion(rep, ch, residency=Residency(revision=revision), **effects))
-
-  def edit_checkpoint(self, uri, sql, values=()):
-    parse_uri(uri)
-    with self.db:
-      return (
-        self.db.execute(
-          sql + " WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (*values, uri, time.time())
-        ).rowcount
-        > 0
-      )
-
-  def publish_checkpoint(self, uri, public):
-    return self.edit_checkpoint(
-      uri,
-      "UPDATE checkpoints SET public=?,meta=json_set(meta,'$.public',json(?))",
-      (public, "true" if public else "false"),
-    )
-
-  def set_checkpoint_ttl(self, uri, ttl):
-    return self.edit_checkpoint(uri, "UPDATE checkpoints SET expires_at=?", (time.time() + ttl if ttl else None,))
-
-  def delete_checkpoint(self, uri):
-    return self.edit_checkpoint(uri, "DELETE FROM checkpoints")
 
   @contextlib.contextmanager
   def node_command(self, node, boot, *, register=False):
@@ -808,7 +644,23 @@ class Ledger:
     self.plan_due = time.monotonic() + TICK_MS / 1000
     return []
 
+  def wake_peer_waiters(self):
+    """SQLite's data version changes only when another connection commits."""
+    if self.waiters and (version := self.one("PRAGMA data_version")[0]) != self.peer_version:
+      self.peer_version = version
+      keys = [key for key in self.waiters if isinstance(key, str)]
+      if keys:
+        for (req,) in self.sql(
+          """SELECT id FROM replies WHERE id IN (SELECT value FROM json_each(?))
+             AND (expires>? OR EXISTS(SELECT 1 FROM commands WHERE id=replies.id))""",
+          (json.dumps(keys), time.time()),
+        ):
+          self.notify(req)
+      if None in self.waiters and self.one("SELECT 1 FROM ready_trainers LIMIT 1"):
+        self.notify()
+
   def maintain(self):
+    self.wake_peer_waiters()
     self.expire_nodes()
     now, mono = time.time(), time.monotonic()
     for (sid,) in list(self.sql("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,))):
@@ -817,7 +669,7 @@ class Ledger:
       if self.one(
         "SELECT 1 FROM accounts WHERE (lag!=0 OR service!=seen OR weight!=1) AND (service!=seen OR lag>0) LIMIT 1"
       ):
-        scheduler.service_budget(self, scheduler.State(self, planning=True), ())
+        fleet.service_budget(self, fleet.State(self, planning=True), ())
       self.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
       if mono >= self.gc_due:
         self.gc_due = mono + GC_S

@@ -66,13 +66,6 @@ class Trainer:
   def load_run(self, run: Run | str, version: str | None, optimizer: bool, gradients: bool) -> None:
     self.call_model("restore_checkpoint", run, self.store.weight_files(version), optimizer, gradients)
 
-  def read_stability(self, slices: dict | None) -> dict[str, bytes] | None:
-    if not slices:
-      return None
-    refs = {v[0] for v in slices.values() if not isinstance(v, bytes)}
-    blobs = {ref: self.store.get_blob(ref) for ref in refs}
-    return {sid: v if isinstance(v, bytes) else blobs[v[0]][v[1] : v[1] + v[2]] for sid, v in slices.items()}
-
   @span("trainer.execute")
   def execute(self, cmd: Cmd) -> Completion:
     run, snapshot = cmd.model, cmd.snapshot
@@ -93,7 +86,7 @@ class Trainer:
         self.model.runs[cmd.run].observe(snapshot=snapshot)
 
       if cmd.op == Op.FORWARD_BACKWARD:
-        logprobs, metrics = self.call_model("forward_request", cmd, self.read_stability(cmd.stability))
+        logprobs, metrics = self.call_model("forward_request", cmd, self.store.root, self.store.cache_root)
         reply = Reply(True, wire.PROTO, wire.output(logprobs, metrics))
       else:
         args = json.loads(cmd.body)

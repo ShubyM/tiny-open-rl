@@ -71,7 +71,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     runs = [Run(f"samp-{i}", "base", 1, model_path=uri, role=Role.SAMPLER) for i in range(48)]
     await self.pull("node", 1)
     for version in ("early", "late"):
-      self.ledger.put_checkpoint(Checkpoint(uri, version, 8, meta={"base": "base", "rank": 1}))
+      self.ledger.catalog.put_checkpoint(Checkpoint(uri, version, 8, meta={"base": "base", "rank": 1}))
       for run in runs:
         self.submit(run, Op.SAMPLE)
 
@@ -116,7 +116,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     await self.pull("zeta", 1)
 
     uri = "tinker://trainer/sampler_weights/step"
-    self.ledger.put_checkpoint(Checkpoint(uri, "v", 10, meta={"base": "base", "rank": 1}))
+    self.ledger.catalog.put_checkpoint(Checkpoint(uri, "v", 10, meta={"base": "base", "rank": 1}))
     sample = self.submit(Run("sampler", "base", 1, model_path=uri, role=Role.SAMPLER), Op.SAMPLE)
     self.assertEqual((await self.pull("alpha", 1, busy)).stage, ())
     self.assertEqual((await self.pull("zeta", 1)).stage, ("v",))
@@ -195,7 +195,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
       for r in ("x", "y"):
         uri = f"tinker://parent/sampler_weights/{r}"
         with self.ledger.db:
-          self.ledger.put_checkpoint(Checkpoint(uri, r, 0))
+          self.ledger.catalog.put_checkpoint(Checkpoint(uri, r, 0))
         self.submit(Run(r, "m", 0, role=Role.SAMPLER, model_path=uri), Op.SAMPLE)
       [one] = (await self.pull("a", 1, versions=("x", "y"))).grants
       [two] = (await self.pull("b", 1, versions=("x", "y"))).grants

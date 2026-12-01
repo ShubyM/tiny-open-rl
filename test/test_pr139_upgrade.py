@@ -58,15 +58,16 @@ class TestPR139Migration(unittest.TestCase):
     self.assertEqual(bus.get_run("r")["owner"], list(owner))
     self.assertEqual({k: row[k] for k in COUNTERS}, dict(steps=3, failed=1, cmds=6, tokens=9, busy_ms=25, wait_ms=4))
     self.assertEqual((bus.record("deleted").status, bus.record("deleted").deleted_at), ("deleted", NOW - 1))
-    session = bus.get_session("sess")
+    session = bus.catalog.get_session("sess")
     self.assertEqual(
       (session["metadata"], session["user_metadata"], session["project_id"], session["display_name"]),
       ({"tag": "blue"}, {"epoch": 2}, "project", "example"),
     )
     self.assertEqual(
-      (bus.get_session("finished")["active"], bus.get_session("finished")["finish_reason"]), (False, "success")
+      (bus.catalog.get_session("finished")["active"], bus.catalog.get_session("finished")["finish_reason"]),
+      (False, "success"),
     )
-    ck = bus.get_checkpoint("tinker://r/weights/alpha/beta")
+    ck = bus.catalog.get_checkpoint("tinker://r/weights/alpha/beta")
     self.assertEqual((ck.version, ck.size, ck.time, ck.expires_at, ck.owned), ("ver-f@peer", 1043, NOW - 1, 3e9, True))
     self.assertEqual(ck.meta, dict(base="tiny", rank=4, public=True, project_id="project", flags={"train_attn": True}))
     claimed, queued, done = (f"r/2700000000000-{i}" for i in (1, 2, 3))

@@ -31,7 +31,7 @@ from filelock import Timeout
 if TYPE_CHECKING:
   import torch
 
-from tinyrl.helpers import atomic_dir, directory_lock, getenv, publish_directory, span
+from tinyrl.helpers import cached_directory, directory_lock, getenv, publish_directory, span
 
 CKPT = getenv("CKPT", "/tmp/tinyrl")
 CKPT_CACHE = getenv("CKPT_CACHE", "/tmp/tinyrl-cache")
@@ -268,7 +268,23 @@ class Store:
     return ref
 
   def get_blob(self, reference: str) -> bytes:
-    return Path(self.local_folder(reference)[0], "blob.bin").read_bytes()
+    return self.read_cached(reference, lambda folder: (folder / "blob.bin").read_bytes())
+
+  def read_stability(self, records):
+    """Map each object once per rank. Each sequence keeps its slice alive through cache eviction."""
+    import numpy as np
+
+    @functools.cache
+    def blob(version):
+      return self.read_cached(version, lambda folder: np.memmap(folder / "blob.bin", mode="r", dtype=np.uint8))
+
+    def read(record):
+      if isinstance(record, bytes):
+        return record
+      version, offset, length = record
+      return blob(version)[offset : offset + length]
+
+    return {sequence: read(record) for sequence, record in records.items()}
 
   def write_bucket(self, dest, folder, manifest):
     names = json.loads(manifest)
@@ -313,9 +329,14 @@ class Store:
       raise ValueError(f"no checkpoint for version {version!r}")
     folder = self.objects / version
     if folder.is_dir():
-      if self.remote:
-        os.utime(folder)
-      return local(folder)
+      try:
+        if self.remote:
+          os.utime(folder)
+        return local(folder)
+      except FileNotFoundError:
+        if not self.remote:
+          raise
+        # Eviction may have removed a member before removing the directory. Reopen a complete remote copy.
     if not self.remote:
       raise ValueError(f"no checkpoint for version {version}")
 
@@ -336,7 +357,7 @@ class Store:
       raise ValueError(f"version {version} has not landed" + (f", and {peer} failed to copy" if peer else ""))
     return read(self.fs, dest, "manifest.json")
 
-  def local_folder(self, reference: str) -> tuple[str, str]:
+  def read_cached(self, reference, read):
     def copy(folder, fs, prefix, names):
       def fill(tmp):
         parallel(lambda n: fs.get_file(f"{prefix}/{n}", f"{tmp}/{n}"), names)
@@ -344,9 +365,13 @@ class Store:
         marker.write_text(json.dumps(names))
         marker.replace(folder.with_suffix(".manifest"))
 
-      return atomic_dir(str(folder), fill)
+      with cached_directory(folder, fill):
+        return read(folder)
 
-    folder = self.read_files(reference, str, copy)
+    return self.read_files(reference, read, copy)
+
+  def local_folder(self, reference: str) -> tuple[str, str]:
+    folder = self.read_cached(reference, str)
     return folder, Path(folder).name
 
   def filenames(self, reference):
@@ -401,14 +426,19 @@ class Store:
     if not os.path.isdir(self.cache):
       return
     limit = CACHE_BYTES or shutil.disk_usage(self.cache).total // 2
-    found = [
-      e for e in os.scandir(self.cache) if e.is_dir() and object_id(e.name) and not os.path.exists(f"{e.path}.upload")
-    ]
-    size = {e.path: sum(f.stat().st_size for f in os.scandir(e.path)) for e in found}
-    total = sum(size.values())
-    for e in sorted(found, key=lambda e: e.stat().st_mtime):
+    entries = []
+    for folder in Path(self.cache).iterdir():
+      if object_id(folder.name) and folder.is_dir() and not folder.with_suffix(".upload").exists():
+        # Another process may evict this version during the size survey.
+        with contextlib.suppress(FileNotFoundError):
+          size = sum(member.stat().st_size for member in folder.iterdir())
+          entries.append((folder.stat().st_mtime, size, folder))
+    total = sum(size for _, size, _ in entries)
+    for _, size, folder in sorted(entries):
       if total <= limit:
         break
-      shutil.rmtree(e.path, ignore_errors=True)
-      Path(e.path + ".manifest").unlink(missing_ok=True)
-      total -= size[e.path]
+      with contextlib.suppress(Timeout), directory_lock(folder).acquire(timeout=0):
+        if not folder.with_suffix(".upload").exists():
+          shutil.rmtree(folder, ignore_errors=True)
+          folder.with_suffix(".manifest").unlink(missing_ok=True)
+          total -= size

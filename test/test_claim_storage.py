@@ -19,13 +19,13 @@ class TestClaimStorage(BusTest):
     second = self.bus.submit_command("s", Op.SAMPLE, b"{}")
     [replay] = [g for g in (await self.bus.take("east", "boot1", staged)).grants if g.work]
     self.assertEqual(replay, initial)
-    self.assertIn("first", self.bus.live_versions())
+    self.assertIn("first", self.bus.catalog.live_versions())
 
     self.bus.nodes["east"].until = 0
     [retry] = [g for g in (await self.bus.take("west", "boot2", staged)).grants if g.work]
     self.assertEqual([(w.request_id, w.version) for w in retry.work], [(first, "first")])
     self.assertTrue(self.bus.finish("west", "boot2", retry.worker, first, OK, attempt=retry.work[0].attempt))
-    self.assertNotIn("first", self.bus.live_versions())
+    self.assertNotIn("first", self.bus.catalog.live_versions())
     [new] = [g for g in (await self.bus.take("west", "boot2", staged)).grants if g.work]
     self.assertEqual([(w.request_id, w.version) for w in new.work], [(second, "second")])
 

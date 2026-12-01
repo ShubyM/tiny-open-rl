@@ -390,7 +390,7 @@ class Stress(BusTest):
     self.finished.append(run)
 
   async def compare(self, run: str, uri: str, ref: Model) -> None:
-    version = self.bus.checkpoint_version(uri)
+    version = self.bus.catalog.get_checkpoint(uri).version
     want, _ = ref.state_dict(run)
     for _ in range(100):  # the save may still be on its way from the node that made it to the bucket
       for node in list(self.nodes.values()):
@@ -483,7 +483,8 @@ class Stress(BusTest):
         + [rid for s in self.bus.inbox.sessions.values() for rid in s.calls]
       ),
       "unexpected version pins": sorted(
-        set(self.bus.live_versions()) - {c.version.partition("@")[0] for c in self.bus.list_checkpoints()}
+        set(self.bus.catalog.live_versions())
+        - {c.version.partition("@")[0] for c in list(self.bus.catalog.checkpoint_rows())}
       ),
       "owners": [r for r in trainers if (row := self.bus.record(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},

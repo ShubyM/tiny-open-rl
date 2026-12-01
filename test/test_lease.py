@@ -209,7 +209,7 @@ class TestLease(BusTest):
     tensors, meta = self.store.get(version)
     self.assertTrue(tensors)
     self.assertTrue(meta["optimizer"])
-    self.assertIn(version.partition("@")[0], self.bus.live_versions())
+    self.assertIn(version.partition("@")[0], self.bus.catalog.live_versions())
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ class TestTinkerSDK(unittest.TestCase):
       async def published() -> Checkpoint | None:
         db = Ledger(env["TINYRL_DB"])
         try:
-          return db.get_checkpoint(sampler_path)
+          return db.catalog.get_checkpoint(sampler_path)
         finally:
           await db.aclose()
 

@@ -47,15 +47,16 @@ The gateway reads and extends PR #139’s SQLite tables in place on first startu
 
 - **Training and sampling state.** SQLite owns the training FIFO, its current worker claim and the published result. Each sampling session owns its in-memory queue. Sampling returns HTTP 429 when the queue is full and HTTP 410 when a reply has been evicted. [Ledger](tinyrl/control/ledger.py) · [Inbox](tinyrl/control/inbox.py)
 - **Fleet scheduling.** On each pull the scheduler matches queued work to GPU blocks across the fleet, using measured GPU time to order accounts and runs. The requesting node receives its grants and any checkpoint or parking instructions. A trainer can publish its snapshot and change hosts when local capacity changes or its account has waited for service. The scheduling API lists a sampling session as soon as it is created. Its worker list stays empty until a compatible sampler is observed or receives a grant. Idle sessions list compatible workers already in the fleet. [Scheduler](tinyrl/control/scheduler.py)
-- **Trainers, samplers, and store:** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward, fp32 master weights + AdamW state, `cispo`/`dro`/`gspo`/`stable_reinforce` losses, and pinned host-memory parking. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) handles immutable `safetensors` checkpoints across local cache, peer HTTP, and async bucket uploads. SQLite records top-k inputs from the accepted sample and pins them when a `stable_reinforce` command is queued.
+- **Trainers, samplers, and storage.** Trainers run as isolated synchronous PyTorch/PEFT processes (FSDP via `torchrun` across multiple GPUs) with bf16 forward passes, fp32 master weights, and AdamW. They support `cispo`, `dro`, `gspo`, and `stable_reinforce`. Idle trainers can move their weights and gradients to host memory. Samplers drive isolated vLLM processes (with optional CRIU snapshots). [store.py](tinyrl/storage/store.py) handles immutable `safetensors` checkpoints across local cache, peer HTTP, and async bucket uploads. SQLite records top-k inputs from the accepted sample and pins them when a `stable_reinforce` command is queued.
 
 ## Code layout
 
-`tinyrl/` is kept small (`python sz.py` counts token-bearing lines). Start with [ledger.py](tinyrl/control/ledger.py) and [node.py](tinyrl/node.py).
+`tinyrl/` is kept small (`python sz.py` counts token-bearing lines). Follow a training call from [the gateway](tinyrl/api/gateway.py) through [the ledger](tinyrl/control/ledger.py) to [the node](tinyrl/node.py). Session and checkpoint operations live in [the catalog](tinyrl/control/catalog.py).
 
 | File | Responsibility |
 |---|---|
-| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Sessions, runs, checkpoints, node leases, and fenced exchanges |
+| [tinyrl/control/ledger.py](tinyrl/control/ledger.py) | Trainer and sampler request lifecycle, node leases, and fenced completions |
+| [tinyrl/control/catalog.py](tinyrl/control/catalog.py) | Durable session and checkpoint records, search, and version references |
 | [tinyrl/control/inbox.py](tinyrl/control/inbox.py) | Model queues, physical claims, replies and request deduplication |
 | [tinyrl/control/samples.py](tinyrl/control/samples.py) | Bounded sampling replies and per-client completion cursors |
 | [tinyrl/control/db.py](tinyrl/control/db.py) | Native SQLite schema, transactions, and indexed access to durable records |
@@ -66,6 +67,7 @@ The gateway reads and extends PR #139’s SQLite tables in place on first startu
 | [tinyrl/workers/process.py](tinyrl/workers/process.py) | Private Unix IPC and owned process-group supervision |
 | [tinyrl/control/estimator.py](tinyrl/control/estimator.py) | Framework-free model memory and GPU-width estimation |
 | [tinyrl/api/gateway.py](tinyrl/api/gateway.py) | Tinker HTTP routes, the `/internal/take` RPC, and `/metrics` |
+| [tinyrl/api/resources.py](tinyrl/api/resources.py) | Session and checkpoint routes and expiring weight transfers |
 | [tinyrl/wire.py](tinyrl/wire.py) | Tinker protobufs, numpy encoding, and stability packing |
 | [tinyrl/types.py](tinyrl/types.py) | Domain types, node observations, and GPU grants |
 | [tinyrl/workers/trainer.py](tinyrl/workers/trainer.py) | Synchronous trainer command loop and checkpoint metadata |

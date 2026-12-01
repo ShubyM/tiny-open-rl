@@ -269,7 +269,7 @@ class TestMultiNodeExecution(BusTest):
     for r in (r1, r2):
       uri = f"tinker://{r}/weights/after-rebalance"
       await self.run_cmd(r, Op.SAVE_WEIGHTS, json.dumps({"uri": uri}).encode())
-      version = self.bus.checkpoint_version(uri)
+      version = self.bus.catalog.get_checkpoint(uri).version
       actual, _ = await asyncio.to_thread(self.nodes[0].store.get, version)
       torch.testing.assert_close(actual, expected)
 

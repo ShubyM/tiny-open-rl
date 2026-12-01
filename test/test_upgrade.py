@@ -82,7 +82,7 @@ class TestPopulatedUpgrade(BusTest):
     self.assertEqual(self.bus.queued_and_in_flight("s"), {"live": True, "queued": 0, "in_flight": []})
 
   async def test_persisted_metadata_and_trainer_replies_survive_db_reopen(self):
-    self.bus.heartbeat_session("sess-1", {"sdk": "0.39"})
+    self.bus.catalog.heartbeat_session("sess-1", {"sdk": "0.39"})
     self.bus.create_run(Run("t", "base", 8, session="sess-1", role=Role.TRAINER))
     self.seed_checkpoint("tinker://t/weights/v1", 42, version="ver-1")
     req = self.bus.submit_command("t", Op.OPTIM_STEP, b"{}", seq_id=7)
@@ -92,7 +92,7 @@ class TestPopulatedUpgrade(BusTest):
     await self.bus.aclose()
 
     self.bus = Ledger(self.db_path)
-    self.assertEqual(self.bus.get_session("sess-1")["metadata"], {"sdk": "0.39"})
-    self.assertEqual(self.bus.checkpoint_version("tinker://t/weights/v1"), "ver-1")
+    self.assertEqual(self.bus.catalog.get_session("sess-1")["metadata"], {"sdk": "0.39"})
+    self.assertEqual(self.bus.catalog.get_checkpoint("tinker://t/weights/v1").version, "ver-1")
     self.assertEqual(await self.bus.wait_for_reply(req, 0), OK)
     self.assertEqual(self.bus.seen_request("t", 7), req)

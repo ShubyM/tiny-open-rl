@@ -63,7 +63,9 @@ class BusTest(unittest.IsolatedAsyncioTestCase):
     now = time.time()
     exp = now + ttl if ttl else None
     with self.bus.db:
-      self.bus.put_checkpoint(Checkpoint(uri, version or uuid.uuid4().hex, size, now, exp, bool(owned), meta or {}))
+      self.bus.catalog.put_checkpoint(
+        Checkpoint(uri, version or uuid.uuid4().hex, size, now, exp, bool(owned), meta or {})
+      )
 
   async def asyncSetUp(self):
     self.renewal_tasks = []

@@ -340,6 +340,35 @@ class TestStore(unittest.TestCase):
     saver.upload_pending_saves()
     self.assertTrue(torch.equal(loader.get(version)[0]["w"], torch.ones(4)))
 
+  def test_blob_read_reopens_the_bucket_when_another_process_is_evicting_its_local_copy(self):
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from tinyrl.helpers import directory_lock
+
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor() as pool:
+      store = Store(f"file://{tmp}/bucket", cache=f"{tmp}/cache")
+      payload = b"immutable sampler scores"
+      version = store.put_blob(payload, durable=True)
+      local = Path(store.cached_folder(version))
+      checked = threading.Event()
+      exists = store.fs.exists
+
+      def check_bucket(path):
+        checked.set()
+        return exists(path)
+
+      with patch.object(store.fs, "exists", side_effect=check_bucket):
+        with directory_lock(local):
+          (local / "blob.bin").unlink()
+          result = pool.submit(store.get_blob, version)
+          result.add_done_callback(lambda _: checked.set())
+          self.assertTrue(checked.wait(3))
+          shutil.rmtree(local)
+        self.assertEqual(result.result(timeout=3), payload)
+
   def test_trim_cache_keeps_unuploaded_saves_and_evicts_oldest_uploaded(self):
     from unittest.mock import patch
 
@@ -361,13 +390,13 @@ class TestRegistry(BusTest):
     other = Checkpoint("tinker://r/weights/keep", "keep", 1, time=1.0)
     with self.bus.db:
       for row in (saved, other):
-        self.bus.put_checkpoint(row)
-    self.assertEqual(self.bus.checkpoint_version(saved.uri), "saved")
-    self.assertEqual(self.bus.checkpoint_version(other.uri), "keep")
-    self.assertTrue(self.bus.set_checkpoint_ttl(saved.uri, -1))
+        self.bus.catalog.put_checkpoint(row)
+    self.assertEqual(self.bus.catalog.get_checkpoint(saved.uri).version, "saved")
+    self.assertEqual(self.bus.catalog.get_checkpoint(other.uri).version, "keep")
+    self.assertTrue(self.bus.catalog.set_checkpoint_ttl(saved.uri, -1))
     self.bus.maintain()
-    self.assertIsNone(self.bus.get_checkpoint(saved.uri))
-    self.assertEqual(self.bus.get_checkpoint(other.uri), other)
+    self.assertIsNone(self.bus.catalog.get_checkpoint(saved.uri))
+    self.assertEqual(self.bus.catalog.get_checkpoint(other.uri), other)
 
   async def test_deletion_wins_over_concurrent_ttl_updates(self):
     run = new_id()
@@ -378,16 +407,16 @@ class TestRegistry(BusTest):
     [a] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
     [w] = a.work
     for _ in range(20):
-      self.bus.set_checkpoint_ttl(uri, 600)
+      self.bus.catalog.set_checkpoint_ttl(uri, 600)
     self.bus.finish("n1", "b1", a.worker, w.request_id, Reply(True, "application/json", b"{}"))
-    self.assertFalse(self.bus.set_checkpoint_ttl(uri, 600))
-    self.assertIsNone(self.bus.get_checkpoint(uri))
+    self.assertFalse(self.bus.catalog.set_checkpoint_ttl(uri, 600))
+    self.assertIsNone(self.bus.catalog.get_checkpoint(uri))
 
   async def test_stale_writer_cannot_replace_published_bytes_on_disk_or_in_bucket(self):
 
     def sweep(store: Store, grace: float) -> None:
       unused = store.versions()
-      unused.difference_update(self.bus.live_versions())
+      unused.difference_update(self.bus.catalog.live_versions())
       store.sweep(unused, grace)
 
     for root in (tempfile.mkdtemp(), f"file://{tempfile.mkdtemp()}"):
@@ -417,14 +446,14 @@ class TestRegistry(BusTest):
         with self.assertRaises(FencedError):
           self.bus.finish("n1", b1, a1.worker, w1.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
         reader = Store(root, cache=tempfile.mkdtemp())
-        published = self.bus.checkpoint_version(uri)
+        published = self.bus.catalog.get_checkpoint(uri).version
         self.assertEqual(published, winner)
         torch.testing.assert_close(reader.get(published)[0]["w"], torch.ones(2))
         sweep(reader, grace=600)
         self.assertEqual(reader.versions(), {abandoned, version})
         sweep(reader, grace=0)
         self.assertEqual(reader.versions(), {version})
-        self.bus.delete_checkpoint(uri)
+        self.bus.catalog.delete_checkpoint(uri)
         sweep(reader, grace=0)
         self.assertEqual(reader.versions(), set())
         self.bus.expire_node("n2", b2)
@@ -434,7 +463,7 @@ class TestRegistry(BusTest):
     kept, dropped = (store.put({"w": torch.ones(1)}) for _ in range(2))
     self.seed_checkpoint("tinker://r/weights/kept", 1, version=kept)
     unused = store.versions()
-    unused.difference_update(self.bus.live_versions())
+    unused.difference_update(self.bus.catalog.live_versions())
     store.sweep(unused, 0)
     self.assertTrue(os.path.isdir(f"{store.cache}/{kept}"))
     self.assertTrue(os.path.exists(f"{store.cache}/{kept}.upload"))

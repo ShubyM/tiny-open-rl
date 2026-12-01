@@ -36,20 +36,27 @@ def publish_directory(dest: Path, scratch: Path, mode=0o777):
     shutil.rmtree(scratch, ignore_errors=True)
 
 
+@contextmanager
+def cached_directory(dest: Path, fill, *, mode=0o700):
+  """Keep an immutable cache directory present while the caller opens its files."""
+  with directory_lock(dest):
+    if not dest.is_dir():
+      scratch = dest.with_name(f"{dest.name}.building")
+      shutil.rmtree(scratch, ignore_errors=True)
+      try:
+        with publish_directory(dest, scratch, mode):
+          fill(str(scratch))
+      except OSError:
+        if not dest.is_dir():  # A publisher using the older cache protocol can win the rename.
+          raise
+    yield dest
+
+
 def atomic_dir(folder: str, fill, *, mode=0o700) -> str:
-  """Let one producer fill an immutable cache entry, including after a previous producer died."""
   dest = Path(folder)
   if not dest.is_dir():
-    with directory_lock(dest):
-      if not dest.is_dir():
-        scratch = dest.with_name(f"{dest.name}.building")
-        shutil.rmtree(scratch, ignore_errors=True)
-        try:
-          with publish_directory(dest, scratch, mode):
-            fill(str(scratch))
-        except OSError:
-          if not dest.is_dir():  # A publisher using the older cache protocol can win the rename.
-            raise
+    with cached_directory(dest, fill, mode=mode):
+      pass
   return folder
 
 

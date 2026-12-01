@@ -13,7 +13,6 @@ from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Cmd, Completion, Op, Role, Run
 from tinyrl.workers.sampler import Out, Sampler, Seq
-from tinyrl.workers.trainer import Trainer
 
 
 class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
@@ -39,9 +38,10 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       a, b = reply.stability.values()
       self.assertEqual((a[0], a[1] + a[2]), (b[0], b[1]))
       legacy = wire.pack_stability(np.array([[1]]), np.array([[-1.0]]))
-      with patch.object(store, "get_blob", wraps=store.get_blob) as fetched:
-        records = Trainer(store=store).read_stability({"legacy": legacy, **reply.stability})
-      fetched.assert_called_once_with(a[0])
+      with patch.object(store, "read_cached", wraps=store.read_cached) as fetched:
+        records = store.read_stability({"legacy": legacy, **reply.stability})
+      fetched.assert_called_once()
+      self.assertEqual(fetched.call_args.args[0], a[0])
       self.assertEqual([wire.unpack_stability(raw)[0].item() for raw in records.values()], [1, 2, 3])
 
   async def test_late_attempt_cannot_publish_its_tokens_as_training_inputs(self):

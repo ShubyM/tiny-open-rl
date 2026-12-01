@@ -56,13 +56,13 @@ class TestAtomicRequests(BusTest):
     self.assertFalse(self.bus.events)
 
   def test_session_expiry_only_drops_samples_after_committing_its_durable_changes(self):
-    self.bus.heartbeat_session("client")
+    self.bus.catalog.heartbeat_session("client")
     run = Run("samp-client", "base", 2, session="client", role=Role.SAMPLER)
     req = self.bus.submit_command(run, Op.SAMPLE, {})
     self.bus.sql("CREATE TEMP TRIGGER reject_expiry BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'failed'); END")
     with self.assertRaises(sqlite3.IntegrityError):
       self.bus.end_session("client")
-    self.assertTrue(self.bus.get_session("client")["active"])
+    self.assertTrue(self.bus.catalog.get_session("client")["active"])
     self.assertEqual(self.bus.queued_and_in_flight(run.id), {"live": True, "queued": 1, "in_flight": []})
     self.assertEqual(self.bus.inbox.get(req).id, req)
 
@@ -197,7 +197,7 @@ class TestAtomicRequests(BusTest):
     self.assertCountEqual(order, requests)
     other = Ledger(self.db_path)
     self.addAsyncCleanup(other.aclose)
-    other.heartbeat_session("another-client")
+    other.catalog.heartbeat_session("another-client")
     [redelivery] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
     self.assertEqual([w.request_id for w in redelivery.work], order)
     self.bus.expire_node("east", "boot")
