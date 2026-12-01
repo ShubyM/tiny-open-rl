@@ -87,6 +87,10 @@ class Cmd:
   cost: int = 1
   stability: dict[str, StabSlice | bytes] | None = None
   custom_loss: dict | None = None
+  model: Run | None = None
+  snapshot: str | None = None
+  version: str | None = None
+  attempt: int = 0
 
   @property
   def request_id(self) -> str:
@@ -200,20 +204,11 @@ class NodeStatus:
 
 
 @dataclass(frozen=True)
-class Work:
-  cmd: Cmd
-  run: Run | None = None
-  snapshot: str | None = None
-  version: str | None = None
-  attempt: int = 0
-
-
-@dataclass(frozen=True)
 class Grant:
   worker: str
   spec: WorkerSpec
   gpus: tuple[int, ...]
-  work: tuple[Work, ...]
+  work: tuple[Cmd, ...]
 
 
 class Release(StrEnum):

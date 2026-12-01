@@ -5,10 +5,11 @@ import unittest
 import numpy as np
 import torch
 
+from tinyrl import wire
 from tinyrl.types import validate_custom_loss
 from tinyrl.wire import Datum
 from tinyrl.workers.losses import custom_objective
-from tinyrl.workers.model import batch_tensors
+from tinyrl.workers.model import batch_tensors, bind_stability
 
 
 def example():
@@ -78,6 +79,24 @@ class TestTensorBoundary(unittest.TestCase):
     node.update(op="call_method", target="item")
     with self.assertRaisesRegex(ValueError, "disallowed custom loss method"):
       validate_custom_loss(spec)
+
+  def test_stability_heads_share_recorded_bytes_and_only_pad_the_current_batch(self):
+    wide = wire.pack_stability(np.arange(15).reshape(3, 5), -np.ones((3, 5)))
+    narrow = wire.pack_stability(np.array([[7], [8]]), -np.ones((2, 1)))
+
+    def datum(name, n):
+      prompt = wire.pb.PromptProvenanceSpan(length=1)
+      sampled = wire.SampledSpan(length=n, sequence_id=name)
+      return Datum(np.arange(n + 1), {"target_tokens": np.arange(n + 1)}, (prompt,), (prompt, sampled))
+
+    rows = bind_stability(
+      [datum("wide", 3), datum("thin", 2), datum("thin", 2)], [4, 3, 3], {"wide": wide, "thin": narrow}
+    )
+    self.assertTrue(np.shares_memory(rows[1].sampled_heads[0][1], rows[2].sampled_heads[0][1]))
+    args = batch_tensors(rows[1:], [3, 1], torch.device("cpu"), "stable_reinforce")
+    torch.testing.assert_close(args["topk_ids"], torch.tensor([[[0], [7], [8]], [[0], [0], [0]]]))
+    torch.testing.assert_close(args["sampled_mask"], torch.tensor([[0.0, 1.0, 1.0], [0.0, 0.0, 0.0]]))
+    self.assertEqual(args["samp_head_logp"][0, 0, 0].item(), wire.MASK_LOGPROB)
 
   def test_each_loss_gets_its_own_default_columns(self):
     data = [

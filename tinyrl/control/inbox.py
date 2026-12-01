@@ -7,7 +7,7 @@ from itertools import chain
 import msgspec
 
 from tinyrl.control import samples
-from tinyrl.types import Cmd, Op, Reply, Work
+from tinyrl.types import Cmd, Op, Reply
 
 COLUMNS = (
   "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,0 AS attempt"
@@ -93,10 +93,10 @@ class Inbox:
 
   def work(self, c, run=None):
     if c.sample:
-      return Work(Cmd(c.run, c.entry_id, Op.SAMPLE, c.body, c.cost), None, None, c.version, c.attempt)
+      return Cmd(c.run, c.entry_id, Op.SAMPLE, c.body, c.cost, version=c.version, attempt=c.attempt)
     if "body" not in c.keys():
       c = self.db.one(f"SELECT {PAYLOAD} FROM commands WHERE id=?", (c.id,))
-    cmd = Cmd(
+    return Cmd(
       c.run,
       c.entry_id,
       Op(c.op),
@@ -104,8 +104,10 @@ class Inbox:
       c.cost,
       msgspec.msgpack.decode(c.stab, type=dict[str, bytes | tuple[str, int, int]]) if c.stab else None,
       msgspec.msgpack.decode(c.loss) if c.loss else None,
+      model=run,
+      snapshot=c.snapshot,
+      version=c.version,
     )
-    return Work(cmd, run, c.snapshot, c.version, c.attempt)
 
   def reclaim(self, node, boot, holding=(), staged=None, drain=False):
     for key, c in list(self.active.items()):

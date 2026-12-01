@@ -17,7 +17,7 @@ import torch.distributed as dist
 from tinyrl import wire
 from tinyrl.helpers import span
 from tinyrl.storage.store import Store, nbytes
-from tinyrl.types import Checkpoint, Completion, Op, Reply, Run, Work
+from tinyrl.types import Checkpoint, Cmd, Completion, Op, Reply, Run
 from tinyrl.workers.model import GradientRecoveryError, Model
 
 RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError)
@@ -70,8 +70,8 @@ class Trainer:
     return {sid: v if isinstance(v, bytes) else blobs[v[0]][v[1] : v[1] + v[2]] for sid, v in slices.items()}
 
   @span("trainer.execute")
-  def execute(self, work: Work) -> Completion:
-    cmd, run, snapshot = work.cmd, work.run, work.snapshot
+  def execute(self, cmd: Cmd) -> Completion:
+    run, snapshot = cmd.model, cmd.snapshot
     reply, checkpoint = None, None
     try:
       if run and run.id != cmd.run:
@@ -103,10 +103,10 @@ class Trainer:
           case Op.SAVE_WEIGHTS | Op.SAVE_WEIGHTS_FOR_SAMPLER | Op.SAVE_WEIGHTS_EXTERNAL:
             sampler = cmd.op != Op.SAVE_WEIGHTS
             checkpoint = self.save(
-              cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), work.version
+              cmd.run, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), cmd.version
             )
           case Op.LOAD_WEIGHTS:
-            self.load_run(run or cmd.run, work.version, optimizer=args["optimizer"], gradients=False)
+            self.load_run(run or cmd.run, cmd.version, optimizer=args["optimizer"], gradients=False)
           case Op.DELETE_MODEL:
             self.drop_run(cmd.run)
           case _:

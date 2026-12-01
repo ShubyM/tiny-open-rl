@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tinyrl.control.ledger import Ledger
 from tinyrl.node import NodeDaemon, WorkerHandle
-from tinyrl.types import NodePlan, Release, Residency, Run, WorkerSpec
+from tinyrl.types import DetachRun, NodePlan, Release, Residency, Run, WorkerSpec
 
 
 class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
@@ -18,29 +18,37 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.worker = self.node.workers["w"] = WorkerHandle("w", WorkerSpec(lora=True), self.model)
     self.worker.loaded = {r: Residency(revision=f"{r}/1") for r in ("a", "b")}
 
-  async def finish_release(self, task):
-    async with asyncio.timeout(1):
-      while not task.done():
-        await self.node.step_once()
-        await asyncio.sleep(0)
-    await task
-
   async def test_stop_saves_other_runs_and_retries_only_the_failed_snapshot(self):
-    self.model.call.side_effect = [OSError("storage unavailable"), "snapshot-b", "snapshot-a"]
+    saves = iter([OSError("storage unavailable"), "snapshot-b", "snapshot-a"])
+
+    def physical(method, run, *args):
+      if method == "save_run":
+        result = next(saves)
+        if isinstance(result, Exception):
+          raise result
+        return result
+
+    self.model.call.side_effect = physical
+    self.control.take.return_value = NodePlan(release={"w": Release.STOP})
     with patch("tinyrl.node.TICK", 0):
-      await self.finish_release(asyncio.create_task(self.node.release(self.worker, "stop")))
-    self.assertIs(self.node.workers["w"], self.worker)
-    self.assertEqual(self.worker.loaded, {"a": Residency(revision="a/1")})
-    self.model.close.assert_not_awaited()
-    await self.finish_release(asyncio.create_task(self.node.release(self.worker, "stop")))
+      async with asyncio.timeout(1):
+        while "b" in self.worker.loaded:
+          await self.node.step_once()
+          await asyncio.sleep(0)
+        self.assertEqual(self.worker.loaded, {"a": Residency(revision="a/1")})
+        self.model.close.assert_not_awaited()
+        while self.node.workers:
+          await self.node.step_once()
+          await asyncio.sleep(0)
     physical = [
       (w, rid, image) for call in self.control.take.await_args_list for w, rid, image in call.args[2].detaching
     ]
     self.assertEqual(
       physical, [("w", "b", Residency(False, "b/1", "snapshot-b")), ("w", "a", Residency(False, "a/1", "snapshot-a"))]
     )
-    self.assertEqual([call.args[:2] for call in self.model.call.await_args_list], [("save_run", r) for r in "aba"])
-    self.assertEqual(self.node.workers, {})
+    self.assertEqual(
+      [call.args[1] for call in self.model.call.await_args_list if call.args[0] == "save_run"], list("aba")
+    )
     self.model.close.assert_awaited_once()
 
   async def test_lost_acknowledgement_replays_the_same_snapshot_before_dropping_its_source(self):
@@ -65,20 +73,32 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
       return plan
 
     self.control.take = take
-    task = asyncio.create_task(self.node.detach_run(self.worker, "a", drop=True))
-    async with asyncio.timeout(1):
-      while not self.node.detaching:
-        await asyncio.sleep(0)
+    self.node.apply(NodePlan(release={"w": DetachRun("a")}))
+    await self.worker.tasks[None]
     self.assertFalse(await self.node.step_once())
     self.assertEqual((ledger.record("a").status, ledger.record("a").snapshot), ("saved", "snapshot-a"))
     self.assertIn("a", self.worker.loaded)
     self.assertTrue(await self.node.step_once())
-    await task
+    await self.worker.tasks[None]
     self.assertEqual(reports[0], reports[1])
     self.assertEqual(
       [call.args[:2] for call in self.model.call.await_args_list], [("save_run", "a"), ("drop_run", "a")]
     )
     self.assertNotIn("a", self.worker.loaded)
+
+  async def test_transient_drop_failure_reuses_the_committed_snapshot_and_keeps_its_sibling(self):
+    self.model.call.side_effect = ["image", OSError("model drop unavailable"), None]
+    self.control.take.return_value = NodePlan(release={"w": DetachRun("a")})
+    with patch("tinyrl.node.TICK", 0):
+      async with asyncio.timeout(1):
+        while "a" in self.worker.loaded:
+          await self.node.step_once()
+          await asyncio.sleep(0)
+    reports = [c.args[2].detaching for c in self.control.take.await_args_list if c.args[2].detaching]
+    self.assertEqual(reports, [(("w", "a", Residency(False, "a/1", "image")),)] * 2)
+    self.assertEqual(self.worker.loaded, {"b": Residency(revision="b/1")})
+    self.assertEqual([c.args[0] for c in self.model.call.await_args_list], ["save_run", "drop_run", "drop_run"])
+    self.model.close.assert_not_awaited()
 
   async def test_permanent_save_error_never_publishes_a_snapshot_during_forced_drain(self):
     self.model.call.side_effect = OSError("storage unavailable")

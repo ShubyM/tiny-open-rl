@@ -18,17 +18,17 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     ids = [ledger.submit_command("sample", Op.SAMPLE, b"{}") for _ in range(MAX_SEQS + 1)]
     [first] = [g for g in (await ledger.take("east", "east", warm)).grants if g.work]
     running, unseen = first.work[:2]
-    self.assertEqual(running.cmd.request_id, ids[0])
+    self.assertEqual(running.request_id, ids[0])
 
     # Cache eviction leaves one sample executing. Its unstarted siblings can run on the staged replica.
-    local = LocalWorker(current=first.gpus, spec=first.spec, holding=(running.cmd.request_id,))
+    local = LocalWorker(current=first.gpus, spec=first.spec, holding=(running.request_id,))
     await ledger.take("east", "east", NodeStatus(1, workers={first.worker: local}))
     [west] = [g for g in (await ledger.take("west", "west", warm)).grants if g.work]
-    west_claim = next(w for w in west.work if w.cmd.request_id == unseen.cmd.request_id)
-    self.assertNotIn(running.cmd.request_id, [w.cmd.request_id for w in west.work])
+    west_claim = next(w for w in west.work if w.request_id == unseen.request_id)
+    self.assertNotIn(running.request_id, [w.request_id for w in west.work])
     ok = Reply(True, "application/json", b"{}")
-    self.assertTrue(ledger.finish("east", "east", first.worker, running.cmd.request_id, ok, attempt=running.attempt))
-    self.assertFalse(ledger.finish("east", "east", first.worker, unseen.cmd.request_id, ok, attempt=unseen.attempt))
+    self.assertTrue(ledger.finish("east", "east", first.worker, running.request_id, ok, attempt=running.attempt))
+    self.assertFalse(ledger.finish("east", "east", first.worker, unseen.request_id, ok, attempt=unseen.attempt))
 
     # Return to the same boot and worker that owned the initial attempt.
     await ledger.take("west", "west", cold)
@@ -43,15 +43,15 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
       ).grants
       if g.work
     ]
-    current = next(w for w in east.work if w.cmd.request_id == unseen.cmd.request_id)
+    current = next(w for w in east.work if w.request_id == unseen.request_id)
     self.assertEqual(east.worker, first.worker)
     self.assertEqual(current.version, version)
     self.assertLess(unseen.attempt, west_claim.attempt)
     self.assertLess(west_claim.attempt, current.attempt)
-    self.assertFalse(ledger.finish("east", "east", east.worker, unseen.cmd.request_id, ok))
-    self.assertFalse(ledger.finish("west", "west", west.worker, unseen.cmd.request_id, ok, attempt=west_claim.attempt))
-    self.assertTrue(ledger.finish("east", "east", east.worker, unseen.cmd.request_id, ok, attempt=current.attempt))
-    self.assertEqual(await ledger.wait_for_reply(unseen.cmd.request_id, 0), ok)
+    self.assertFalse(ledger.finish("east", "east", east.worker, unseen.request_id, ok))
+    self.assertFalse(ledger.finish("west", "west", west.worker, unseen.request_id, ok, attempt=west_claim.attempt))
+    self.assertTrue(ledger.finish("east", "east", east.worker, unseen.request_id, ok, attempt=current.attempt))
+    self.assertEqual(await ledger.wait_for_reply(unseen.request_id, 0), ok)
 
   async def test_unstaged_old_revision_does_not_block_later_samples_in_same_run(self):
     ledger = Ledger(":memory:")
@@ -67,5 +67,5 @@ class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(set(plan.stage), {"v1", "v2"})
     plan = await ledger.take("n", "boot", NodeStatus(1, staged=("v2",)))
     [grant] = [g for g in plan.grants if g.work]
-    self.assertEqual([w.cmd.request_id for w in grant.work], [ids[1], ids[3]])
+    self.assertEqual([w.request_id for w in grant.work], [ids[1], ids[3]])
     self.assertEqual(set(plan.stage), {"v1", "v2"})

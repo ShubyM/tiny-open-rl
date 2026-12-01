@@ -17,7 +17,7 @@ from test.test_process import require_unix
 from test.test_sampler import JOB
 from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.storage.store import Store
-from tinyrl.types import Op, Role, Run, WorkerSpec
+from tinyrl.types import DetachRun, NodePlan, Op, Role, Run, WorkerSpec
 
 LORA = {"rank": 4, "seed": 0, "lora_dropout": 0.0}
 
@@ -83,7 +83,7 @@ class TestNodeDaemon(BusTest):
 
     async def hold_train(method, *args):
       if method == "execute":
-        entered.append(args[0].cmd.request_id)
+        entered.append(args[0].request_id)
         await release.wait()
       return await train_call(method, *args)
 
@@ -110,6 +110,7 @@ class TestNodeDaemon(BusTest):
       await node.step_once()
       await asyncio.gather(tasks[cancelled], return_exceptions=True)
       self.assertTrue(tasks[cancelled].cancelled())
+      await node.step_once()
       self.assertEqual(set(active()), {training, sampling})
       self.assertFalse(tasks[training].done() or tasks[sampling].done())
     finally:
@@ -219,7 +220,7 @@ class TestNodeDaemon(BusTest):
     call = child.call
 
     async def hold_step(method, *args):
-      if method == "execute" and args[0].cmd.run == a and args[0].cmd.op == Op.OPTIM_STEP:
+      if method == "execute" and args[0].run == a and args[0].op == Op.OPTIM_STEP:
         entered.set()
         await release.wait()
       return await call(method, *args)
@@ -340,11 +341,11 @@ class TestNodeDaemon(BusTest):
     first = node.workers[proc].model.proc.pid
     # When GPU 0 is occupied, the parked 1-GPU trainer hops to GPU 1 without restarting its subprocess.
     handle = node.workers[proc]
-    await handle.park()
+    await handle.place(())
     other_spec = WorkerSpec(Role.TRAINER, base, False, True, None, 1)
     node.workers["other"] = WorkerHandle("other", other_spec, handle.model, resident=(0,))
     try:
-      await handle.ensure_gpu((1,))
+      await handle.place((1,))
       self.assertEqual(handle.model.proc.pid, first)
       self.assertEqual(handle.resident, (1,))
     finally:
@@ -426,7 +427,7 @@ class TestNodeDaemon(BusTest):
 
       async def watched(method, *args):
         if method == "execute":
-          last[:] = [args[0].cmd.op]
+          last[:] = [args[0].op]
         if method == "park":
           parks.extend(last)
         return await call(method, *args)
@@ -492,7 +493,13 @@ class TestNodeDaemon(BusTest):
     req = self.bus.submit_command(b, Op.CREATE_MODEL, json.dumps({"base_model": "b", "rank": 4, "lora": LORA}).encode())
     try:
       await self.until(parking.is_set, node)
-      snap = self.background(node.detach_run(holder, a, drop=True))
+
+      async def request_snapshot():
+        while a in holder.loaded:
+          node.apply(NodePlan(release={holder.id: DetachRun(a)}))
+          await asyncio.sleep(0)
+
+      snap = self.background(request_snapshot())
       for _ in range(5):
         await asyncio.sleep(0)
       self.assertFalse(snap.done())

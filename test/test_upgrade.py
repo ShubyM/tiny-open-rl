@@ -52,15 +52,15 @@ class TestPopulatedUpgrade(BusTest):
     second = self.bus.submit_command("t", Op.OPTIM_STEP, b"\xff")
     [a1] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
     [w1] = a1.work
-    self.assertEqual(w1.cmd.request_id, first)
+    self.assertEqual(w1.request_id, first)
 
     self.bus.nodes["n1"].until = 0.0
     [a2] = (await self.bus.take("n2", "b2", NodeStatus(1))).grants
     self.assertFalse((await self.bus.wait_for_reply(first, 0)).ok)
     self.assertEqual(self.bus.get_run("t")["failed"], 1)
     [w2] = a2.work
-    self.assertEqual((w2.cmd.request_id, w2.cmd.body), (second, b"\xff"))
-    self.bus.finish("n2", "b2", a2.worker, w2.cmd.request_id, OK, revision=w2.cmd.request_id)
+    self.assertEqual((w2.request_id, w2.body), (second, b"\xff"))
+    self.bus.finish("n2", "b2", a2.worker, w2.request_id, OK, revision=w2.request_id)
     self.assertEqual(await self.bus.wait_for_reply(second, 0), OK)
 
   async def test_sampler_recovers_abandoned_claim_alongside_fresh_entries(self):
@@ -68,15 +68,15 @@ class TestPopulatedUpgrade(BusTest):
     first = self.bus.submit_command("s", Op.SAMPLE, b"{}")
     [a1] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
     [w1] = a1.work
-    self.assertEqual(w1.cmd.request_id, first)
+    self.assertEqual(w1.request_id, first)
 
     second = self.bus.submit_command("s", Op.SAMPLE, b"{}")
     self.bus.nodes["n1"].until = 0.0
     [a2] = (await self.bus.take("n2", "b2", NodeStatus(1))).grants
     claimed = a2.work
-    self.assertEqual([w.cmd.request_id for w in claimed], [first, second])
+    self.assertEqual([w.request_id for w in claimed], [first, second])
     for w in claimed:
-      self.bus.finish("n2", "b2", a2.worker, w.cmd.request_id, OK, attempt=w.attempt)
+      self.bus.finish("n2", "b2", a2.worker, w.request_id, OK, attempt=w.attempt)
     self.assertEqual(await self.bus.wait_for_reply(first, 0), OK)
     self.assertEqual(await self.bus.wait_for_reply(second, 0), OK)
     self.assertEqual(self.bus.queued_and_in_flight("s"), {"live": True, "queued": 0, "in_flight": []})
@@ -88,7 +88,7 @@ class TestPopulatedUpgrade(BusTest):
     req = self.bus.submit_command("t", Op.OPTIM_STEP, b"{}", seq_id=7)
     [a1] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
     [w] = a1.work
-    self.bus.finish("n1", "b1", a1.worker, w.cmd.request_id, OK, revision=w.cmd.request_id)
+    self.bus.finish("n1", "b1", a1.worker, w.request_id, OK, revision=w.request_id)
     await self.bus.aclose()
 
     self.bus = Ledger(self.db_path)

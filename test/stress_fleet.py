@@ -95,7 +95,7 @@ class TrackedProcess(InlineProcess):
       self.occ.enter(self.name, (args[0],) if args and args[0] is not None else self.gpus)
     if method == "execute":
       if self.name not in self.occ.on:
-        self.occ.violations.append(f"{self.occ.node}: {self.name} executed {args[0].cmd.op} off its GPUs")
+        self.occ.violations.append(f"{self.occ.node}: {self.name} executed {args[0].op} off its GPUs")
       await asyncio.sleep(self.delay())  # the GPU time a command takes
       if BLOCK:
         time.sleep(BLOCK * self.delay() * 50)  # a starved machine: the model call stalls the node's whole event loop

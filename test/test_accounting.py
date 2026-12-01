@@ -76,6 +76,39 @@ class TestAccounting(BusTest):
     self.assertEqual((short["busy_ms"], short["failed"], short["tokens"]), (10, 1, 0))
     self.assertEqual((long["busy_ms"], long["failed"], long["tokens"]), (30, 0, 999))
 
+  async def test_engine_json_decode_is_outside_gpu_service(self):
+    import msgspec
+
+    from tinyrl.types import Charge, Cmd
+    from tinyrl.workers.accounting import Wave
+    from tinyrl.workers.sampler import Sampler
+    from tinyrl.workers.vllm import VLLM
+
+    now = 0
+    raw = b'{"choices":[{"index":0,"token_ids":[1],"logprobs":{"token_logprobs":[-1]},"finish_reason":"stop"}]}'
+
+    async def reply(*args, **kwargs):
+      nonlocal now
+      now += 20_000_000
+      return raw
+
+    decode = msgspec.json.decode
+
+    def measured(payload, *args, **kwargs):
+      nonlocal now
+      if payload == raw:
+        now += 500_000_000
+      return decode(payload, *args, **kwargs)
+
+    sampler = Sampler("base", False)
+    sampler.running = VLLM("http://engine", "base", False, client=object())
+    sampler.running.post = reply
+    charge = Charge()
+    with patch("tinyrl.workers.accounting.monotonic_ns", lambda: now), patch("msgspec.json.decode", measured):
+      result = await sampler.execute(Cmd("s", "1-1", Op.SAMPLE, b'{"prompt":[1]}'), wave=Wave(1), charge=charge)
+    self.assertTrue(result.ok, result.body)
+    self.assertEqual(charge.gpu_ms, 20)
+
   async def test_checkpoint_load_is_charged_once_across_requests_even_if_it_fails(self):
     node, spec = await self.setup_node(Role.SAMPLER, a1="alice", a2="alice", b="bob")
     now, uri = 0, "tinker://trainer/sampler_weights/shared"
@@ -165,7 +198,7 @@ class TestAccounting(BusTest):
     order = []
 
     async def execute(method, work):
-      order.append(work.cmd.run)
+      order.append(work.run)
       return Completion(Reply(True, "application/json", b"{}"))
 
     model = SimpleNamespace(call=execute, resume=AsyncMock(), park=AsyncMock(), close=AsyncMock(), proc=None)

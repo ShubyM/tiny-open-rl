@@ -57,7 +57,7 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       "record_stability_info": True,
     }
     rid = ledger.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
-    cmd = ledger.inbox.work(ledger.inbox.ready({"sample"})["sample"][None]).cmd
+    cmd = ledger.inbox.work(ledger.inbox.ready({"sample"})["sample"][None])
     worker = Sampler("base", True, engine=AsyncMock())
     worker.running = AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
@@ -78,5 +78,5 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     sid = f"{rid}:0"
     ledger.create_run(Run("train", "base", 8))
     req = ledger.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ids, _ = wire.unpack_stability(ledger.inbox.work(ledger.inbox.get(req)).cmd.stability[sid])
+    ids, _ = wire.unpack_stability(ledger.inbox.work(ledger.inbox.get(req)).stability[sid])
     self.assertEqual(ids.tolist(), [[2]])

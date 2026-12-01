@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import uuid
+from dataclasses import replace
 
 import numpy as np
 import torch
@@ -17,7 +18,7 @@ from test.helpers import BusTest, new_id, tiny
 from test.test_api import proto_body
 from tinyrl import wire
 from tinyrl.storage.store import Store
-from tinyrl.types import Cmd, Op, Run, Work
+from tinyrl.types import Cmd, Op, Run
 from tinyrl.workers.model import LOSSES, Model, batches, target_logprobs
 from tinyrl.workers.trainer import Trainer
 
@@ -415,9 +416,12 @@ class TestModel(unittest.TestCase):
       second = original.save(run, uri)
       self.assertNotEqual(first.version, second.version)
       result = loaded.execute(
-        Work(
-          Cmd(run, "1-0", Op.LOAD_WEIGHTS, json.dumps({"uri": uri, "optimizer": True}).encode()),
-          run=Run(run, "tiny", 4, lora=LORA),
+        Cmd(
+          run,
+          "1-0",
+          Op.LOAD_WEIGHTS,
+          json.dumps({"uri": uri, "optimizer": True}).encode(),
+          model=Run(run, "tiny", 4, lora=LORA),
           version=first.version,
         )
       )
@@ -434,19 +438,19 @@ class TestModel(unittest.TestCase):
       for _ in range(2):
         # Even with a warning already pending, another partial failure discards newly accumulated gradients.
         model.forward_backward(run, [counting(2)], "cross_entropy", {}, False)
-        result = trainer.execute(Work(fail))
+        result = trainer.execute(fail)
         self.assertFalse(result.reply.ok)
         self.assertEqual(result.residency.revision, fail.request_id)
         self.assertTrue(all(p.grad is None for p in model.runs[run].params.values()))
-        result = trainer.execute(Work(Cmd(run, "2", Op.FORWARD_BACKWARD, proto_body(run, loss_fn="unknown"))))
+        result = trainer.execute(Cmd(run, "2", Op.FORWARD_BACKWARD, proto_body(run, loss_fn="unknown")))
         self.assertFalse(result.reply.ok)
         self.assertEqual(result.residency.revision, fail.request_id)
 
       snap = trainer.save_run(run, new_id().replace("-", ""))
       body = json.dumps({"uri": f"tinker://{run}/weights/snap", "optimizer": True}).encode()
-      result = trainer.execute(Work(Cmd(run, "3", Op.LOAD_WEIGHTS, body), version=snap))
+      result = trainer.execute(Cmd(run, "3", Op.LOAD_WEIGHTS, body, version=snap))
       self.assertTrue(result.reply.ok, result.reply.body)
-      result = trainer.execute(Work(Cmd(run, "4", Op.OPTIM_STEP, b'{"adam_params":{}}')))
+      result = trainer.execute(Cmd(run, "4", Op.OPTIM_STEP, b'{"adam_params":{}}'))
       self.assertTrue(result.reply.ok, result.reply.body)
 
   def test_sampler_weights_load_in_peft_and_transformers(self):
@@ -634,7 +638,7 @@ class TestGradientResidency(unittest.TestCase):
       retired = weakref.ref(model.runs[run.id])
       version = trainer.store.put(*model.state_dict(run.id, sampler=False))
       cmd = Cmd(run.id, "recover", Op.OPTIM_STEP, b'{"adam_params":{}}')
-      result = trainer.execute(Work(cmd, run, snapshot=version))
+      result = trainer.execute(replace(cmd, model=run, snapshot=version))
       self.assertTrue(result.reply.ok, result.reply.body)
       self.assertEqual(alive, [False])
 
@@ -644,7 +648,7 @@ class TestGradientResidency(unittest.TestCase):
       trainer = Trainer(Model(load=lambda base: loads.append(base) or tiny()), Store(folder))
       run = Run("r", "base", 4, lora=LORA)
       cmd = Cmd("r", "cold", Op.LOAD_WEIGHTS, b'{"optimizer":true}')
-      result = trainer.execute(Work(cmd, run, version="e" * 32))
+      result = trainer.execute(replace(cmd, model=run, version="e" * 32))
       self.assertFalse(result.reply.ok)
       self.assertIsNone(result.residency)
       self.assertEqual(loads, [])
@@ -659,7 +663,7 @@ class TestGradientResidency(unittest.TestCase):
         nonlocal n
         n += 1
         cmd = Cmd(run.id, str(n), op, body)
-        result = trainer.execute(Work(cmd, run, snapshot))
+        result = trainer.execute(replace(cmd, model=run, snapshot=snapshot))
         self.assertTrue(result.reply.ok, result.reply.body)
         return result
 
@@ -686,7 +690,7 @@ class TestGradientResidency(unittest.TestCase):
       run = Run("test", "tiny", 0)
 
       def execute(op, body, snapshot=None):
-        result = trainer.execute(Work(Cmd(run.id, str(op), op, body), run, snapshot))
+        result = trainer.execute(Cmd(run.id, str(op), op, body, model=run, snapshot=snapshot))
         self.assertTrue(result.reply.ok, result.reply.body)
         return result
 
@@ -758,11 +762,9 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
           ]
           for i, (op, body) in enumerate(commands):
             cmd = Cmd(run, str(i), op, body if isinstance(body, bytes) else json.dumps(body).encode())
-            result = (
-              single.execute(Work(cmd)) if run == r1 else await asyncio.wait_for(multi.call("execute", Work(cmd)), 90)
-            )
+            result = single.execute(cmd) if run == r1 else await asyncio.wait_for(multi.call("execute", cmd), 90)
             if i == 0:
-              bad = Work(Cmd(run, "bad", Op.FORWARD_BACKWARD, mixed.SerializeToString(), custom_loss=graph))
+              bad = Cmd(run, "bad", Op.FORWARD_BACKWARD, mixed.SerializeToString(), custom_loss=graph)
               response = single.execute(bad) if run == r1 else await asyncio.wait_for(multi.call("execute", bad), 10)
               self.assertIn(b"scalar tensor", response.reply.body)
             self.assertEqual(result.reply.ok, i != 1, result.reply.body)

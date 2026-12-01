@@ -78,8 +78,8 @@ class TestPR139Migration(unittest.TestCase):
       (held.owner, held.block, held.claimed_at, held.snapshot, held.version),
       (owner, (3, 5), NOW, "saved@peer", "new-version"),
     )
-    self.assertEqual(bus.inbox.work(bus.inbox.get(claimed)).cmd.body, b"{}")
-    cmd = bus.inbox.work(bus.inbox.get(queued), row.model).cmd
+    self.assertEqual(bus.inbox.work(bus.inbox.get(claimed)).body, b"{}")
+    cmd = bus.inbox.work(bus.inbox.get(queued), row.model)
     self.assertEqual((cmd.request_id, cmd.op, cmd.cost, cmd.body), (queued, Op.FORWARD_BACKWARD, 7, b"\x00\x04"))
     self.assertEqual(cmd.custom_loss["session_id"], "sess")
     self.assertEqual(cmd.stability, {"sampler/0:0": ("stability-ref@peer", 3, 15)})

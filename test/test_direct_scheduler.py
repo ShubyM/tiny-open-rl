@@ -46,7 +46,7 @@ class TestDirectScheduler(unittest.IsolatedAsyncioTestCase):
     for request in (training, sample):
       [grant] = (await ledger.take("node", "boot", status)).grants
       [work] = grant.work
-      self.assertEqual((work.cmd.request_id, grant.worker), (request, "custom-worker"))
+      self.assertEqual((work.request_id, grant.worker), (request, "custom-worker"))
       self.assertTrue(ledger.finish("node", "boot", grant.worker, request, Reply(True, "json", b"{}")))
       self.assertTrue((await ledger.wait_for_reply(request, 0)).ok)
 
@@ -98,12 +98,12 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     retained = replace(
       active,
       loaded={r: v for r, v in loaded.items() if r != moved},
-      holding=tuple(job.cmd.request_id for g in initial.grants for job in g.work),
+      holding=tuple(job.request_id for g in initial.grants for job in g.work),
     )
     immediate = await self.pull("source", 1, {"shared": retained})
-    self.assertFalse(any(job.cmd.run == moved for g in immediate.grants for job in g.work))
+    self.assertFalse(any(job.run == moved for g in immediate.grants for job in g.work))
     [incoming] = (await self.pull("new", 1)).grants
-    self.assertEqual((incoming.work[0].cmd.run, incoming.work[0].snapshot), (moved, "saved"))
+    self.assertEqual((incoming.work[0].run, incoming.work[0].snapshot), (moved, "saved"))
 
   async def test_full_model_and_its_sampler_prefer_a_shared_host_with_room(self):
     await self.pull("a", 1)
@@ -157,7 +157,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
         (work,) = grant.work
         worker = LocalWorker(current=grant.gpus, spec=grant.spec)
         result = Completion(Reply(True, "json", b"{}"), attempt=work.attempt)
-        status = NodeStatus(1, workers={grant.worker: worker}, completed=((grant.worker, work.cmd.request_id, result),))
+        status = NodeStatus(1, workers={grant.worker: worker}, completed=((grant.worker, work.request_id, result),))
         plan = await self.ledger.take(node, "boot", status)
         releases.extend(plan.release)
     self.assertEqual(releases, [second.worker])
@@ -177,7 +177,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
       await self.pull(
         "n",
         4,
-        {g.worker: parked, ex.worker: LocalWorker(spec=ex.spec, current=ex.gpus, holding=(ex.work[0].cmd.request_id,))},
+        {g.worker: parked, ex.worker: LocalWorker(spec=ex.spec, current=ex.gpus, holding=(ex.work[0].request_id,))},
       )
     ).grants
     self.assertEqual((next_wide.worker, next_wide.gpus), (g.worker, (0, 1)))
@@ -213,7 +213,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(release.release[g.worker].run, run.id)
     self.assertTrue(self.ledger.detach("a", "boot", g.worker, run.id, "v", revision=first))
     [moved] = (await self.pull("b", 2)).grants
-    self.assertEqual((moved.gpus, moved.work[0].cmd.request_id, moved.work[0].snapshot), ((0, 1), second, "v"))
+    self.assertEqual((moved.gpus, moved.work[0].request_id, moved.work[0].snapshot), ((0, 1), second, "v"))
 
   async def test_a_waiting_gang_reserves_only_its_usable_block_behind_an_exclusive(self):
     exclusive = Run("exclusive", "ex", 0, exclusive=True)
@@ -226,20 +226,18 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     ex = LocalWorker(spec=x.spec, current=(0,), bound=(0,), loaded={exclusive.id: Residency(revision=e)})
     request = self.submit(busy)
     b = self.ledger.claim(self.ledger.inbox.head(busy.id), ("busy", "n", "boot"), (3,))
-    self.assertEqual(b.cmd.request_id, request)
+    self.assertEqual(b.request_id, request)
     running = LocalWorker(spec=busy.spec, current=(3,), bound=(3,), holding=(request,))
     self.submit(gang)
     self.submit(small)
     observing = {x.worker: ex, "busy": running}
     [narrow] = (await self.pull("n", 4, observing)).grants
-    self.assertEqual((narrow.gpus, narrow.work[0].cmd.run), ((1,), small.id))
+    self.assertEqual((narrow.gpus, narrow.work[0].run), ((1,), small.id))
     self.assertTrue(self.ledger.finish("n", "boot", "busy", request, Reply(True, "json", b"{}")))
     observing["busy"] = replace(running, current=(), holding=())
-    observing[narrow.worker] = LocalWorker(
-      spec=narrow.spec, current=narrow.gpus, holding=(narrow.work[0].cmd.request_id,)
-    )
+    observing[narrow.worker] = LocalWorker(spec=narrow.spec, current=narrow.gpus, holding=(narrow.work[0].request_id,))
     [wide] = (await self.pull("n", 4, observing)).grants
-    self.assertEqual((wide.gpus, wide.work[0].cmd.run), ((2, 3), gang.id))
+    self.assertEqual((wide.gpus, wide.work[0].run), ((2, 3), gang.id))
 
   async def test_two_small_lora_sessions_share_the_single_existing_adapter_worker(self):
     await self.pull("a", 1)
@@ -248,10 +246,10 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     for r in runs:
       self.submit(r, Op.SAMPLE)
     [wave] = (await self.pull("a", 1)).grants
-    self.assertEqual({w.cmd.run for w in wave.work}, {"first", "second"})
+    self.assertEqual({w.run for w in wave.work}, {"first", "second"})
     self.submit(runs[0], Op.SAMPLE)
     self.assertFalse((await self.pull("b", 1)).grants)
-    local = LocalWorker(spec=wave.spec, current=wave.gpus, holding={w.cmd.request_id: w.attempt for w in wave.work})
+    local = LocalWorker(spec=wave.spec, current=wave.gpus, holding={w.request_id: w.attempt for w in wave.work})
     [topup] = (await self.pull("a", 1, {wave.worker: local})).grants
     self.assertEqual(topup.worker, wave.worker)
     self.assertEqual(self.ledger.state().procs_of(runs[1].id), [wave.worker])

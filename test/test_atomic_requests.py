@@ -157,7 +157,7 @@ class TestAtomicRequests(BusTest):
     self.assertFalse(self.bus.detach("east", "boot", grant.worker, run.id, "old", revision="old"))
     view = NodeStatus(1, workers={grant.worker: LocalWorker(current=(0,), loaded={run.id: Residency(False)})})
     [next_grant] = (await self.bus.take("east", "boot", view)).grants
-    self.assertEqual(next_grant.work[0].cmd.request_id, tail)
+    self.assertEqual(next_grant.work[0].request_id, tail)
 
   async def test_claiming_a_clean_model_leaves_its_weight_source_untouched(self):
     run = Run("new", "base", 4)
@@ -193,16 +193,16 @@ class TestAtomicRequests(BusTest):
       self.bus.create_run(Run(run, "base", 2, role=Role.SAMPLER, account=run))
     requests = [self.bus.submit_command(("samp-red", "samp-blue")[i % 2], Op.SAMPLE, {}) for i in range(10)]
     [first] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    order = [w.cmd.request_id for w in first.work]
+    order = [w.request_id for w in first.work]
     self.assertCountEqual(order, requests)
     other = Ledger(self.db_path)
     self.addAsyncCleanup(other.aclose)
     other.heartbeat_session("another-client")
     [redelivery] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    self.assertEqual([w.cmd.request_id for w in redelivery.work], order)
+    self.assertEqual([w.request_id for w in redelivery.work], order)
     self.bus.expire_node("east", "boot")
     [reclaimed] = (await self.bus.take("west", "new-boot", NodeStatus(1))).grants
-    self.assertCountEqual([w.cmd.request_id for w in reclaimed.work], requests)
+    self.assertCountEqual([w.request_id for w in reclaimed.work], requests)
     self.assertTrue(all(w.attempt == 1 for w in reclaimed.work))
 
   async def test_read_cursors_are_released_when_their_sampling_run_disappears(self):

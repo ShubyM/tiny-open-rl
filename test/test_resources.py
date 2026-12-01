@@ -69,6 +69,29 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     self.assertEqual([r["tinker_path"] for r in page["checkpoints"]], [checkpoint.uri])
     self.assertEqual((await self.http.get("checkpoints")).json()["checkpoints"], [])
 
+  async def test_sampler_uses_the_copied_weights_definition_even_when_the_destination_run_exists(self):
+    producer = Run("original", "adapter-base", 4, lora={"rank": 4})
+    destination = Run("dest-1", "other-base", 0)
+    for run in (producer, destination):
+      self.db.create_run(run)
+    original = Checkpoint("tinker://original/sampler_weights/source", "a" * 32, 8).for_run(producer)
+    self.db.put_checkpoint(original)
+    copied = await self.http.post(
+      "copy_weights", json={"source_path": original.uri, "session_id": "dest", "model_seq_id": 1}
+    )
+    uri = copied.json()["tinker_path"]
+    use = await self.http.post("create_sampling_session", json={"model_path": uri})
+    sampler = self.db.model(use.json()["sampling_session_id"])
+    self.assertEqual((sampler.base, sampler.spec.lora), ("adapter-base", True))
+    self.assertEqual(self.db.model("dest-1"), destination)
+    # Saving into an existing name prepares the producing run's sampler, before the new bytes arrive.
+    await self.http.post(
+      "save_weights_for_sampler", json={"model_id": "dest-1", "path": uri, "sampling_session_seq_id": 2}
+    )
+    candidates = [s.model for s in self.db.inbox.sessions.values() if s.model.id != sampler.id]
+    [pending] = candidates
+    self.assertEqual((pending.base, pending.spec.lora), ("other-base", False))
+
   async def test_latest_weights_respects_namespace_and_same_timestamp_insertion(self):
     self.db.create_run(Run("r", "m", 1))
     with self.db.db:

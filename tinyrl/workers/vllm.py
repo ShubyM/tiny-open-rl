@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import glob
 import json
 import os
@@ -230,7 +231,7 @@ class VLLM:
   async def wake(self) -> None:
     await self.post("/wake_up")
 
-  async def sample(self, job: dict, name: str | None) -> Out:
+  async def sample_deferred(self, job: dict, name: str | None):
     strs, ids = split_stop(job["stop"])
     alt_k = int(job.get("prompt_alt_tokens_k") or 0)
     expanded = job.get("target_prompt_logprobs") is not None or alt_k > 0
@@ -248,4 +249,9 @@ class VLLM:
     }
     # off the event loop, which every worker on the node shares: a wave's replies are seconds of parsing
     body = await self.post("/v1/completions", json=req)
-    return await asyncio.to_thread(parse, body, bool(job["topk_sample"] or job.get("record_stability_info")))
+    return functools.partial(parse, body, bool(job["topk_sample"] or job.get("record_stability_info")))
+
+  async def sample(self, job: dict, name: str | None) -> Out:
+    return await asyncio.to_thread(await self.sample_deferred(job, name))
+
+  sample.deferred = sample_deferred  # Subclass overrides of sample keep their own execution semantics.

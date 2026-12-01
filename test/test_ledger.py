@@ -46,7 +46,7 @@ class TestLedger(BusTest):
     request_id = self.bus.submit_command(run_id, Op.OPTIM_STEP, b'{"lr": 1}', cost=42)
 
     wid, w = await self.take_one()
-    cmd = w.cmd
+    cmd = w
     self.assertEqual(
       (cmd.run, cmd.op, cmd.body, cmd.request_id, cmd.cost), (run_id, Op.OPTIM_STEP, b'{"lr": 1}', request_id, 42)
     )
@@ -143,17 +143,17 @@ class TestLedger(BusTest):
     wid, w1 = await self.take_one()
     _, w1_retry = await self.take_one()
     self.assertEqual(w1, w1_retry)
-    running = NodeStatus(1, workers={wid: LocalWorker(current=(0,), holding=(w1.cmd.request_id,))})
+    running = NodeStatus(1, workers={wid: LocalWorker(current=(0,), holding=(w1.request_id,))})
     held = await self.bus.take("n1", "b1", running)
     self.assertFalse(any(g.work for g in held.grants))
     queue = self.bus.queued_and_in_flight(run_id)
     self.assertEqual(queue["queued"], 2)
     self.assertEqual([c["request_id"] for c in queue["in_flight"]], [request_ids[0]])
 
-    self.assertTrue(self.bus.finish("n1", "b1", wid, w1.cmd.request_id, ok(), revision=w1.cmd.request_id))
+    self.assertTrue(self.bus.finish("n1", "b1", wid, w1.request_id, ok(), revision=w1.request_id))
     ready = NodeStatus(1, workers={wid: LocalWorker(current=(0,), loaded={run_id: Residency(False)})})
     [next_grant] = (await self.bus.take("n1", "b1", ready)).grants
-    self.assertEqual(next_grant.work[0].cmd.request_id, request_ids[1])
+    self.assertEqual(next_grant.work[0].request_id, request_ids[1])
 
   async def test_take_recomputes_placement_only_when_its_inputs_changed(self):
     with (
@@ -213,7 +213,7 @@ class TestLedger(BusTest):
 
     second = self.bus.submit_command(run, Op.SAVE_WEIGHTS, b"{}")
     w2, item2 = await self.take_one("n2", "b2", 1)
-    self.assertEqual(item2.cmd.request_id, second)
+    self.assertEqual(item2.request_id, second)
     uri = f"tinker://{run}/weights/step"
     self.bus.finish("n2", "b2", w2, second, ok(), checkpoint=Checkpoint(uri, "new", 20, 1.0))
 
@@ -293,13 +293,13 @@ class TestLedger(BusTest):
     requests = [self.bus.submit_command(session, Op.SAMPLE, b"{}") for _ in range(2)]
     [a1] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
     t1 = a1.work
-    self.assertEqual([w.cmd.request_id for w in t1], requests)
+    self.assertEqual([w.request_id for w in t1], requests)
     plan = await self.bus.take("n2", "b2", NodeStatus(1))
     self.assertFalse(any(g.work for g in plan.grants))
     self.bus.nodes["n1"].until = 0.0
     [a2] = (await self.bus.take("n2", "b2", NodeStatus(1))).grants
     t2 = a2.work
-    self.assertEqual([w.cmd.request_id for w in t2], requests)
+    self.assertEqual([w.request_id for w in t2], requests)
 
   async def test_a_dead_node_daemon_stops_counting(self):
     await self.bus.take("node-a", "ba", NodeStatus(2))
@@ -334,7 +334,7 @@ class TestLedger(BusTest):
     request = self.bus.submit_command(run_id, Op.SAMPLE, b"{}")
     self.bus.delete_run(gone)
     _, w = await self.take_one()
-    self.assertEqual((w.cmd.run, w.cmd.request_id), (run_id, request))
+    self.assertEqual((w.run, w.request_id), (run_id, request))
 
   async def test_deleting_run_with_inflight_cmd_keeps_sibling_lora_run_live(self):
     keep, drop = self.new_run(), self.new_run()
@@ -346,7 +346,7 @@ class TestLedger(BusTest):
     resident = LocalWorker(current=(0,), loaded={keep: Residency(False)})
     plan = await self.bus.take("n1", "b1", NodeStatus(1, workers={wid: resident}))
     [taken] = next(g.work for g in plan.grants if g.worker == wid)
-    self.assertEqual(taken.cmd.run, drop)
+    self.assertEqual(taken.run, drop)
     self.bus.delete_run(drop)
     self.assertEqual(self.bus.get_run(keep)["status"], RunStatus.LIVE)
     self.assertEqual(self.bus.get_run(keep)["owner"], [wid, "n1", "b1"])
@@ -363,12 +363,12 @@ class TestLedger(BusTest):
     plan = await self.bus.take("n1", "b1", NodeStatus(1))
     self.assertIn("badver", plan.stage)
     [g] = [g for g in plan.grants if g.work]
-    self.assertEqual([w.cmd.request_id for w in g.work], [base_req])
+    self.assertEqual([w.request_id for w in g.work], [base_req])
     self.bus.finish("n1", "b1", g.worker, base_req, ok())
     for req in (r1, r2):
       self.assertIsNone(await self.bus.wait_for_reply(req, 0))
     plan = await self.bus.take("n1", "b1", NodeStatus(1, staged=("badver",)))
-    self.assertEqual([w.cmd.request_id for g in plan.grants for w in g.work], [r1, r2])
+    self.assertEqual([w.request_id for g in plan.grants for w in g.work], [r1, r2])
 
   async def test_sampler_billing_persists_across_maintain_and_reopen(self):
     self.bus.maintain()  # seed meta["service"]
@@ -397,7 +397,7 @@ class TestLedger(BusTest):
     sid = self.new_run(role=Role.SAMPLER)
     reqs = [self.bus.submit_command(sid, Op.SAMPLE, b"{}") for i in range(3)]
     [a] = (await self.bus.take("n1", "b1", NodeStatus(1))).grants
-    self.assertEqual([w.cmd.request_id for w in a.work], reqs)
+    self.assertEqual([w.request_id for w in a.work], reqs)
     big = Reply(True, "application/json", b"x" * 60)
     with mock.patch("tinyrl.control.samples.SAMPLE_REPLY_BYTES", 120):
       self.bus.finish("n1", "b1", a.worker, reqs[0], big)
@@ -446,7 +446,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         [a] = (await client.take("node-a", "boot-a", NodeStatus(1))).grants
         [w] = a.work
         self.assertEqual(a.gpus, (0,))
-        self.assertEqual(w.cmd.body, b"\x00\xff")
+        self.assertEqual(w.body, b"\x00\xff")
         ckpt = Checkpoint("tinker://tr-1/weights/v1", "ver1", 99, 1.0)
 
         await runner.cleanup()

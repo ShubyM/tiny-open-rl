@@ -24,7 +24,7 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
     run, worker = f"r{i}", f"existing-{i}"
     owner = (worker, str(node), "b")
     work = db.claim(db.inbox.head(run), owner, (0,))
-    req = work.cmd.request_id
+    req = work.request_id
     assert db.finish(str(node), "b", worker, req, Reply(True, "json", b"{}"), revision=req)
     nodes[node][worker] = LocalWorker(spec=db.model(run).spec, loaded={run: Residency(revision=req)})
     db.submit_command(run, Op.FORWARD_BACKWARD, b"x")
@@ -62,11 +62,11 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
             progress = True
         for grant in plan.grants:
           for item in grant.work:
-            if item.cmd.request_id in settled:
+            if item.request_id in settled:
               continue
-            settled.add(item.cmd.request_id)
+            settled.add(item.request_id)
             assert (n, grant.worker) not in running
-            r = item.cmd.run
+            r = item.run
             worker = obs.get(grant.worker, LocalWorker(spec=grant.spec))
             assert all(not set(grant.gpus).intersection(w.current) for k, w in obs.items() if k != grant.worker)
             if last.get(r, n) != n:
@@ -76,9 +76,9 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
             obs[grant.worker] = replace(
               worker,
               current=grant.gpus,
-              loaded=worker.loaded | {r: Residency(revision=item.cmd.request_id)},
+              loaded=worker.loaded | {r: Residency(revision=item.request_id)},
               resident_s=worker.resident_s or 0,
-              holding=(item.cmd.request_id,),
+              holding=(item.request_id,),
             )
             progress = True
       if not progress:
@@ -88,12 +88,12 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
         str(n),
         "b",
         wid,
-        i.cmd.request_id,
+        i.request_id,
         Reply(True, "x", b""),
         Charge(gpu_ms=500 * len(g.gpus)),
-        revision=i.cmd.request_id,
+        revision=i.request_id,
       )
-      db.submit_command(i.cmd.run, Op.FORWARD_BACKWARD, b"x")
+      db.submit_command(i.run, Op.FORWARD_BACKWARD, b"x")
       full += len(g.gpus)
       w = nodes[n][wid]
       nodes[n][wid] = replace(w, holding=())

@@ -73,7 +73,7 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     for plan, run in ((east, "a"), (west, "b")):
       [grant] = [g for g in plan.grants if g.work]
       self.assertEqual(grant.gpus, (0,))
-      self.assertEqual([w.cmd.run for w in grant.work], [run] * MAX_SEQS)
+      self.assertEqual([w.run for w in grant.work], [run] * MAX_SEQS)
     replay = await self.ledger.take("east", "boot", status)
     [retried] = [g for g in replay.grants if g.work]
     [original] = [g for g in east.grants if g.work]
@@ -91,8 +91,8 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
       plan = await self.ledger.take("node", "boot", status)
       [grant] = [g for g in plan.grants if g.work]
       [work] = grant.work
-      self.assertTrue(self.ledger.finish("node", "boot", grant.worker, work.cmd.request_id, ok, Charge(gpu_ms=ms)))
-      return work.cmd.run
+      self.assertTrue(self.ledger.finish("node", "boot", grant.worker, work.request_id, ok, Charge(gpu_ms=ms)))
+      return work.run
 
     self.ledger.submit_command("cold", Op.CREATE_MODEL, b"{}")
     await serve(60_000)
@@ -111,7 +111,7 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     plan = await self.ledger.take("node", "boot", NodeStatus(2))
     grants = [g for g in plan.grants if g.work]
     self.assertEqual({g.gpus for g in grants}, {(0,), (1,)})
-    self.assertEqual({self.ledger.state().account(w.cmd.run) for g in grants for w in g.work}, {"A", "B"})
+    self.assertEqual({self.ledger.state().account(w.run) for g in grants for w in g.work}, {"A", "B"})
 
   async def test_busy_sampler_tops_up_for_its_account_and_drains_for_a_waiting_trainer(self):
     self.ledger.create_run(Run("rollout", "base", 8, account="A", role=Role.SAMPLER))
@@ -121,7 +121,7 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     observed = LocalWorker(current=sampler.gpus, holding=(first,))
     status = NodeStatus(1, workers={sampler.worker: observed})
     [topup] = (await self.ledger.take("node", "boot", status)).grants
-    self.assertEqual([w.cmd.request_id for w in topup.work], [second])
+    self.assertEqual([w.request_id for w in topup.work], [second])
     self.ledger.create_run(Run("train", "base", 8, account="B"))
     self.ledger.submit_command("train", Op.OPTIM_STEP, b"{}")
     self.ledger.submit_command("rollout", Op.SAMPLE, b"{}")

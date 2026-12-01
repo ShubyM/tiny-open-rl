@@ -44,12 +44,14 @@ class Sampler:
     try:
       raw = msgspec.json.decode(cmd.body)
       job = msgspec.convert(raw, type=wire.SampleJob)
-      call = self.running.sample(msgspec.structs.asdict(job) | raw, name)
+      params = msgspec.structs.asdict(job) | raw
+      deferred = getattr(getattr(type(self.running), "sample", None), "deferred", None)
+      call = deferred(self.running, params, name) if deferred else self.running.sample(params, name)
       out = await wave.run(call, charge) if wave is not None else await call
 
       def encode_reply() -> Reply:
         chunks = [] if job.record_stability_info else None
-        body = encode(job, out, chunks)
+        body = encode(job, out() if deferred else out, chunks)
         if chunks is None:
           return Reply(True, wire.PROTO, body)
         version = self.store.put_blob(b"".join(chunks), durable=True) if self.store else None

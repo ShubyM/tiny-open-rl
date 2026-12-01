@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -26,7 +27,6 @@ from tinyrl.types import (
   Role,
   Run,
   RunStatus,
-  Work,
   WorkerSpec,
 )
 from tinyrl.wire import Out, Seq
@@ -42,7 +42,7 @@ class TestPullRecovery(unittest.IsolatedAsyncioTestCase):
 
   def grant(self, worker, block, spec=WorkerSpec(), version=None):
     cmd = Cmd(worker, "1-1", Op.SAMPLE if spec.role == Role.SAMPLER else Op.CREATE_MODEL, b"{}")
-    return Grant(worker, spec, block, (Work(cmd, version=version),))
+    return Grant(worker, spec, block, (replace(cmd, version=version),))
 
   async def test_blocked_pull_cannot_extend_local_lease_or_keep_child_alive(self):
 
@@ -139,7 +139,7 @@ time.sleep(60)
 
     model = SimpleNamespace(resume=AsyncMock(side_effect=resume), close=AsyncMock())
     worker = self.node.workers["s"] = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
-    first, second = [asyncio.create_task(worker.ensure_gpu((0,))) for _ in range(2)]
+    first, second = [asyncio.create_task(worker.place((0,))) for _ in range(2)]
     try:
       await entered.wait()
       first.cancel()
@@ -181,7 +181,7 @@ time.sleep(60)
     self.control.take = AsyncMock(return_value=NodePlan())
     self.assertTrue(await self.node.step_once())
     [(wid, rid, result)] = self.control.take.await_args.args[2].completed
-    self.assertEqual((wid, rid), ("trainer", turn.work[0].cmd.request_id))
+    self.assertEqual((wid, rid), ("trainer", turn.work[0].request_id))
     self.assertFalse(result.reply.ok)
     self.assertIn(b"launcher failed", result.reply.body)
     self.assertTrue(result.dead)
@@ -232,7 +232,7 @@ time.sleep(60)
       return Completion(response, Charge(gpu_ms=1), work.attempt)
 
     for item in grant.work:
-      worker.tasks[item.cmd.request_id, item.attempt] = asyncio.create_task(finish(item))
+      worker.tasks[item.request_id, item.attempt] = asyncio.create_task(finish(item))
     await asyncio.gather(*worker.tasks.values())
     payloads = []
 
@@ -254,6 +254,24 @@ time.sleep(60)
     self.assertFalse(ledger.node_status()[node].completed)
     self.assertEqual(ledger.service["team"], 3)
     self.assertEqual([await ledger.wait_for_reply(req, 0) for req in requests], [response] * 3)
+
+  async def test_large_results_keep_the_exact_unreported_attempts_until_their_next_pull(self):
+    spec = WorkerSpec(Role.SAMPLER, "base", True)
+    reply = Reply(True, "application/octet-stream", b"a" * (5 * 2**20))
+    model = SimpleNamespace(execute=AsyncMock(return_value=reply), close=AsyncMock(), proc=None)
+    worker = self.node.workers["sampler"] = WorkerHandle("sampler", spec, model, resident=(0,))
+    work = tuple(Cmd("s", str(i), Op.SAMPLE, b"{}", attempt=i + 1) for i in range(3))
+    self.node.apply(NodePlan([Grant("sampler", spec, (0,), work)]))
+    await asyncio.gather(*worker.tasks.values())
+    self.control.take = AsyncMock(return_value=NodePlan())
+    for i, item in enumerate(work):
+      self.assertTrue(await self.node.step_once())
+      status = self.control.take.await_args.args[2]
+      self.assertEqual(
+        [(wid, rid, r.attempt) for wid, rid, r in status.completed], [("sampler", item.request_id, item.attempt)]
+      )
+      self.assertEqual(status.workers["sampler"].holding, {w.request_id: w.attempt for w in work[i + 1 :]})
+    self.assertFalse(worker.tasks)
 
   async def test_evicted_staged_version_is_released_before_any_gpu_is_occupied(self):
     sample = self.grant("s", (0,), WorkerSpec(Role.SAMPLER), "version-a")
@@ -291,13 +309,12 @@ time.sleep(60)
     self.assertTrue(ledger.claim(ledger.inbox.head("a"), owner, (0,)))
     self.control.take = ledger.take
     self.node.swept = float("inf")
-    task = self.node.start(local.tasks, None, self.node.release(local, DetachRun("a")))
+    self.node.apply(NodePlan(release={"w": DetachRun("a")}))
     with patch("tinyrl.node.TICK", 0):
       async with asyncio.timeout(1):
-        while not self.node.detaching:
-          await asyncio.sleep(0)
+        await local.tasks[None]
         await self.node.step_once()
-        await task
+        self.assertNotIn(None, local.tasks)
     model.call.assert_awaited_once()
     [held] = ledger.state().procs["w"].claims
     self.assertEqual((held.run, held.block), ("a", (0,)))
@@ -361,11 +378,11 @@ time.sleep(60)
 
     model = SimpleNamespace(resume=resume, close=AsyncMock())
     worker = self.node.workers["s"] = WorkerHandle("s", WorkerSpec(Role.SAMPLER), model)
-    first = asyncio.create_task(worker.ensure_gpu((0,)))
+    first = asyncio.create_task(worker.place((0,)))
     await entered.wait()
     first.cancel()
     await reaping.wait()
-    second = asyncio.create_task(worker.ensure_gpu((0,)))
+    second = asyncio.create_task(worker.place((0,)))
     try:
       await asyncio.sleep(0)
       self.assertFalse(second.done())
@@ -391,7 +408,7 @@ time.sleep(60)
     sampler.running = SimpleNamespace(sample=sample)
     worker = WorkerHandle("s", WorkerSpec(Role.SAMPLER, lora=True), sampler, resident=(0,))
     cmd = Cmd("s", "1-1", Op.SAMPLE, b'{"prompt":[1],"record_stability_info":true}')
-    result = await worker.sample(Work(cmd), sampler.store, None, Charge())
+    result = await worker.sample(cmd, sampler.store, None, Charge())
     self.assertTrue(result.ok, result.body)
     self.assertEqual(stages, [("gpu", 1), ("blob", 0)])
 
@@ -427,7 +444,7 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     second = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
     live = NodeStatus(1, workers={g.worker: LocalWorker(current=(0,), loaded={"r": Residency(False)})})
     [next_g] = (await self.bus.take("east", "boot", live)).grants
-    self.assertEqual(next_g.work[0].cmd.request_id, second)
+    self.assertEqual(next_g.work[0].request_id, second)
     # The second grant response was lost. The worker then exits before acknowledging anything.
     plan = await self.bus.take("east", "boot", NodeStatus(1))
     self.assertFalse(plan.grants)
@@ -460,7 +477,7 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     try:
       await other.take("node", "new", NodeStatus(1))
       [retry] = (await self.bus.take("node", "new", NodeStatus(1))).grants
-      self.assertEqual((retry.work[0].cmd.request_id, retry.work[0].attempt), (req, original.work[0].attempt + 1))
+      self.assertEqual((retry.work[0].request_id, retry.work[0].attempt), (req, original.work[0].attempt + 1))
       with self.assertRaises(FencedError):
         self.bus.finish("node", "old", original.worker, req, Reply(True, "application/json", b"{}"))
     finally:

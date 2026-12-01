@@ -87,16 +87,20 @@ class Tinker:
       raise HTTPException(404, f"no model {run_id}")
     return {"request_id": req_id, "model_id": run_id}
 
-  async def _make_sampler(self, base_model: str | None, model_path: str | None, session_id: str = "") -> Run:
+  async def _make_sampler(
+    self, base_model: str | None, model_path: str | None, session_id: str = "", *, producer: Run | None = None
+  ) -> Run:
     path = model_path or None
     train_run_id = parse_uri(path)[0] if path else None
-    source = self.ctrl.model(train_run_id) if train_run_id else None
-    ckpt = self.ctrl.get_checkpoint(path) if path and not (source and source.base) else None
-    meta = ckpt.meta if ckpt else {}
-    base = (source.base if source else "") or meta.get("base") or base_model
+    source = producer or (self.ctrl.model(train_run_id) if train_run_id else None)
+    base = (source.base if source else None) or base_model
+    lora = source.rank > 0 if source else not path
+    if path and not producer and (checkpoint := self.ctrl.get_checkpoint(path)):
+      stored, rank, _ = checkpoint.definition(source)
+      base = stored or base
+      lora = checkpoint.meta.get("lora", bool(rank))
     if not base:
       raise ValueError("could not resolve base_model" if path else "base_model required when model_path is None")
-    lora = source.rank > 0 if source and source.base else (not path or bool(meta.get("lora")))
     session_meta = self.ctrl.session_metadata(session_id) if session_id else {}
     account = str((source.account if source else "") or session_meta.get("openrl.account") or "")
     gpus = await asyncio.to_thread(estimator.gpus, base, "vllm")
@@ -202,7 +206,7 @@ class Tinker:
     args, sampler = req.checkpoint("sampler_weights", owned=owned), None
     if owned:
       source = self._require_run(req.model_id)
-      sampler = await self._make_sampler(source.base, args["uri"], source.session)
+      sampler = await self._make_sampler(source.base, args["uri"], source.session, producer=source)
       args.update(sampling_session_id=sampler.id, owned=True)
     return self._submit(req.model_id, Op.SAVE_WEIGHTS_FOR_SAMPLER, args, req.seq_id, sampler=sampler)
 

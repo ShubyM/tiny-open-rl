@@ -308,7 +308,7 @@ class TestRegistry(BusTest):
     [w] = a.work
     for _ in range(20):
       self.bus.set_checkpoint_ttl(uri, 600)
-    self.bus.finish("n1", "b1", a.worker, w.cmd.request_id, Reply(True, "application/json", b"{}"))
+    self.bus.finish("n1", "b1", a.worker, w.request_id, Reply(True, "application/json", b"{}"))
     self.assertFalse(self.bus.set_checkpoint_ttl(uri, 600))
     self.assertIsNone(self.bus.get_checkpoint(uri))
 
@@ -339,12 +339,12 @@ class TestRegistry(BusTest):
         winner = new.put({"w": torch.ones(2)}, version=version)
         sweep(new, grace=0)  # protected even before the reply publishes it
         reply = Reply(True, "application/json", b"{}")
-        self.bus.finish("n2", b2, a2.worker, w2.cmd.request_id, reply, checkpoint=Checkpoint(uri, winner, 8, 1.0))
+        self.bus.finish("n2", b2, a2.worker, w2.request_id, reply, checkpoint=Checkpoint(uri, winner, 8, 1.0))
         new.upload_pending_saves()
         late = old.put({"w": torch.zeros(2)}, version=abandoned)
         old.upload_pending_saves()
         with self.assertRaises(FencedError):
-          self.bus.finish("n1", b1, a1.worker, w1.cmd.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
+          self.bus.finish("n1", b1, a1.worker, w1.request_id, reply, checkpoint=Checkpoint(uri, late, 8, 1.0))
         reader = Store(root, cache=tempfile.mkdtemp())
         published = self.bus.checkpoint_version(uri)
         self.assertEqual(published, winner)

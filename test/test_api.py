@@ -648,8 +648,8 @@ class TestAPI(BusTest):
       self.node.gpus, workers={wid: w.observe(time.monotonic()) for wid, w in self.node.workers.items()}
     )
     plan = await self.bus.take(self.node.id, self.node.boot_id, report)
-    [first] = [w for g in plan.grants for w in g.work if w.cmd.run == run_id]
-    self.assertEqual(first.cmd.request_id, id0)
+    [first] = [w for g in plan.grants for w in g.work if w.run == run_id]
+    self.assertEqual(first.request_id, id0)
 
     await self.bus.aclose()
     self.bus = bus.Ledger(self.db_path)
@@ -660,7 +660,7 @@ class TestAPI(BusTest):
 
     # The queued commands retain their own inputs across a restart and sample expiry.
     plan = await self.bus.take(self.node.id, self.node.boot_id, report)
-    [redelivered] = [w for g in plan.grants for w in g.work if w.cmd.run == run_id]
+    [redelivered] = [w for g in plan.grants for w in g.work if w.run == run_id]
     self.assertEqual(redelivered, first)
     await self.node.drain(run_id)
     for req_id in (id0, id1):

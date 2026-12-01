@@ -39,6 +39,7 @@ class Datum:
   inputs: dict[str, np.ndarray]
   model_spans: tuple[Span, ...] = ()
   loss_spans: tuple[Span, ...] = ()
+  sampled_heads: tuple[tuple[int, np.ndarray, np.ndarray], ...] = ()  # start, token IDs and logprobs from the sampler
 
 
 def pack_stability(ids: np.ndarray, lps: np.ndarray) -> bytes:

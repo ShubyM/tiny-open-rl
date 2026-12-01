@@ -23,11 +23,11 @@ class TestClaimStorage(BusTest):
 
     self.bus.nodes["east"].until = 0
     [retry] = [g for g in (await self.bus.take("west", "boot2", staged)).grants if g.work]
-    self.assertEqual([(w.cmd.request_id, w.version) for w in retry.work], [(first, "first")])
+    self.assertEqual([(w.request_id, w.version) for w in retry.work], [(first, "first")])
     self.assertTrue(self.bus.finish("west", "boot2", retry.worker, first, OK, attempt=retry.work[0].attempt))
     self.assertNotIn("first", self.bus.live_versions())
     [new] = [g for g in (await self.bus.take("west", "boot2", staged)).grants if g.work]
-    self.assertEqual([(w.cmd.request_id, w.version) for w in new.work], [(second, "second")])
+    self.assertEqual([(w.request_id, w.version) for w in new.work], [(second, "second")])
 
   async def test_redelivered_wave_preserves_interleaved_run_order(self):
     for run in ("a", "b"):
@@ -35,7 +35,7 @@ class TestClaimStorage(BusTest):
       for _ in range(2):
         self.bus.submit_command(run, Op.SAMPLE, b"{}")
     [initial] = [g for g in (await self.bus.take("n", "boot", NodeStatus(1))).grants if g.work]
-    self.assertEqual([w.cmd.run for w in initial.work], ["a", "b", "a", "b"])
+    self.assertEqual([w.run for w in initial.work], ["a", "b", "a", "b"])
     [replay] = [g for g in (await self.bus.take("n", "boot", NodeStatus(1))).grants if g.work]
     self.assertEqual(replay, initial)
 
