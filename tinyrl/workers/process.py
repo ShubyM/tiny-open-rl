@@ -15,28 +15,20 @@ from multiprocessing.connection import Connection
 
 def die_with_parent(sig: int = signal.SIGKILL) -> None:
   parent = os.getppid()
-  expected = int(os.environ.get("TINYRL_PARENT_PID", parent))
-  # The exec child sets this to itself for its own children, including torchrun's detached ranks.
-  if expected == os.getpid():
-    expected = parent
+  # PID 1 is a legitimate launcher only if it identified itself before spawning us.
+  allowed = ("1",) if parent == 1 else (None, str(parent), str(os.getpid()))
   if ctypes.CDLL(None).prctl(1, sig) != 0:  # PR_SET_PDEATHSIG
     raise OSError("could not arrange process cleanup on parent death")
-  if parent != expected or os.getppid() != parent or (parent == 1 and os.environ.get("TINYRL_PARENT_PID") != "1"):
+  # The exec child sets the expected PID to itself for its own children, including torchrun's detached ranks.
+  if os.environ.get("TINYRL_PARENT_PID") not in allowed or os.getppid() != parent:
     os.kill(os.getpid(), signal.SIGKILL)
-
-
-PARENT_GUARD = [sys.executable, "-I", "-S", __file__]
 
 
 def launch(cmd: list[str], env: dict[str, str], *, pid_namespace=False, **kwargs) -> subprocess.Popen:
   """Kill the owned group on node death; its command also dies if the group supervisor exits."""
   # A PID namespace already kills every descendant when its init exits, even across detached process groups.
-  sig = signal.SIGKILL
-  if not pid_namespace:
-    sig = signal.SIGALRM
-    cmd = ["timeout", "--preserve-status", "--signal=KILL", "0", *PARENT_GUARD, str(signal.SIGKILL), *cmd]
   return subprocess.Popen(
-    [*PARENT_GUARD, str(sig), *cmd],
+    [sys.executable, "-I", "-S", __file__, "exec" if pid_namespace else "supervise", *cmd],
     env={**env, "TINYRL_PARENT_PID": str(os.getpid())},
     start_new_session=True,
     **kwargs,
@@ -120,6 +112,14 @@ class Process:
 
 
 if __name__ == "__main__":
-  die_with_parent(int(sys.argv[1]))
+  if sys.argv[1] == "supervise":
+    signal.signal(signal.SIGTERM, lambda *_: os.killpg(0, signal.SIGKILL))
+    die_with_parent(signal.SIGTERM)
+    os.environ["TINYRL_PARENT_PID"] = str(os.getpid())
+    # Fork only in this fresh single-threaded interpreter. The child arms its own guard before exec.
+    if child := os.fork():
+      code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+      sys.exit(code if code >= 0 else 128 - code)
+  die_with_parent()
   os.environ["TINYRL_PARENT_PID"] = str(os.getpid())
   os.execvp(sys.argv[2], sys.argv[2:])
