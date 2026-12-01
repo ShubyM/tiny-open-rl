@@ -291,7 +291,10 @@ class Stress(BusTest):
   async def dump(self, run: str, request: str) -> None:
     """Where a command that got no reply is stuck."""
     row = self.bus.get_run(run) or {}
-    plan, out = self.bus.meta.get("plan", {}), [f"--- {request} at {time.monotonic() - self.started:.1f}s"]
+    plan, out = (
+      self.bus.state().describe(self.bus.live_nodes()),
+      [f"--- {request} at {time.monotonic() - self.started:.1f}s"],
+    )
     out.append(f"row {row}")
     out.append(f"queue {self.bus.queued_and_in_flight(run)}")
     out.append(
@@ -461,7 +464,7 @@ class Stress(BusTest):
 
     # Delete everything, then nothing may be left behind.
     for run in trainers:
-      if (r := self.bus.runs.get(run)) and r.live:
+      if (r := self.bus.record(run)) and r.status != "deleted":
         await self.call(run, Op.DELETE_MODEL, b"{}")
     for session in samplers:
       self.bus.delete_run(session)
@@ -475,9 +478,9 @@ class Stress(BusTest):
         f"did not settle after deleting every run: procs {sorted(self.bus.state().procs)} workers {workers}"
       )
     left = {
-      "queues": sorted(self.bus.inbox),
-      "writing": sorted(self.bus.inbox.versions()),
-      "owners": [r for r in trainers if (row := self.bus.runs.get(r)) and row.owner],
+      "queues": sorted([r.id for r in self.bus.sql("SELECT id FROM commands")] + list(self.bus.inbox.by_id)),
+      "writing": sorted(self.bus.inbox.versions(time.time())),
+      "owners": [r for r in trainers if (row := self.bus.record(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},
     }
     self.problems += [f"left behind {what}: {found}" for what, found in left.items() if found]

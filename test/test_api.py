@@ -182,7 +182,7 @@ class TestAPI(BusTest):
       await asyncio.sleep(0.05)
     self.assertEqual([c.uri for c in self.bus.list_checkpoints()], ["tinker://r/weights/later"])
     async with asyncio.timeout(2):
-      while "tinker://r/weights/soon" in self.bus.checkpoints:
+      while self.bus.one("SELECT 1 FROM checkpoints WHERE uri=?", ("tinker://r/weights/soon",)):
         await asyncio.sleep(0.02)
 
   async def test_errors(self):
@@ -248,21 +248,19 @@ class TestAPI(BusTest):
 
     stale = time.time() - bus.SESSION_GRACE - 1
     with self.bus.db:
-      self.bus.sessions[session_id]["seen"] = stale
-      self.bus.sessions.save(session_id)
+      self.bus.sql("UPDATE sessions SET seen=? WHERE id=?", (stale, session_id))
     await self.post("session_heartbeat", json={"session_id": session_id})  # a heartbeat in time keeps it
     await asyncio.sleep(0.3)
     self.assertTrue((await self.http.get(f"/api/v1/runs/{samp_id}")).json()["live"])
 
     with self.bus.db:
-      self.bus.sessions[session_id]["seen"] = stale  # longer ago than the grace
-      self.bus.sessions.save(session_id)
+      self.bus.sql("UPDATE sessions SET seen=? WHERE id=?", (stale, session_id))
     await self.scheduling_until(lambda d: samp_id not in d["state"]["jobs"])
     await self.drain(run_id)  # its training run goes once its queued work is done
     self.assertFalse((await self.http.get(f"/api/v1/runs/{run_id}")).json()["live"])
     self.assertFalse((await self.http.get(f"/api/v1/runs/{samp_id}")).json()["live"])
     cutoff = time.time() - bus.SESSION_GRACE
-    self.assertEqual([s for s, v in self.bus.sessions.items() if v["active"] and v["seen"] <= cutoff], [])
+    self.assertEqual(list(self.bus.sql("SELECT id FROM sessions WHERE active AND seen<=?", (cutoff,))), [])
 
   async def test_a_finished_session_loses_its_runs_without_waiting_for_its_heartbeats_to_stop(self):
     session_id = (await self.post("create_session")).json()["session_id"]
@@ -277,7 +275,7 @@ class TestAPI(BusTest):
     await self.drain(run_id)  # its training run goes once its queued work is done
     self.assertFalse((await self.http.get(f"/api/v1/runs/{run_id}")).json()["live"])
     cutoff = time.time() - bus.SESSION_GRACE
-    self.assertEqual([s for s, v in self.bus.sessions.items() if v["active"] and v["seen"] <= cutoff], [])
+    self.assertEqual(list(self.bus.sql("SELECT id FROM sessions WHERE active AND seen<=?", (cutoff,))), [])
 
   async def test_a_checkpoint_saved_without_a_ttl_gets_the_deployment_default_unless_its_run_owns_it(self):
     run_id = await self.create_model()
@@ -657,7 +655,7 @@ class TestAPI(BusTest):
     self.bus = bus.Ledger(self.db_path)
     self.node.control = self.bus
     with self.bus.db:
-      self.bus.inbox.gc(float("inf"), self.bus.runs)
+      self.bus.sql("DELETE FROM stability")
     self.assertFalse(self.bus.db.read_stability(set(seq_ids), time.time()))
 
     # The queued commands retain their own inputs across a restart and sample expiry.

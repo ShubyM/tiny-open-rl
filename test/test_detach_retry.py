@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tinyrl.control.ledger import InStore, Ledger, OnTrainer
+from tinyrl.control.ledger import Ledger
 from tinyrl.node import NodeDaemon, WorkerHandle
 from tinyrl.types import NodePlan, Release, Residency, Run, WorkerSpec
 
@@ -50,8 +50,10 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     ledger.create_run(Run("a", "base", 4))
     owner = "w", self.node.id, self.node.boot_id
     with ledger.db:
-      ledger.runs["a"].source = OnTrainer(owner, "a/1")
-      ledger.runs.save("a")
+      ledger.sql(
+        "UPDATE training_runs SET status='live',owner_wid=?,owner_node=?,owner_boot=?,revision='a/1' WHERE id='a'",
+        owner,
+      )
     self.model.call.return_value = "snapshot-a"
     reports = []
 
@@ -68,7 +70,7 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
       while not self.node.detaching:
         await asyncio.sleep(0)
     self.assertFalse(await self.node.step_once())
-    self.assertEqual(ledger.runs["a"].source, InStore("snapshot-a"))
+    self.assertEqual((ledger.record("a").status, ledger.record("a").snapshot), ("saved", "snapshot-a"))
     self.assertIn("a", self.worker.loaded)
     self.assertTrue(await self.node.step_once())
     await task

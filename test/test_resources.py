@@ -13,7 +13,7 @@ from unittest.mock import patch
 import httpx
 
 from tinyrl.api.gateway import app
-from tinyrl.control.ledger import Ledger, RunRow
+from tinyrl.control.ledger import Ledger
 from tinyrl.storage.store import Store
 from tinyrl.types import Checkpoint, Completion, Ev, Role, Run
 
@@ -46,15 +46,48 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     result = await self.http.post("retrieve_future", json={"request_id": req})
     self.assertEqual(result.json(), {"done": True})
 
+  async def test_page_count_and_docs_survive_a_concurrent_delete(self):
+    other = Ledger(str(self.path / "ledger.db"))
+    self.addAsyncCleanup(other.aclose)
+    checkpoint = Checkpoint("tinker://r/weights/model", "v", 7, 100.0)
+    with self.db.db:
+      self.db.put_checkpoint(checkpoint)
+
+    changed = []
+
+    def remove_after_count(query):
+      if not changed and query.startswith("SELECT json_object") and "FROM checkpoints" in query:
+        changed.append(other.delete_checkpoint(checkpoint.uri))
+
+    self.db.db.conn.set_trace_callback(remove_after_count)
+    try:
+      page = (await self.http.get("checkpoints")).json()
+    finally:
+      self.db.db.conn.set_trace_callback(None)
+    self.assertEqual(changed, [True])
+    self.assertEqual(page["cursor"]["total_count"], 1)
+    self.assertEqual([r["tinker_path"] for r in page["checkpoints"]], [checkpoint.uri])
+    self.assertEqual((await self.http.get("checkpoints")).json()["checkpoints"], [])
+
+  async def test_latest_weights_respects_namespace_and_same_timestamp_insertion(self):
+    self.db.create_run(Run("r", "m", 1))
+    with self.db.db:
+      for cid, t in (("weights/first", 10.0), ("weights/second", 10.0), ("weights", 20.0), ("training/head", 30.0)):
+        checkpoint = Checkpoint(f"tinker://r/{cid}", "v", 1, t)
+        self.db.put_checkpoint(checkpoint)
+    run = (await self.http.get("training_runs/r")).json()
+    self.assertEqual(run["last_checkpoint"]["checkpoint_id"], "weights/first")
+
   async def test_legacy_session_search_and_equal_timestamp_cursors(self):
     with self.db.db:
       for sid in ("z", "a"):
-        self.db.sessions[sid] = {"created": 1.0, "active": True, "seen": 1.0, "metadata": {"old": 2}}
-      self.db.runs["trainer"] = RunRow(Run("trainer", "model", 8, "a"), 1.0)
-      self.db.runs["sampler"] = RunRow(Run("sampler", "model", 0, "a", role=Role.SAMPLER), 1.0)
+        self.db.heartbeat_session(sid, {"old": 2})
+        self.db.sql("UPDATE sessions SET created=1,seen=1 WHERE id=?", (sid,))
+      self.db.insert_model(Run("trainer", "model", 8, "a"), 1.0)
+      self.db.insert_model(Run("sampler", "model", 0, "a", role=Role.SAMPLER), 1.0)
       for name in ("c", "a", "b", "expired"):
         record = Checkpoint(f"tinker://trainer/weights/path/{name}", name, 3, 10.0, 1.0 if name == "expired" else None)
-        self.db.checkpoints[record.uri] = record
+        self.db.put_checkpoint(record)
     self.db.record_event(Ev.RUN_CREATED, {"run": "trainer"})
     self.db.record_event(Ev.RUN_CREATED, {"run": "other"})
     self.assertEqual((await self.http.get("sessions")).json(), {"sessions": ["a", "z"]})
@@ -103,9 +136,9 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     remote = Ledger(str(self.path / "ledger.db"))
     self.addAsyncCleanup(remote.aclose)
     with remote.db:
-      remote.runs["r"] = RunRow(Run("r", "old", 4, lora={"alpha": 32}), 1.0)
-      remote.runs["sid-9"] = RunRow(Run("sid-9", "existing", 2), 1.0)
-      remote.checkpoints[c.uri] = c
+      remote.insert_model(Run("r", "old", 4, lora={"alpha": 32}), 1.0)
+      remote.insert_model(Run("sid-9", "existing", 2), 1.0)
+      remote.put_checkpoint(c)
     query = {
       "source_path": c.uri,
       "session_id": "sid",
@@ -114,8 +147,8 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       "ttl_seconds": 3600,
     }
     copied = (await self.http.post("copy_weights", json=query)).json()["tinker_path"]
-    self.assertEqual(self.db.runs["sid-9"].run.base, "existing")
-    saved = self.db.checkpoints[copied]
+    self.assertEqual(self.db.model("sid-9").base, "existing")
+    saved = self.db.get_checkpoint(copied)
     self.assertEqual(
       (saved.version, saved.meta["public"], saved.meta["rank"], saved.meta["lora_config"]["train_attn"]),
       ("version@peer", True, 4, False),
@@ -126,9 +159,9 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     path = "training_runs/r/checkpoints/external_weights/adapter"
     self.assertEqual((await self.http.put(path + "/ttl", json={"ttl_seconds": 59})).status_code, 400)
     self.assertEqual((await self.http.delete(path + "/publish")).status_code, 200)
-    self.assertFalse(self.db.checkpoints[c.uri].meta["public"])
+    self.assertFalse(self.db.get_checkpoint(c.uri).meta["public"])
     with remote.db:
-      remote.checkpoints[c.uri] = replace(remote.checkpoints[c.uri], expires_at=1.0)
+      remote.put_checkpoint(replace(remote.get_checkpoint(c.uri), expires_at=1.0))
     self.assertEqual((await self.http.get("training_runs/r/checkpoints")).json()["checkpoints"], [])
     self.assertEqual((await self.http.post(path + "/publish")).status_code, 404)
     self.assertEqual((await self.http.post("copy_weights", json=query)).status_code, 404)
@@ -136,15 +169,15 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
   async def test_copy_waits_for_delete_and_rolls_back_on_checkpoint_failure(self):
     c = Checkpoint("tinker://train/weights/src", "version", 1, 1.0)
     with self.db.db:
-      self.db.checkpoints[c.uri] = c
+      self.db.put_checkpoint(c)
     cat = self.db
     args = {"source_path": c.uri, "session_id": "dest", "model_seq_id": 7}
     self.db.db.conn.execute(
-      "CREATE TEMP TRIGGER reject BEFORE INSERT ON kv WHEN new.ns='checkpoints' BEGIN SELECT RAISE(ABORT,'reject'); END"
+      "CREATE TEMP TRIGGER reject BEFORE INSERT ON checkpoints BEGIN SELECT RAISE(ABORT,'reject'); END"
     )
     with self.assertRaises(sqlite3.IntegrityError):
       cat.copy_weights(args, None)
-    self.assertNotIn("dest-7", self.db.runs)
+    self.assertIsNone(self.db.model("dest-7"))
     ready, deleting, copying = (threading.Event() for _ in range(3))
 
     def copy():
@@ -161,12 +194,12 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       result = pool.submit(copy)
       self.assertTrue(ready.wait(5))
       with self.db.db:
-        del self.db.checkpoints[c.uri]
+        self.db.delete_checkpoint(c.uri)
         deleting.set()
         self.assertTrue(copying.wait(5))
       with self.assertRaises(LookupError):
         result.result(5)
-    self.assertNotIn("dest-7", self.db.runs)
+    self.assertIsNone(self.db.model("dest-7"))
 
   async def test_upload_publish_retry_survives_cancellation_sweep_and_cache_eviction(self):
     upload = (
@@ -214,8 +247,8 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       result = (await second).json()
     self.assertEqual(result, (await self.http.post("external_weights_upload_finish", json=finish)).json())
     self.assertFalse(transfer.folder.exists())
-    self.assertEqual(len(self.db.checkpoints), 1)
-    checkpoint = self.db.checkpoints[result["tinker_path"]]
+    self.assertEqual(self.db.one("SELECT count(*) FROM checkpoints")[0], 1)
+    checkpoint = self.db.get_checkpoint(result["tinker_path"])
     self.assertEqual(checkpoint.size, sum(map(len, upload["urls"])))
     self.assertEqual(checkpoint.version, version)
     self.assertEqual((await self.http.put(upload["urls"]["adapter_config.json"], content=b"later")).status_code, 409)

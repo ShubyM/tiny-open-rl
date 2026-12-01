@@ -45,7 +45,7 @@ class TestClaimStorage(BusTest):
     [grant] = [g for g in (await self.bus.take("n", "b", NodeStatus(1))).grants if g.work]
     # Fail the run update after the reply and billing writes have already succeeded.
     self.bus.db.conn.execute(
-      """CREATE TEMP TRIGGER fail_run_write BEFORE INSERT ON kv WHEN NEW.ns='runs'
+      """CREATE TEMP TRIGGER fail_run_write BEFORE UPDATE OF cmds ON training_runs
          BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"""
     )
     try:

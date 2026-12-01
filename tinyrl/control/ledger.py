@@ -1,30 +1,28 @@
-"""Controller ledger: sessions, runs, checkpoints, placement loop, and fleet-wide GPU grants."""
+"""Transactional controller over PR139's durable rows and process-local sampler rows."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 import uuid
 import weakref
 from collections import deque
-from dataclasses import asdict, dataclass, field, replace
-from itertools import chain
-from typing import Literal
+from dataclasses import asdict, replace
 
 import msgspec
 
 from tinyrl import types
 from tinyrl.control import scheduler
-from tinyrl.control.db import DB, Table
+from tinyrl.control.catalog import KINDS
+from tinyrl.control.db import COUNTERS, DB
 from tinyrl.control.fairness import update_lag
-from tinyrl.control.inbox import Inbox
-from tinyrl.control.nodes import Node, NodeTable
-from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL
-from tinyrl.control.scheduler import schedule
+from tinyrl.control.inbox import COLUMNS, Inbox
+from tinyrl.control.nodes import NodeTable
+from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.helpers import SWEEP_S, getenv
 from tinyrl.types import (
-  Charge,
   Checkpoint,
   Cmd,
   Completion,
@@ -33,96 +31,503 @@ from tinyrl.types import (
   NodePlan,
   NodeStatus,
   Op,
-  Owner,
   Release,
   Reply,
   Residency,
   Role,
   Run,
-  RunStatus,
   entry_sort_key,
   parse_uri,
 )
 
 LIVE_SECONDS, SESSION_GRACE, GC_S, TICK_MS = 30, getenv("SESSION_GRACE", 60), 10, getenv("TICK_MS", 100)
 REPLY_TTL, READ_REPLY_TTL, SESSION_TTL = getenv("REPLY_TTL", 3600), 60, getenv("SESSION_TTL", 7 * 24 * 3600)
-COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
-
-
-class OnTrainer(msgspec.Struct, tag=True, frozen=True):
-  owner: Owner
-  revision: str | None
-
-
-class InStore(msgspec.Struct, tag=True, frozen=True):
-  version: str | None
-
-
-@dataclass
-class RunRow:
-  run: Run
-  created: float
-  source: Literal["fresh", "lost", "deleted"] | OnTrainer | InStore = RunStatus.FRESH
-  clients: int = 0
-  deleted_at: float = 0.0
-  fair_ms: float | None = None
-  counters: dict[str, int] = field(default_factory=lambda: dict.fromkeys(COUNTERS, 0))
-
-  @property
-  def status(self):
-    if isinstance(self.source, OnTrainer):
-      return RunStatus.LIVE
-    return RunStatus.SAVED if isinstance(self.source, InStore) else self.source
-
-  @property
-  def snapshot(self):
-    return self.source.version if isinstance(self.source, InStore) else None
-
-  @property
-  def owner(self):
-    return self.source.owner if isinstance(self.source, OnTrainer) else None
-
-  @property
-  def live(self):
-    return self.source != RunStatus.DELETED
 
 
 class Ledger:
-  def __init__(self, path: str | None = None, *, scheduler=None):
-    self.schedule = schedule if scheduler is None else scheduler
+  def __init__(self, path=None, *, scheduler=None):
     self.db = DB(getenv("TINYRL_DB", "/tmp/tinyrl.db") if path is None else path)
-    self.runs = Table(self.db, "runs", RunRow, volatile=lambda row: row.run.role == Role.SAMPLER)
-    self.checkpoints = Table(self.db, "checkpoints", Checkpoint)
-    self.sessions, self.meta = Table(self.db, "sessions"), Table(self.db, "meta")
-    self.transfer_pins = lambda: ()
-    self.losses = Table(self.db, "custom_losses")
-
-    self.inbox = Inbox(self.db, self.losses)
-    self.seq = max(self.meta.get("seq", 0), max((c.seq for c in self.inbox.values()), default=0))
-    self.nodes = NodeTable(
-      self.meta, chain((c.owner for c in self.inbox.owned()), (r.owner for r in self.runs.values() if r.live))
-    )
-
+    self.sql, self.one = self.db.sql, self.db.one
+    self.inbox, self.nodes = Inbox(self.db), NodeTable(self.db)
+    self.schedule = scheduler or globals()["scheduler"].schedule
     self.events, self.waiters, self.work_event = deque(maxlen=100_000), weakref.WeakValueDictionary(), asyncio.Event()
     self.plan_due = self.gc_due = self.sweep_due = 0.0
+    self.transfer_pins = lambda: ()
+    self.seq = self.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
+
+  async def aclose(self):
+    if self.db:
+      self.db.conn.close()
+      self.db = None
+
+  def record(self, rid):
+    return self.inbox.sessions.get(rid) or self.one("SELECT *,0 AS sample FROM training_runs WHERE id=?", (rid,))
+
+  def model(self, rid):
+    return r.model if (r := self.record(rid)) else None
+
+  def is_sampler(self, rid, req_id=""):
+    return bool(r.sample) if (r := self.record(rid)) else req_id.startswith("samp-")
+
+  def insert_model(self, u, created=None, status="fresh"):
+    if u.role == Role.SAMPLER:
+      self.inbox.sessions.setdefault(u.id, SamplingSession(u, created or time.time()))
+      return
+    params = asdict(u) | dict(lora=json.dumps(u.lora), created=created or time.time(), status=status)
+    self.sql(
+      """INSERT OR IGNORE INTO training_runs(id,base_model,rank,session_id,model_path,lora,exclusive,train_run,gpus,account,created,status)
+      VALUES(:id,:base,:rank,:session,:model_path,:lora,:exclusive,:train_run,:gpus,:account,:created,:status)""",
+      params,
+    )
+
+  def create_run(self, run):
+    with self.db:
+      self.insert_model(run)
+    self._created(run)
+
+  def join_sampling_session(self, rid):
+    if s := self.inbox.sessions.get(rid):
+      s.clients += 1
+      return s.clients
+    return 1
+
+  def get_run(self, rid):
+    if r := self.record(rid):
+      head = self.inbox.head(rid)
+      owner = r.owner or (head.owner if head and not head.sample else None)
+      fields = {"created": r.created, "status": r.status} | (r.counters if r.sample else {k: r[k] for k in COUNTERS})
+      if owner:
+        fields["owner"] = list(owner)
+      if r.snapshot:
+        fields["snapshot"] = r.snapshot
+      return asdict(r.model) | fields
+
+  def heartbeat_session(self, sid, metadata=None, *, finish=False, finish_reason=None, **fields):
+    now = time.time()
+    with self.db:
+      if finish:
+        self.sql("UPDATE sessions SET seen=0,finish_reason=? WHERE id=? AND active", (finish_reason or "success", sid))
+      else:
+        params = dict(
+          sid=sid,
+          seen=now,
+          created=round(now, 6),
+          project=fields.get("project_id"),
+          name=fields.get("display_name"),
+          tags=json.dumps(metadata) if metadata else None,
+          user=json.dumps(fields["user_metadata"]) if "user_metadata" in fields else None,
+        )
+        self.sql(
+          """INSERT INTO sessions(id,active,seen,created,project_id,display_name,meta,user_meta)
+          VALUES(:sid,1,:seen,:created,coalesce(:project,'default'),:name,coalesce(:tags,'{}'),coalesce(:user,'{}'))
+          ON CONFLICT(id) DO UPDATE SET active=1,seen=:seen,finish_reason=NULL,project_id=coalesce(:project,project_id),
+          display_name=coalesce(:name,display_name),meta=coalesce(:tags,meta),user_meta=coalesce(:user,user_meta)""",
+          params,
+        )
+    if finish:
+      self.notify_work()
+
+  def get_session(self, sid):
+    if r := self.one("SELECT * FROM sessions WHERE id=?", (sid,)):
+      trainers = [r for (r,) in self.sql("SELECT id FROM training_runs WHERE session_id=? ORDER BY id", (sid,))]
+      samplers = sorted(r for r, row in self.inbox.sessions.items() if row.model.session == sid)
+      return {k: r[k] for k in ("created", "seen", "project_id", "display_name", "finish_reason")} | dict(
+        active=bool(r.active),
+        session_id=sid,
+        metadata=json.loads(r.meta),
+        user_metadata=json.loads(r.user_meta),
+        live=time.time() - r.seen < LIVE_SECONDS,
+        runs=sorted(trainers + samplers),
+        training_run_ids=trainers,
+        sampler_ids=samplers,
+      )
+
+  def session_metadata(self, sid):
+    return json.loads(r[0]) if (r := self.one("SELECT meta FROM sessions WHERE id=?", (sid,))) else {}
+
+  def assign_project(self, sid, project):
+    return bool(self.sql("UPDATE sessions SET seen=?,project_id=? WHERE id=?", (time.time(), project, sid)).rowcount)
+
+  def end_session(self, sid):
+    train = False
+    with self.db:
+      for (rid,) in list(
+        self.sql("SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id", (sid,))
+      ):
+        train |= bool(self.submit_command(rid, Op.DELETE_MODEL, b"{}"))
+      for rid, session in self.inbox.sessions.items():
+        if not session.deleted_at and session.model.session == sid:
+          self.delete_run(rid)
+      self.sql(
+        "UPDATE sessions SET seen=CASE WHEN ? THEN ? ELSE seen END,active=? WHERE id=?",
+        (train, time.time(), train, sid),
+      )
+
+  def create_custom_loss(self, session_id, seq_id, spec):
+    types.validate_custom_loss(spec)
+    loss = f"{session_id}-loss-{seq_id}"
+    req = f"{loss}/0-0"
+    with self.db:
+      self.sql(
+        "INSERT OR IGNORE INTO custom_losses VALUES(?,?,?)",
+        (loss, session_id, msgspec.msgpack.encode(spec | dict(session_id=session_id, loss_id=loss))),
+      )
+      self.put_reply(
+        req, Reply(True, "application/json", msgspec.json.encode(dict(type="create_custom_loss", loss_id=loss)))
+      )
+    return req, loss
+
+  def get_custom_loss(self, loss):
+    return (
+      msgspec.msgpack.decode(row[0])
+      if (row := self.one("SELECT data FROM custom_losses WHERE id=?", (loss,)))
+      else None
+    )
+
+  def put_reply(self, key, reply):
+    self.sql(
+      "INSERT OR REPLACE INTO replies VALUES(?,?,?)", (key, time.time() + REPLY_TTL, msgspec.msgpack.encode(reply))
+    )
+
+  def seen_request(self, rid, seq_id):
+    return self.inbox.seen(rid, seq_id, self.is_sampler(rid))
+
+  def submit_command(self, target, op, body, seq_id=None, cost=1, uri=None, stability_refs=None, *, sampler=None):
+    rid = target.id if isinstance(target, Run) else target
+    volatile = target.role == Role.SAMPLER if isinstance(target, Run) else rid in self.inbox.sessions
+    with contextlib.nullcontext() if volatile else self.db:
+      row = self.record(rid)
+      sample = target.role == Role.SAMPLER if isinstance(target, Run) else bool(row and row.sample)
+      if existing := self.inbox.seen(rid, seq_id, sample):
+        return existing
+      new = row is None and isinstance(target, Run)
+      if new:
+        if sample:
+          row = SamplingSession(target, time.time())
+        else:
+          self.insert_model(target)
+          row = self.record(rid)
+      if not row or row.status == "deleted":
+        return None
+      if sample != row.sample:
+        raise ValueError(f"conflicting roles for run {rid}")
+      if not sample:
+        self.seq = max(self.seq, self.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0])
+      self.seq += 1
+      cmd = Cmd(
+        rid,
+        f"{time.time_ns() // 1_000_000}-{self.seq}",
+        Op(op),
+        msgspec.json.encode(body) if isinstance(body, dict) else body,
+        cost,
+      )
+      ckpt = self.get_checkpoint(row.model.model_path) if sample and row.model.model_path else None
+      pins = self.db.read_stability(stability_refs, time.time()) if stability_refs else None
+      self.inbox.submit(
+        cmd, self.seq, seq_id, SESSION_TTL, uri, pins, ckpt.version if ckpt else None, row if sample else None
+      )
+      if sampler:
+        self.insert_model(sampler)
+      if sample and row.model.model_path and not ckpt:
+        self.settle(
+          cmd.request_id, None, Completion(Reply.error(ValueError(f"no checkpoint at {row.model.model_path}")))
+        )
+    if new:
+      self._created(target)
+    if sampler:
+      self._created(sampler)
+    self.notify_work()
+    return cmd.request_id
+
+  def cancel_request(self, req):
+    with self.db:
+      if not (c := self.inbox.get(req)):
+        return False
+      error = Reply.error(RuntimeError(f"request {req} was cancelled"))
+      if c.owner and not c.sample:
+        if not c.cancelled:
+          self.sql("UPDATE commands SET cancelled=1 WHERE id=?", (req,))
+          self.put_reply(req, error)
+          self.notify(req)
+      else:
+        self.settle(req, c.owner, Completion(error, attempt=c.attempt))
+    self.notify_work()
+    return True
+
+  async def retrieve_futures(self, sid, clone=0, prev_cursor=0, timeout=30, retrieved_request_ids=()):
+    self.inbox.results.discard(retrieved_request_ids)
+    key = (sid, clone)
+    return await self._wait(key, lambda: self.inbox.results.completions(key, prev_cursor), timeout) or ([], prev_cursor)
+
+  def queue_state(self, req):
+    if (
+      (c := self.inbox.get(req))
+      and (r := self.record(c.run))
+      and r.status != "deleted"
+      and max(self.nodes.active_gpus().values(), default=0) < r.model.gpus
+    ):
+      return "paused_capacity"
+    return "active"
+
+  def queued_and_in_flight(self, rid):
+    if not (r := self.record(rid)) or r.status == "deleted":
+      return {"live": False}
+    calls = list(self.inbox.rows(rid))
+    return flight_status(len(calls), [(c.id, c.owner_wid, c.claimed_at) for c in calls if c.owner], time.time())
+
+  def put_checkpoint(self, c):
+    rid, name = parse_uri(c.uri)
+    kind = name.partition("/")[0]
+    args = asdict(c) | dict(
+      rid=rid,
+      kind=KINDS.get(kind, kind),
+      public=bool(c.meta.get("public")),
+      base=c.meta.get("base"),
+      project=c.meta.get("project_id"),
+      meta=json.dumps(c.meta),
+    )
+    self.sql(
+      """INSERT OR REPLACE INTO checkpoints VALUES(:uri,:rid,:kind,:version,:size,:time,:expires_at,:owned,:public,:base,:project,:meta)""",
+      args,
+    )
+
+  def bind_weights(self, run, checkpoint):
+    self.insert_model(run, checkpoint.time, "saved")
+    self.put_checkpoint(checkpoint.for_run(run))
+    return checkpoint.uri
+
+  def list_checkpoints(self, run=None):
+    where = "" if run is None else " AND run_id=:r"
+    order = "time DESC,uri DESC" if run is None else "time,rowid"
+    rows = self.sql(
+      f"SELECT * FROM checkpoints WHERE (expires_at IS NULL OR expires_at>:t){where} ORDER BY {order}",
+      dict(t=time.time(), r=run),
+    )
+    return [r.checkpoint for r in rows]
+
+  def get_checkpoint(self, uri):
+    parse_uri(uri)
+    if r := self.one(
+      "SELECT * FROM checkpoints WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (uri, time.time())
+    ):
+      return r.checkpoint
+
+  def live_versions(self):
+    with self.db:
+      roots = {
+        r[0]
+        for r in self.sql(
+          "SELECT version FROM checkpoints UNION SELECT snapshot FROM training_runs WHERE status='saved' AND snapshot IS NOT NULL"
+        )
+      }
+      roots.update(self.inbox.versions(time.time()) | set(self.transfer_pins()))
+      return sorted({v.partition("@")[0] for v in roots if v})
+
+  def delete_run(self, rid, owned=False):
+    with self.db:
+      if not (r := self.record(rid)):
+        return
+      if r.sample:
+        r.deleted_at = time.time()
+        self.inbox.results.drop(rid)
+      else:
+        self.sql(
+          """UPDATE training_runs SET status='deleted',deleted_at=?,owner_wid=NULL,owner_node=NULL,owner_boot=NULL,snapshot=NULL,revision=NULL WHERE id=?""",
+          (time.time(), rid),
+        )
+      if r.sample:
+        for c in list(self.inbox.rows(rid)):
+          self.inbox.remove_sample(c)
+          self.notify(c.id)
+      else:
+        error = msgspec.msgpack.encode(Reply.error(RuntimeError(f"run {rid} was deleted")))
+        self.sql(
+          "INSERT OR REPLACE INTO replies SELECT id,?,? FROM commands WHERE run_id=? AND NOT cancelled",
+          (time.time() + REPLY_TTL, error, rid),
+        )
+        for (req,) in self.sql("DELETE FROM commands WHERE run_id=? RETURNING id", (rid,)):
+          self.notify(req)
+      if owned:
+        self.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
+    self.record_event(Ev.RUN_DELETED, {"run": rid})
+    self.notify_work()
+
+  def account(self, rid):
+    run = self.model(rid)
+    if not run.account and run.train_run:
+      run = self.model(run.train_run) or run
+    return run.account or run.session or run.id
 
   @property
   def service(self):
-    return self.meta.setdefault("service", {})
+    return dict(self.sql("SELECT id,service FROM accounts"))
 
-  def flush(self, service=None) -> None:
-    balances = self.service if service is None else service
-    if balances != self.meta.get("service", {}):
-      self.meta["service"] = dict(balances)
-    if self.seq > self.meta.get("seq", 0):
-      self.meta["seq"] = self.seq
+  def run_priorities(self, state):
+    ready = {r: (state.account(r), u.spec) for r, u in state.jobs.items() if state.backlog[r]}
+    floor = {}
+    for r, k in ready.items():
+      if (v := state.records[r].fair_ms) is not None:
+        floor[k] = min(floor.get(k, v), v)
+    result = {}
+    for r, k in ready.items():
+      row = state.records[r]
+      if (v := row.fair_ms) is None:
+        v = floor.get(k, 0.0)
+        if row.sample:
+          row.fair_ms = v
+        else:
+          self.sql("UPDATE training_runs SET fair_ms=? WHERE id=? AND fair_ms IS NULL", (v, r))
+      result[r] = v
+    return result
 
-  async def aclose(self) -> None:
-    if self.db is not None:
+  def rejection(self, c):
+    if c.op == Op.LOAD_WEIGHTS:
+      try:
+        self.checkpoint_version(c.uri or "")
+      except ValueError as err:
+        return Reply.error(err)
+    elif self.record(c.run).status == "lost" and c.op != Op.CREATE_MODEL:
+      if c.op == Op.DELETE_MODEL:
+        return Reply(True, "application/json", msgspec.json.encode(dict(type=c.op, model_id=c.run)))
+      return Reply.error(KeyError(f"model {c.run} lost its unsaved steps when its trainer stopped; call load_state"))
+
+  def _reject_heads(self):
+    runs = self.sql(
+      "SELECT DISTINCT c.run_id FROM commands c JOIN training_runs r ON r.id=c.run_id WHERE c.op='load_weights' OR r.status='lost'"
+    )
+    for (rid,) in list(runs):
       with self.db:
-        self.flush()
-      self.db.conn.close()
-      self.db = None
+        while (c := self.inbox.head(rid)) and not c.owner and (reply := self.rejection(c)):
+          self.settle(c.id, None, Completion(reply))
+
+  def claim(self, c, owner, block):
+    if c.sample:
+      if c.owner or c.id not in self.inbox.by_id:
+        return None
+      c.owner, c.block, c.claimed_at = owner, block, time.time()
+      self.inbox.active[c.id] = c
+      return self.inbox.work(c)
+    with self.db:
+      run = self.record(c.run)
+      if not run or run.owner not in (None, owner) or any(s.owner == owner for s in self.inbox.active.values()):
+        return None
+      if reply := self.rejection(c):
+        self.settle(c.id, None, Completion(reply))
+        return None
+      version = self.checkpoint_version(c.uri) if c.op == Op.LOAD_WEIGHTS else None
+      if c.op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_EXTERNAL, Op.SAVE_WEIGHTS_FOR_SAMPLER):
+        version = uuid.uuid4().hex
+      snapshot = None if c.op == Op.LOAD_WEIGHTS else run.snapshot
+      claimed = self.one(
+        f"""UPDATE commands SET owner_wid=:wid,owner_node=:node,owner_boot=:boot,gpus=:gpus,claimed_at=:at,snapshot=:snapshot,version=:version
+        WHERE id=:id AND attempt=:attempt AND owner_wid IS NULL AND seq=(SELECT min(seq) FROM commands WHERE run_id=:run)
+        AND NOT EXISTS(SELECT 1 FROM commands WHERE owner_wid=:wid AND owner_node=:node AND owner_boot=:boot)
+        RETURNING {COLUMNS},0 AS sample""",
+        dict(
+          wid=owner[0],
+          node=owner[1],
+          boot=owner[2],
+          gpus=",".join(map(str, block)),
+          at=time.time(),
+          snapshot=snapshot,
+          version=version,
+          id=c.id,
+          attempt=c.attempt,
+          run=c.run,
+        ),
+      )
+      return self.inbox.work(claimed, run.model) if claimed else None
+
+  def settle(self, key, owner, result):
+    with self.db:
+      if not (c := self.inbox.consume(key, owner, result.attempt)):
+        return False
+      charge, reply = result.charge, result.reply
+      if c.sample and reply.stability:
+        self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
+      gpu = charge.gpu_ms if charge else 0
+      delta = dict(
+        cmds=int(charge is not None),
+        failed=int(not reply.ok),
+        steps=int(reply.ok and c.op == Op.OPTIM_STEP),
+        tokens=c.cost if charge and reply.ok else 0,
+        busy_ms=charge.busy_ms if charge else 0,
+        wait_ms=max(0, charge.started_ms - entry_sort_key(c.entry_id)[0]) if charge else 0,
+      )
+      if not c.sample:
+        if not c.cancelled:
+          self.put_reply(c.id, reply)
+        changes = ",".join(f"{k}={k}+:{k}" for k in COUNTERS)
+        self.sql(
+          f"UPDATE training_runs SET {changes},fair_ms=CASE WHEN EXISTS(SELECT 1 FROM commands WHERE run_id=:run) THEN fair_ms+:gpu END WHERE id=:run",
+          delta | dict(gpu=gpu, run=c.run),
+        )
+      if gpu:
+        self.sql(
+          "INSERT INTO accounts(id,service) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET service=service+excluded.service",
+          (self.account(c.run), gpu),
+        )
+      if not c.sample:
+        if result.checkpoint and reply.ok:
+          self.put_checkpoint(result.checkpoint.for_run(self.model(c.run)))
+        if c.op == Op.DELETE_MODEL and reply.ok:
+          self.delete_run(c.run, True)
+        elif result.residency and result.residency.revision == key and owner:
+          self.sql(
+            "UPDATE training_runs SET status='live',owner_wid=?,owner_node=?,owner_boot=?,snapshot=NULL,revision=? WHERE id=?",
+            (*owner, key, c.run),
+          )
+        if result.dead and owner:
+          self.clear_owners(owner[1], owner[2], [owner[0]])
+    if c.sample:
+      self.inbox.remove_sample(c)
+      session = self.inbox.sessions[c.run]
+      for k, n in delta.items():
+        session.counters[k] += n
+      session.fair_ms = session.fair_ms + gpu if session.depth and session.fair_ms is not None else None
+      self.inbox.results.publish(c, reply, REPLY_TTL)
+      self.notify((c.run, c.clone))
+    self.notify(key)
+    self.notify_work()
+    return True
+
+  def clear_owners(self, node, boot, workers=None):
+    self.sql(
+      """UPDATE training_runs SET status='lost',revision=NULL,snapshot=NULL,owner_wid=NULL,owner_node=NULL,owner_boot=NULL
+      WHERE status='live' AND owner_node=? AND owner_boot=? AND (? IS NULL OR owner_wid IN (SELECT value FROM json_each(?)))""",
+      (node, boot, workers is not None or None, json.dumps(list(workers or ()))),
+    )
+
+  def lose_trainers(self, node, boot, workers=None):
+    with self.db:
+      for c in self.sql("SELECT * FROM pending WHERE owner_node=? AND owner_boot=?", (node, boot)).fetchall():
+        if workers is None or c.owner_wid in workers:
+          error = Reply.error(RuntimeError(f"its trainer died, or lost ownership, during {c.op}"))
+          self.settle(c.id, c.owner, Completion(error, dead=True))
+      self.clear_owners(node, boot, workers)
+
+  def detach(self, node, boot, wid, rid, snapshot=None, *, revision=None):
+    self.fence(node, boot)
+    with self.db:
+      if not (r := self.record(rid)):
+        return False
+      if self.one(
+        "SELECT 1 FROM commands WHERE run_id=? AND owner_wid=? AND owner_node=? AND owner_boot=?",
+        (rid, wid, node, boot),
+      ):
+        return None
+      if r.status != "live":
+        return bool(snapshot and r.snapshot == snapshot)
+      if r.owner != (wid, node, boot):
+        return False
+      if r.revision and revision != r.revision:
+        return None
+      self.sql(
+        "UPDATE training_runs SET status=?,snapshot=?,revision=NULL,owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE id=?",
+        ("saved" if snapshot else "lost", snapshot, rid),
+      )
+    self.notify_work()
+    return True
 
   def notify(self, req_id: str) -> None:
     if ev := self.waiters.pop(req_id, None):
@@ -138,206 +543,14 @@ class Ledger:
     self.plan_due = 0.0 if kind in (Ev.RUN_CREATED, Ev.RUN_DELETED, Ev.NODE_UP, Ev.NODE_LOST) else self.plan_due
     return ev
 
-  def is_sampler(self, rid: str, req_id: str = "") -> bool:
-    return self.runs[rid].run.role == Role.SAMPLER if rid in self.runs else req_id.startswith("samp-")
-
-  def account(self, rid):
-    run = self.runs[rid].run
-    if not run.account and run.train_run and (parent := self.runs.get(run.train_run)):
-      run = parent.run
-    return run.account or run.session or run.id
-
-  def bill(self, row: RunRow, cmd: Cmd, reply: Reply, charge: Charge | None, service: dict[str, float]) -> None:
-    c = row.counters
-    c["failed"], c["steps"] = c["failed"] + (not reply.ok), c["steps"] + (reply.ok and cmd.op == Op.OPTIM_STEP)
-    if charge:
-      if row.fair_ms is not None:
-        row.fair_ms += charge.gpu_ms
-      c["cmds"], c["busy_ms"] = c["cmds"] + 1, c["busy_ms"] + charge.busy_ms
-      c["wait_ms"] += max(0, charge.started_ms - entry_sort_key(cmd.entry_id)[0])
-      c["tokens"] += cmd.cost if reply.ok else 0
-    if charge and charge.gpu_ms:
-      acct = self.account(cmd.run)
-      service[acct] = service.get(acct, 0.0) + charge.gpu_ms
-
-  def clear_owners(self, pred) -> None:
-    for rid, row in self.runs.items():
-      if row.owner and pred(row.owner):
-        row.source = RunStatus.LOST
-        self.runs.save(rid)
-
-  def remove_run(self, rid: str, *, owned_ckpts: bool = False) -> None:
-    if r := self.runs.get(rid):
-      r.source, r.deleted_at = RunStatus.DELETED, time.time()
-      self.runs.save(rid)
-    for call in list(self.inbox.rows(rid)):
-      key = call.cmd.request_id
-      self.inbox.remove(call)
-      if not call.sample and not call.cancelled:
-        self.inbox.store_reply(key, Reply.error(RuntimeError(f"run {rid} was deleted")), REPLY_TTL)
-      self.notify(key)
-    for u in [u for u, c in self.checkpoints.items() if owned_ckpts and parse_uri(u)[0] == rid and c.owned]:
-      del self.checkpoints[u]
-
-  def fence(self, node: str, boot_id: str) -> Node | None:
-    self.db.refresh()
-    self.expire_nodes()
-    return self.nodes.fence(node, boot_id)
-
-  # ***** sessions, runs, commands, checkpoints *****
-
-  async def refresh(self):
-    """Refresh this gateway's read view on its event-loop thread before serving a request."""
-    self.db.refresh()
-
-  def assign_project(self, sid, project):
-    with self.db:
-      if (s := self.sessions.get(sid)) is None:
-        return False
-      self.sessions[sid] = s | {"project_id": project, "seen": time.time()}
-    return True
-
-  def heartbeat_session(
-    self, sid: str, metadata: dict | None = None, *, finish: bool = False, finish_reason=None, **fields
-  ) -> None:
-    now = time.time()
-    with self.db:
-      s = self.sessions.get(sid) or (None if finish else {"created": round(now, 6), "metadata": {}, "active": True})
-      if s and (not finish or s["active"]):
-        patch = (
-          {"seen": 0.0, "finish_reason": finish_reason or "success"}
-          if finish
-          else {"seen": now, "active": True, "finish_reason": None} | ({"metadata": metadata} if metadata else {})
-        )
-        self.sessions[sid] = s | fields | patch
-    if finish:
-      self.notify_work()
-
-  def get_session(self, sid: str) -> dict | None:
-    if (s := self.sessions.get(sid)) is None:
-      return None
-    runs = sorted(r for r, row in self.runs.items() if row.run.session == sid)
-    return s | {
-      "session_id": sid,
-      "metadata": dict(s["metadata"]),
-      "runs": runs,
-      "live": time.time() - s["seen"] < LIVE_SECONDS,
-      "project_id": s.get("project_id") or "default",
-      "display_name": s.get("display_name"),
-      "finish_reason": s.get("finish_reason"),
-      "training_run_ids": [r for r in runs if not self.is_sampler(r)],
-      "sampler_ids": [r for r in runs if self.is_sampler(r)],
-    }
-
-  def end_session(self, sid: str) -> None:
-    live = sorted(r for r, row in self.runs.items() if row.live and row.run.session == sid)
-    tr = [bool(self.submit_command(r, Op.DELETE_MODEL, b"{}")) for r in live if not self.is_sampler(r)]
-    for r in live:
-      if self.is_sampler(r):
-        self.delete_run(r)
-    if s := self.sessions.get(sid):
-      with self.db:
-        self.sessions[sid] = s | ({"seen": time.time()} if any(tr) else {"active": False})
-
-  def create_run(self, run: Run) -> None:
-    with self.db:
-      self.runs[run.id] = RunRow(run, time.time())
-    self._created(run)
+  def read_events(self, after: str = "0-0", count: int = 10_000) -> list[Event]:
+    cut = entry_sort_key(after)
+    return [ev for ev in self.events if entry_sort_key(ev.id) > cut][:count]
 
   def _created(self, run):
     info = {k: getattr(run, k) for k in ("role", "base", "rank", "exclusive", "train_run", "gpus")}
     self.record_event(Ev.RUN_CREATED, {"run": run.id} | info)
     self.notify_work()
-
-  def join_sampling_session(self, rid: str) -> int:
-    if (row := self.runs.get(rid)) is None:
-      return 1
-    row.clients += 1
-    with self.db:
-      self.runs.save(rid)
-    return row.clients
-
-  def model(self, rid):
-    return row.run if (row := self.runs.get(rid)) else None
-
-  def session_metadata(self, sid):
-    return self.sessions.get(sid, {}).get("metadata", {})
-
-  def create_custom_loss(self, session_id, seq_id, spec):
-    types.validate_custom_loss(spec)
-    loss_id = f"{session_id}-loss-{seq_id}"
-    req = f"{loss_id}/0-0"
-    with self.db:
-      if loss_id not in self.losses:
-        self.losses[loss_id] = spec | {"session_id": session_id, "loss_id": loss_id}
-      body = msgspec.json.encode({"type": "create_custom_loss", "loss_id": loss_id})
-      self.inbox.store_reply(req, Reply(True, "application/json", body), REPLY_TTL)
-    return req, loss_id
-
-  def get_custom_loss(self, loss_id):
-    return self.losses.get(loss_id)
-
-  def get_run(self, rid: str) -> dict | None:
-    if (r := self.runs.get(rid)) is None:
-      return None
-    owner = r.owner or (head.owner if (head := self.inbox.head(rid)) and not head.sample else None)
-    extra = ({"owner": list(owner)} if owner else {}) | ({"snapshot": r.snapshot} if r.snapshot else {})
-    return {**asdict(r.run), "created": r.created, "status": str(r.status), **extra, **r.counters}
-
-  def delete_run(self, rid: str) -> None:
-    if self.is_sampler(rid):
-      self.inbox.samples.drop(rid)
-    with self.db:
-      self.remove_run(rid)
-    self.record_event(Ev.RUN_DELETED, {"run": rid})
-    self.notify_work()
-
-  def seen_request(self, rid: str, seq_id: int | None) -> str | None:
-    return self.inbox.seen_id(rid, seq_id, self.is_sampler(rid))
-
-  def submit_command(
-    self,
-    target: str | Run,
-    op: Op,
-    body: bytes | dict,
-    seq_id=None,
-    cost=1,
-    uri=None,
-    stability_refs=None,
-    *,
-    sampler=None,
-  ) -> str | None:
-    rid = target.id if isinstance(target, Run) else target
-    sample = target.role == Role.SAMPLER if isinstance(target, Run) else self.is_sampler(rid)
-    with contextlib.nullcontext() if sample else self.db:
-      if existing := self.seen_request(rid, seq_id):
-        return existing
-      row = self.runs.get(rid)
-      new = row is None and isinstance(target, Run)
-      if new:
-        row = RunRow(target, time.time())
-      if row is None or not row.live:
-        return None
-      if isinstance(target, Run) and target.role != row.run.role:
-        raise ValueError(f"conflicting roles for run {rid}")
-      self.seq = max(self.seq, self.meta.get("seq", 0)) + 1
-      body = msgspec.json.encode(body) if isinstance(body, dict) else body
-      cmd = Cmd(rid, f"{time.time_ns() // 1_000_000}-{self.seq}", Op(op), body, cost)
-      path = row.run.model_path if sample else None
-      ckpt = self.get_checkpoint(path) if path else None
-      self.inbox.submit(cmd, self.seq, seq_id, SESSION_TTL, uri, stability_refs, ckpt.version if ckpt else None)
-      if not sample:
-        self.meta["seq"] = self.seq
-      if new:
-        self.runs[rid] = row
-    if new:
-      self._created(row.run)
-    if sampler is not None:
-      self.create_run(sampler)
-    if sample and path and not ckpt:
-      self.settle(cmd.request_id, None, Completion(Reply.error(ValueError(f"no checkpoint at {path}"))))
-    self.notify_work()
-    return cmd.request_id
 
   async def _wait(self, key, read, timeout):
     deadline = time.monotonic() + timeout
@@ -353,45 +566,10 @@ class Ledger:
       req_id, lambda: self.inbox.read_reply(req_id, sample, min(REPLY_TTL, READ_REPLY_TTL)), timeout
     )
 
-  async def retrieve_futures(self, sid, clone=0, prev_cursor=0, timeout=30, retrieved_request_ids=()):
-    self.inbox.samples.discard(retrieved_request_ids)
-    key = (sid, clone)
-    return await self._wait(key, lambda: self.inbox.samples.completions(key, prev_cursor), timeout) or ([], prev_cursor)
-
-  def cancel_request(self, req_id):
-    error = Reply.error(RuntimeError(f"request {req_id} was cancelled"))
-    if (entry := self.inbox.get(req_id)) and entry.sample:
-      return self.settle(req_id, entry.owner, Completion(error, attempt=entry.attempt))
-    with self.db:
-      if (item := self.inbox.get(req_id)) is None:
-        return False
-      if item.owner and not item.sample:
-        if not item.cancelled:
-          item.cancelled = True
-          self.inbox.save(req_id)
-          self.inbox.store_reply(req_id, error, REPLY_TTL)
-          self.notify(req_id)
-      else:
-        self.settle(req_id, item.owner, Completion(error, attempt=item.attempt))
-    self.notify_work()
-    return True
-
-  def queue_state(self, req_id):
-    rid = req_id.partition("/")[0]
-    if not (row := self.runs.get(rid)) or not row.live or req_id not in self.inbox:
-      return "active"
-    return "active" if any(n >= row.run.gpus for n in self.nodes.active_gpus().values()) else "paused_capacity"
-
-  def queued_and_in_flight(self, rid: str) -> dict:
-    if (row := self.runs.get(rid)) is None or not row.live:
-      return {"live": False}
-    return self.inbox.status(rid)
-
-  def bind_weights(self, run, checkpoint):
-    if run.id not in self.runs:
-      self.runs[run.id] = RunRow(run, checkpoint.time, source=InStore(None))
-    self.checkpoints[checkpoint.uri] = checkpoint.for_run(run)
-    return checkpoint.uri
+  def checkpoint_version(self, uri: str) -> str:
+    if ckpt := self.get_checkpoint(uri):
+      return ckpt.version
+    raise ValueError(f"no checkpoint at {uri}")
 
   def import_weights(self, uid, request, version, size):
     lora = request.get("lora_config") or {}
@@ -414,87 +592,13 @@ class Ledger:
       if (src := self.get_checkpoint(req["source_path"])) is None:
         raise LookupError(f"no checkpoint {req['source_path']}")
       parent, kind = parse_uri(src.uri)
-      origin = self.runs.get(parent)
-      base, rank, lora = src.definition(origin.run if origin else None)
+      base, rank, lora = src.definition(self.model(parent))
       run = Run(rid, base, rank or 0, sid or "", lora=lora)
       uri = f"tinker://{rid}/{kind.partition('/')[0]}/copy-{uuid.uuid4().hex[:8]}"
       project = req.get("destination_project_id")
       meta = src.meta | ({"project_id": project} if project else {})
       now = time.time()
       return self.bind_weights(run, Checkpoint(uri, src.version, src.size, now, now + ttl if ttl else None, meta=meta))
-
-  def visible_checkpoints(self, run=None):
-    now = time.time()
-    return (
-      c
-      for c in self.checkpoints.values()
-      if (c.expires_at is None or c.expires_at > now) and (run is None or c.uri.startswith(f"tinker://{run}/"))
-    )
-
-  def list_checkpoints(self, run: str | None = None) -> list[Checkpoint]:
-    return sorted(
-      self.visible_checkpoints(run),
-      key=(lambda c: (c.time, c.uri)) if run is None else (lambda c: c.time),
-      reverse=run is None,
-    )
-
-  def get_checkpoint(self, uri: str) -> Checkpoint | None:
-    parse_uri(uri)
-    c = self.checkpoints.get(uri)
-    return c if c and (c.expires_at is None or c.expires_at > time.time()) else None
-
-  def checkpoint_version(self, uri: str) -> str:
-    if ckpt := self.get_checkpoint(uri):
-      return ckpt.version
-    raise ValueError(f"no checkpoint at {uri}")
-
-  def modify_checkpoint(self, uri, update) -> bool:
-    with self.db:
-      if (c := self.get_checkpoint(uri)) is None:
-        return False
-      if update:
-        self.checkpoints[uri] = update(c)
-      else:
-        del self.checkpoints[uri]
-      return True
-
-  def set_checkpoint_ttl(self, uri, ttl):
-    return self.modify_checkpoint(uri, lambda c: replace(c, expires_at=time.time() + ttl if ttl else None))
-
-  def delete_checkpoint(self, uri):
-    return self.modify_checkpoint(uri, None)
-
-  def live_versions(self) -> list[str]:
-    with self.db:
-      v = {c.version for c in self.checkpoints.values() if c.version}
-      v.update(r.snapshot for r in self.runs.values() if r.live and r.snapshot)
-      v.update(self.inbox.versions() | self.db.stability_versions(time.time()))
-      v.update(self.transfer_pins())
-      return sorted({x.partition("@")[0] for x in v})
-
-  # ***** placement, liveness, and maintenance *****
-
-  def rejection(self, item):
-    rid, op = item.cmd.run, item.cmd.op
-    if op == Op.LOAD_WEIGHTS:
-      try:
-        self.checkpoint_version(item.uri or "")
-      except ValueError as error:
-        return Reply.error(error)
-    elif self.runs[rid].status == RunStatus.LOST and op != Op.CREATE_MODEL:
-      if op == Op.DELETE_MODEL:
-        return Reply(True, "application/json", msgspec.json.encode({"type": op, "model_id": rid}))
-      return Reply.error(KeyError(f"model {rid} lost its unsaved steps when its trainer stopped; call load_state"))
-
-  def _reject_heads(self):
-    for run in tuple(self.inbox.streams):
-      head = self.inbox.head(run)
-      if head.sample or head.owner or (head.cmd.op != Op.LOAD_WEIGHTS and self.runs[run].status != RunStatus.LOST):
-        continue
-      with self.db:
-        while (item := self.inbox.head(run)) and not item.owner:
-          if not (reply := self.rejection(item)) or not self.settle(item.cmd.request_id, None, Completion(reply)):
-            break
 
   def state(self):
     return scheduler.State(self)
@@ -515,7 +619,7 @@ class Ledger:
       for wid in cur.status.workers:
         self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.node_lost"})
       del self.nodes[node_id]
-    self.inbox.reclaim(lambda item: item.owner[1:] == (node_id, boot_id))
+    self.inbox.reclaim(node_id, boot_id)
     self.record_event(Ev.NODE_LOST, {"node": node_id})
     self.notify_work()
 
@@ -523,67 +627,11 @@ class Ledger:
     for nid, bid in self.nodes.expired():
       self.expire_node(nid, bid)
 
-  def reconcile(self) -> list[tuple[Ev, dict]]:
-    self._reject_heads()
-    self.plan_due = time.monotonic() + TICK_MS / 1000
-    state = self.state()
-    cap = sum(state.nodes.values())
-    lag, seen = update_lag(state.lag, state.seen, state.service, cap, scheduler.demand(state, cap), state.weights)
-    if (lag, seen) != (state.lag, state.seen):
-      with self.db:
-        self.meta["plan"] = {"lag": lag, "seen": seen, "weights": state.weights}
-    return []
-
-  def maintain(self) -> list[tuple[Ev, dict]]:
-    self.expire_nodes()
-    now, mono = time.time(), time.monotonic()
-    for sid in [s for s, v in list(self.sessions.items()) if v["active"] and v["seen"] <= now - SESSION_GRACE]:
-      self.end_session(sid)
-    run_gc = mono >= self.gc_due
-    with self.db:
-      self.flush()
-      for u in [u for u, c in self.checkpoints.items() if c.expires_at is not None and c.expires_at <= now]:
-        del self.checkpoints[u]
-      if run_gc:
-        self.gc_due, cut = mono + GC_S, now - SESSION_TTL
-        self.inbox.gc(now, self.runs)
-        for s in [s for s, v in self.sessions.items() if not v["active"] and v["seen"] <= cut]:
-          del self.sessions[s]
-        for r in [
-          r for r, row in self.runs.items() if 0 < row.deleted_at <= cut and row.run.session not in self.sessions
-        ]:
-          del self.runs[r]
-    if run_gc:
-      self.db.vacuum()
-    return self.reconcile()
-
-  def read_events(self, after: str = "0-0", count: int = 10_000) -> list[Event]:
-    cut = entry_sort_key(after)
-    return [ev for ev in self.events if entry_sort_key(ev.id) > cut][:count]
-
-  def run_priorities(self, state):
-    """Newly backlogged runs join compatible peers at their current minimum virtual service."""
-    ready = {r: (state.account(r), job.spec) for r, job in state.jobs.items() if state.backlog[r]}
-    floors = {}
-    for r, group in ready.items():
-      if (v := self.runs[r].fair_ms) is not None:
-        floors[group] = min(floors.get(group, v), v)
-    for r, group in ready.items():
-      if self.runs[r].fair_ms is None:
-        self.runs[r].fair_ms = floors.get(group, 0.0)
-    return {r: self.runs[r].fair_ms for r in ready}
-
   def dispatch(self, node: str, boot: str, st: NodeStatus) -> NodePlan:
     staged = set(st.staged)
     holding = {rid for w in st.workers.values() for rid in w.holding}
     # An unstarted sample may lose its staged checkpoint between pulls. A new attempt fences a delayed receipt.
-    self.inbox.reclaim(
-      lambda e: (
-        e.owner[1:] == (node, boot)
-        and e.cmd.request_id not in holding
-        and (st.draining or (e.version is not None and e.version not in staged))
-      )
-    )
+    self.inbox.reclaim(node, boot, holding, staged, st.draining)
     cancel = tuple(
       (wid, rid, attempt)
       for wid, w in st.workers.items()
@@ -598,16 +646,15 @@ class Ledger:
 
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
     now = time.monotonic()
-    self.db.refresh()
     self.expire_nodes()
     self.nodes.check_fence(node, boot_id)
-    if self.meta.get("live_boots", {}).get(node) != boot_id:
-      previous = self.meta.get("live_boots", {}).get(node) or (cur.boot_id if (cur := self.nodes.get(node)) else None)
+    if self.nodes.boot(node) != boot_id:
+      previous = self.nodes.boot(node) or (cur.boot_id if (cur := self.nodes.get(node)) else None)
       if previous and previous != boot_id:
         self.expire_node(node, previous)
       with self.db:
         self.nodes.fence(node, boot_id)
-        self.meta["live_boots"] = self.meta.get("live_boots", {}) | {node: boot_id}
+        self.sql("INSERT OR REPLACE INTO live_nodes VALUES (?,?)", (node, boot_id))
     if st.completed:
       for wid, rid, result in st.completed:
         self.settle(rid, (wid, node, boot_id), result)
@@ -620,7 +667,12 @@ class Ledger:
     # A first delivery can be retried without a reported process. A vanished
     # trainer or its last dirty revision cannot be recreated from initial weights.
     expected = set(previous.status.workers) if (previous := self.nodes.get(node)) else set()
-    expected.update(r.owner[0] for r in self.runs.values() if r.owner and r.owner[1:] == (node, boot_id))
+    expected.update(
+      w
+      for (w,) in self.sql(
+        "SELECT owner_wid FROM training_runs WHERE status='live' AND owner_node=? AND owner_boot=?", (node, boot_id)
+      )
+    )
     if missing := expected - st.workers.keys():
       self.lose_trainers(node, boot_id, missing)
       for wid in sorted(missing):
@@ -638,7 +690,9 @@ class Ledger:
     if st.want_sweep and now >= self.sweep_due:
       self.sweep_due = now + SWEEP_S
       return replace(plan, sweep=self.live_versions())
-    if wait_ms > 0 and not (st.detaching or st.draining or plan.stage or plan.release or plan.grants or plan.cancel):
+    if wait_ms > 0 and not (
+      st.detaching or st.draining or set(plan.stage).difference(st.staged) or plan.release or plan.grants or plan.cancel
+    ):
       delay = wait_ms / 1000 if plan.wake_after is None else min(wait_ms / 1000, plan.wake_after)
       with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(self.work_event.wait(), delay)
@@ -648,95 +702,70 @@ class Ledger:
       return self.dispatch(node, boot_id, current.status)
     return plan
 
-  def lose_trainers(self, node, boot, workers=None):
-    def lost(owner):
-      return owner[1:] == (node, boot) and (workers is None or owner[0] in workers)
-
-    with self.db:
-      for row in list(self.inbox.owned()):
-        if not row.sample and lost(row.owner):
-          err = RuntimeError(f"its trainer died, or lost ownership, during {row.cmd.op}")
-          self.settle(row.cmd.request_id, row.owner, Completion(Reply.error(err), dead=True))
-      self.clear_owners(lost)
-
-  def grant_training(self, rid, owner, block):
-    with self.db:
-      if (current := self.inbox.head(rid)) is None or current.owner or self.inbox.held(owner):
-        return []
-      row, key, op = self.runs[rid], current.cmd.request_id, current.cmd.op
-      if row.owner not in (None, owner):
-        return []
-      if reply := self.rejection(current):
-        self.settle(key, None, Completion(reply))
-        return []
-      version = self.checkpoint_version(current.uri) if op == Op.LOAD_WEIGHTS else None
-      if op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_FOR_SAMPLER, Op.SAVE_WEIGHTS_EXTERNAL):
-        version = uuid.uuid4().hex
-      snapshot = row.snapshot if op != Op.LOAD_WEIGHTS else None
-      return [self.inbox.claim(current, owner, block, row.run, snapshot=snapshot, version=version)]
-
-  def settle(self, key, owner, result: Completion):
-    reply = result.reply
-    with self.db:
-      if (call := self.inbox.get(key)) is None or (call.owner, call.attempt) != (owner, result.attempt):
-        return False
-      cmd = call.cmd
-      row = self.runs[cmd.run]
-      balances = self.service.copy()
-      if call.sample:
-        row = replace(row, counters=row.counters.copy())
-        if reply.stability:
-          self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
-      self.bill(row, cmd, reply, result.charge, balances)
-      self.flush(balances)
-      if self.inbox.depth(cmd.run) == 1:
-        row.fair_ms = None
-      if not call.sample:
-        self.inbox.remove(call)
-        if not call.cancelled:
-          self.inbox.store_reply(key, reply, REPLY_TTL)
-        if (checkpoint := result.checkpoint) and reply.ok:
-          self.checkpoints[checkpoint.uri] = checkpoint.for_run(row.run)
-        if cmd.op == Op.DELETE_MODEL and reply.ok:
-          self.remove_run(cmd.run, owned_ckpts=True)
-        else:
-          if result.residency and result.residency.revision == key:
-            row.source = OnTrainer(owner, key)
-          if result.dead and owner:
-            self.clear_owners(lambda o: o == owner)
-          self.runs.save(cmd.run)
-    if call.sample:
-      self.inbox.remove(call)
-      self.inbox.samples.publish(call, reply, REPLY_TTL)
-      self.runs[cmd.run] = row
-      self.notify((cmd.run, call.clone))
-    elif cmd.op == Op.DELETE_MODEL and reply.ok:
-      self.record_event(Ev.RUN_DELETED, {"run": cmd.run})
-    self.notify(key)
-    self.notify_work()
-    return True
-
   def finish(self, node, boot, wid, rid, rep, ch=None, *, revision=None, **effects):
     self.fence(node, boot)
     return self.settle(rid, (wid, node, boot), Completion(rep, ch, residency=Residency(revision=revision), **effects))
 
-  def detach(
-    self, node: str, boot_id: str, wid: str, rid: str, snapshot: str | None = None, *, revision: str | None = None
-  ) -> bool | None:
-    self.fence(node, boot_id)
-    owner = (wid, node, boot_id)
+  def edit_checkpoint(self, uri, sql, values=()):
+    parse_uri(uri)
     with self.db:
-      if (row := self.runs.get(rid)) is None:
-        return False
-      if any(item.owner == owner for item in self.inbox.rows(rid)):
-        return None
-      if not isinstance(row.source, OnTrainer):
-        return bool(snapshot and row.snapshot == snapshot)
-      if row.owner != owner:
-        return False
-      if row.source.revision is not None and revision != row.source.revision:
-        return None
-      row.source = InStore(snapshot) if snapshot else RunStatus.LOST
-      self.runs.save(rid)
-    self.notify_work()
-    return True
+      return (
+        self.db.conn.execute(
+          sql + " WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (*values, uri, time.time())
+        ).rowcount
+        > 0
+      )
+
+  def publish_checkpoint(self, uri, public):
+    return self.edit_checkpoint(
+      uri,
+      "UPDATE checkpoints SET public=?,meta=json_set(meta,'$.public',json(?))",
+      (public, "true" if public else "false"),
+    )
+
+  def set_checkpoint_ttl(self, uri, ttl):
+    return self.edit_checkpoint(uri, "UPDATE checkpoints SET expires_at=?", (time.time() + ttl if ttl else None,))
+
+  def delete_checkpoint(self, uri):
+    return self.edit_checkpoint(uri, "DELETE FROM checkpoints")
+
+  def fence(self, node, boot):
+    self.expire_nodes()
+    return self.nodes.fence(node, boot)
+
+  def reconcile(self):
+    self._reject_heads()
+    self.plan_due = time.monotonic() + TICK_MS / 1000
+    with self.db:
+      state = self.state()
+      cap = sum(state.nodes.values())
+      lag, seen = update_lag(state.lag, state.seen, state.service, cap, scheduler.demand(state, cap), state.weights)
+      if (lag, seen) != (state.lag, state.seen):
+        self.db.many(
+          "INSERT INTO accounts(id,lag,seen) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET lag=excluded.lag,seen=excluded.seen",
+          ((a, lag.get(a, 0), seen.get(a, 0)) for a in lag.keys() | seen.keys() | state.lag.keys()),
+        )
+    return []
+
+  def maintain(self):
+    self.expire_nodes()
+    now, mono = time.time(), time.monotonic()
+    for (sid,) in list(self.sql("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,))):
+      self.end_session(sid)
+    with self.db:
+      self.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
+      if mono >= self.gc_due:
+        self.gc_due = mono + GC_S
+        for table in ("dedup", "replies", "stability"):
+          self.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
+        cutoff = now - SESSION_TTL
+        self.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
+        self.sql(
+          "DELETE FROM training_runs WHERE 0<deleted_at AND deleted_at<=? AND session_id NOT IN (SELECT id FROM sessions)",
+          (cutoff,),
+        )
+        self.inbox.results.gc(now, self.inbox.sessions)
+        for rid, s in list(self.inbox.sessions.items()):
+          if 0 < s.deleted_at <= cutoff and not self.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
+            del self.inbox.sessions[rid]
+    return self.reconcile()

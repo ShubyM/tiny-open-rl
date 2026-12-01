@@ -1,163 +1,189 @@
-"""Transactional SQLite WAL store backing rollback-safe write-through `Table` dicts and raw blobs."""
-
-from __future__ import annotations
+"""PR139 SQLite tables are the controller's state. Sampler requests live in their owning process."""
 
 import json
-import os
 import sqlite3
 import time
+from pathlib import Path
 
 import msgspec
 
-from tinyrl.control.upgrade import upgrade
+from tinyrl.control import upgrade
+from tinyrl.control.catalog import index_catalog
+from tinyrl.types import Checkpoint, Reply, Role, Run
 
-PRAGMAS = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA auto_vacuum=INCREMENTAL"
-DDL = """
-CREATE TABLE IF NOT EXISTS kv (ns TEXT, k TEXT, v BLOB, PRIMARY KEY (ns, k));
-CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, expires REAL NOT NULL, value BLOB NOT NULL);
-CREATE INDEX IF NOT EXISTS history_expiry ON history (expires);
-CREATE TABLE IF NOT EXISTS stability (sequence TEXT PRIMARY KEY, blob BLOB NOT NULL, expires REAL NOT NULL, start_byte INTEGER UNIQUE NOT NULL);
-CREATE INDEX IF NOT EXISTS stability_expiry ON stability (expires);
+COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, active INT NOT NULL, seen REAL NOT NULL, created REAL NOT NULL, project_id TEXT NOT NULL DEFAULT 'default', display_name TEXT, finish_reason TEXT, meta TEXT NOT NULL DEFAULT '{}', user_meta TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS training_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', account TEXT NOT NULL DEFAULT '', base_model TEXT NOT NULL, rank INT NOT NULL, exclusive INT NOT NULL DEFAULT 0, gpus INT NOT NULL DEFAULT 1, lora TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'fresh', owner_wid TEXT, owner_node TEXT, owner_boot TEXT, snapshot TEXT, created REAL NOT NULL, deleted_at REAL NOT NULL DEFAULT 0, steps INT NOT NULL DEFAULT 0, failed INT NOT NULL DEFAULT 0, cmds INT NOT NULL DEFAULT 0, tokens INT NOT NULL DEFAULT 0, busy_ms INT NOT NULL DEFAULT 0, wait_ms INT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS commands (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, run_id TEXT NOT NULL, op TEXT NOT NULL, cost INT NOT NULL DEFAULT 1, uri TEXT, body BLOB NOT NULL, stab BLOB, owner_wid TEXT, owner_node TEXT, owner_boot TEXT, claimed_at REAL NOT NULL DEFAULT 0, gpus TEXT NOT NULL DEFAULT '', snapshot TEXT, version TEXT);
+CREATE TABLE IF NOT EXISTS checkpoints (uri TEXT PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, size INT NOT NULL, time REAL NOT NULL, expires_at REAL, owned INT NOT NULL, public INT NOT NULL DEFAULT 0, base_model TEXT, project_id TEXT, meta TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS replies (id TEXT PRIMARY KEY, expires REAL, data BLOB);
+CREATE TABLE IF NOT EXISTS dedup (run_id TEXT, seq_id INT, req_id TEXT, expires REAL, PRIMARY KEY (run_id, seq_id));
+CREATE TABLE IF NOT EXISTS stability (seq_id TEXT PRIMARY KEY, ref TEXT NOT NULL, offset INT NOT NULL, length INT NOT NULL, expires REAL NOT NULL, start_byte INT UNIQUE NOT NULL);
+CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, service REAL NOT NULL DEFAULT 0, lag REAL NOT NULL DEFAULT 0, seen REAL NOT NULL DEFAULT 0, weight REAL NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS fenced (seq INTEGER PRIMARY KEY AUTOINCREMENT, boot_id TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS custom_losses (id TEXT PRIMARY KEY, session_id TEXT, data BLOB);
+CREATE INDEX IF NOT EXISTS idx_runs_session ON training_runs(session_id);
+CREATE INDEX IF NOT EXISTS idx_runs_owner ON training_runs(owner_node, owner_boot, owner_wid);
+CREATE INDEX IF NOT EXISTS idx_commands_run_seq ON commands(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_commands_owner ON commands(owner_node, owner_boot, owner_wid);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_time ON checkpoints(time DESC, uri DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_replies_expires ON replies(expires);
+CREATE INDEX IF NOT EXISTS idx_dedup_expires ON dedup(expires);
+CREATE INDEX IF NOT EXISTS idx_stability_expires ON stability(expires);
+CREATE INDEX IF NOT EXISTS sdk_training_page ON training_runs(created DESC,id);
+CREATE INDEX IF NOT EXISTS sdk_session_page ON sessions(micros(created),id);
+CREATE INDEX IF NOT EXISTS sdk_session_seen ON sessions(active,seen);
+CREATE INDEX IF NOT EXISTS sdk_checkpoint_page ON checkpoints(micros(time),uri);
+CREATE INDEX IF NOT EXISTS sdk_checkpoint_owner ON checkpoints(run_id,time,uri,expires_at,size);
+CREATE INDEX IF NOT EXISTS sdk_checkpoint_time ON checkpoints(time,uri,expires_at);
+CREATE INDEX IF NOT EXISTS sdk_checkpoint_expiry ON checkpoints(expires_at) WHERE expires_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS live_nodes(id TEXT PRIMARY KEY, boot TEXT NOT NULL);
 """
 
 
-class DB:
-  def __init__(self, path: str):
-    if path != ":memory:":
-      os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    self.conn, self.tables = sqlite3.connect(path, isolation_level="IMMEDIATE"), []
-    self.depth = 0
-    self.data_version = -1
+class Record(sqlite3.Row):
+  """A query result exposes its named columns and the physical owner shared by runs and commands."""
+
+  def __getattr__(self, name):
     try:
-      upgrade(self.conn, PRAGMAS, DDL)
+      return self[name]
+    except IndexError:
+      raise AttributeError(name) from None
+
+  @property
+  def owner(self):
+    return (self.owner_wid, self.owner_node, self.owner_boot) if self.owner_wid is not None else None
+
+  @property
+  def block(self):
+    return tuple(int(g) for g in self.gpus.split(",") if g)
+
+  @property
+  def entry_id(self):
+    return self.id.partition("/")[2]
+
+  @property
+  def model(self):
+    return Run(
+      self.id,
+      self.base_model,
+      self.rank,
+      self.session_id,
+      self.model_path,
+      json.loads(self.lora),
+      bool(self.exclusive),
+      Role.TRAINER,
+      self.train_run,
+      self.gpus,
+      self.account,
+    )
+
+  @property
+  def checkpoint(self):
+    meta = json.loads(self.meta)
+    if self.public or "public" in meta:
+      meta["public"] = bool(self.public)
+    if self.base_model is not None:
+      meta["base"] = self.base_model
+    if self.project_id is not None:
+      meta["project_id"] = self.project_id
+    return Checkpoint(self.uri, self.version, self.size, self.time, self.expires_at, bool(self.owned), meta)
+
+
+class DB:
+  def __init__(self, path):
+    if path != ":memory:":
+      Path(path).absolute().parent.mkdir(parents=True, exist_ok=True)
+    self.conn = sqlite3.connect(path, isolation_level=None)
+    self.conn.row_factory = Record
+    self.sql, self.many, self.depth = self.conn.execute, self.conn.executemany, 0
+    try:
+      upgrade.schema_version(self.conn)
+      index_catalog(self.conn)
+      self.sql("PRAGMA busy_timeout=5000")
+      limit = time.monotonic() + 5
+      while True:
+        try:
+          self.sql("PRAGMA journal_mode=WAL")
+          break
+        except sqlite3.OperationalError as exc:
+          if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= limit:
+            raise
+          time.sleep(0.01)
+      self.sql("PRAGMA synchronous=NORMAL")
+      with self:
+        if (prev := upgrade.schema_version(self.conn)) != upgrade.SCHEMA_VERSION:
+          for stmt in SCHEMA.strip().rstrip(";").split(";"):
+            self.sql(stmt)
+          for tbl, fields in (
+            (
+              "training_runs",
+              (
+                "fair_ms REAL",
+                "revision TEXT",
+                "train_run TEXT",
+                "model_path TEXT",
+              ),
+            ),
+            ("commands", ("attempt INT DEFAULT 0", "cancelled INT DEFAULT 0")),
+          ):
+            for field in fields:
+              self.sql(f"ALTER TABLE {tbl} ADD COLUMN {field}")
+          self.sql(
+            "INSERT OR IGNORE INTO live_nodes SELECT owner_node,owner_boot FROM training_runs WHERE owner_node IS NOT NULL UNION SELECT owner_node,owner_boot FROM commands WHERE owner_node IS NOT NULL"
+          )
+          if prev <= 3:
+            for (raw,) in self.sql("SELECT data FROM replies"):
+              msgspec.msgpack.decode(raw, type=Reply)
+            self.sql("UPDATE training_runs SET owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE status!='live'")
+            self.sql("UPDATE training_runs SET status='lost' WHERE status='live' AND owner_wid IS NULL")
+          self.sql(f"PRAGMA user_version={upgrade.SCHEMA_VERSION}")
+      self.sql("CREATE INDEX IF NOT EXISTS active_commands ON commands(claimed_at,seq) WHERE owner_wid IS NOT NULL")
+      self.sql("""CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
+        (SELECT count(*) FROM commands c WHERE c.run_id=r.id) AS depth FROM training_runs r""")
     except BaseException:
       self.conn.close()
       raise
 
-  def refresh(self):
-    if not self.conn.in_transaction:
-      with self.conn:
-        self.conn.execute("BEGIN")
-        self.refresh()
-      return
-    version = self.conn.execute("PRAGMA data_version").fetchone()[0]
-    if self.data_version != version:
-      for table in self.tables:
-        table.reload()
-      self.data_version = version
+  def one(self, query, args=()):
+    return self.sql(query, args).fetchone()
 
   def __enter__(self):
     if not self.depth:
-      if not self.conn.in_transaction:
-        self.conn.execute("BEGIN IMMEDIATE")
-      self.refresh()
-      self.failure = None
+      self.sql("BEGIN IMMEDIATE")
+      self.failed = None
     self.depth += 1
-    return self.conn
+    return self
 
-  def __exit__(self, exc_type, exc, tb):
+  def __exit__(self, typ, err, tb):
     self.depth -= 1
-    if exc is not None:
-      self.failure = exc
-    if self.depth:
-      return False
-    try:
-      if self.failure is not None:
-        raise self.failure
-      self.conn.commit()
-    except BaseException:
-      self.conn.rollback()
-      for table in self.tables:
-        table.reload()
-      raise
+    if err is not None:
+      self.failed = err
+    if not self.depth:
+      if self.failed is not None:
+        self.conn.rollback()
+        raise self.failed
+      try:
+        self.conn.commit()
+      except BaseException:
+        self.conn.rollback()
+        raise
 
-  def remember(self, key, value, expires):
-    self.conn.execute("INSERT OR REPLACE INTO history VALUES (?,?,?)", (key, expires, msgspec.msgpack.encode(value)))
-
-  def recall(self, key, cls, read_ttl=None):
-    now = time.time()
-    row = self.conn.execute("SELECT value,expires FROM history WHERE id=? AND expires>?", (key, now)).fetchone()
-    if row:
-      if read_ttl is not None and row[1] > now + read_ttl:
-        with self:
-          self.conn.execute("UPDATE history SET expires=? WHERE id=? AND expires=?", (now + read_ttl, key, row[1]))
-      return msgspec.msgpack.decode(row[0], type=cls)
-
-  def expire(self, now):
-    self.conn.execute("DELETE FROM history WHERE expires<=?", (now,))
-    self.conn.execute("DELETE FROM stability WHERE expires<=?", (now,))
-
-  def get_blob(self, key: str) -> bytes | None:
-    row = self.conn.execute("SELECT v FROM kv WHERE ns='blobs' AND k=?", (key,)).fetchone()
-    return bytes(row[0]) if row and row[0] is not None else None
-
-  def put_blob(self, key: str, body: bytes) -> None:
-    self.conn.execute("INSERT OR REPLACE INTO kv VALUES ('blobs', ?, ?)", (key, body))
-
-  def del_blob(self, key: str) -> None:
-    self.conn.execute("DELETE FROM kv WHERE ns='blobs' AND k=?", (key,))
-
-  def record_stability(self, blobs: dict, expires: float, budget: int) -> None:
-    # Monotone byte offsets let SQLite evict the oldest records by index without scanning their payloads.
-    last = self.conn.execute(
-      "SELECT start_byte + max(1,CASE typeof(blob) WHEN 'text' THEN json_extract(blob,'$[2]') ELSE length(blob) END) FROM stability ORDER BY start_byte DESC LIMIT 1"
-    ).fetchone()
+  def record_stability(self, entries, expires, budget):
+    last = self.one("SELECT start_byte+max(1,length) FROM stability ORDER BY start_byte DESC LIMIT 1")
     start = end = last[0] if last else 0
-    for sid, raw in blobs.items():
-      length = len(raw) if isinstance(raw, bytes) else raw[2]
-      start, end = end, end + max(1, length)
-      value = raw if isinstance(raw, bytes) else json.dumps(raw)
-      self.conn.execute("INSERT OR REPLACE INTO stability VALUES (?, ?, ?, ?)", (sid, value, expires, start))
-    self.conn.execute("DELETE FROM stability WHERE start_byte < ?", (min(start, end - budget),))
+    for sid, pin in entries.items():
+      ref, off, n = (pin, 0, len(pin)) if isinstance(pin, bytes) else pin
+      start, end = end, end + max(1, n)
+      self.sql("INSERT OR REPLACE INTO stability VALUES (?,?,?,?,?,?)", (sid, ref, off, n, expires, start))
+    self.sql("DELETE FROM stability WHERE start_byte<?", (min(start, end - budget),))
 
-  def read_stability(self, sequences: set[str], now: float) -> dict:
-    rows = self.conn.execute(
-      "SELECT sequence,blob FROM stability WHERE sequence IN (SELECT value FROM json_each(?)) AND expires>?",
-      (json.dumps(list(sequences)), now),
+  def read_stability(self, keys, now):
+    rows = self.sql(
+      "SELECT seq_id,ref,offset,length FROM stability WHERE seq_id IN (SELECT value FROM json_each(?)) AND expires>?",
+      (json.dumps(list(keys)), now),
     )
-    return {sid: tuple(json.loads(raw)) if isinstance(raw, str) else raw for sid, raw in rows}
-
-  def stability_versions(self, now):
-    return {
-      r
-      for (r,) in self.conn.execute(
-        "SELECT DISTINCT json_extract(blob,'$[0]') FROM stability WHERE typeof(blob)='text' AND expires>?", (now,)
-      )
-    }
-
-  def vacuum(self) -> None:
-    self.conn.execute("PRAGMA incremental_vacuum(256)")
-
-
-class Table(dict):
-  def __init__(self, db: DB, ns: str, cls=None, *, volatile=None):
-    self.db, self.ns, self.volatile = db, ns, volatile
-    self.dec = (lambda v: msgspec.msgpack.decode(v, type=cls)) if cls else msgspec.msgpack.decode
-    db.tables.append(self)
-    self.reload()
-
-  def reload(self) -> None:
-    local = {k: v for k, v in self.items() if self.volatile(v)} if self.volatile else {}
-    self.clear()
-    self.update((k, self.dec(v)) for k, v in self.db.conn.execute("SELECT k, v FROM kv WHERE ns=?", (self.ns,)))
-
-    self.update(local)
-
-  def __setitem__(self, key: str, value) -> None:
-    if self.volatile and self.volatile(value):
-      return super().__setitem__(key, value)
-    self.db.conn.execute("INSERT OR REPLACE INTO kv VALUES (?, ?, ?)", (self.ns, key, msgspec.msgpack.encode(value)))
-    super().__setitem__(key, value)
-
-  def __delitem__(self, key: str) -> None:
-    if not self.volatile or not self.volatile(self[key]):
-      self.db.conn.execute("DELETE FROM kv WHERE ns=? AND k=?", (self.ns, key))
-    super().__delitem__(key)
-
-  def pop(self, key: str, *default):
-    if key in self:
-      self.db.conn.execute("DELETE FROM kv WHERE ns=? AND k=?", (self.ns, key))
-    return super().pop(key, *default)
-
-  def save(self, key: str) -> None:
-    self[key] = self[key]
+    return {k: ref if isinstance(ref, bytes) else (ref, off, n) for k, ref, off, n in rows}

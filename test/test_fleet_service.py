@@ -17,16 +17,16 @@ async def exercise(accounts, weights, gpus=(1, 1), widths=None, steps=300, owner
     for _ in range(2):
       db.submit_command(rid, Op.FORWARD_BACKWARD, b"x")
   with db.db:
-    db.meta["plan"] = {"weights": weights}
+    db.db.many("INSERT INTO accounts(id,weight) VALUES(?,?)", weights.items())
   restores = 0
   last = {}
   for i, node in enumerate(owners):
     run, worker = f"r{i}", f"existing-{i}"
     owner = (worker, str(node), "b")
-    [work] = db.grant_training(run, owner, (0,))
+    work = db.claim(db.inbox.head(run), owner, (0,))
     req = work.cmd.request_id
     assert db.finish(str(node), "b", worker, req, Reply(True, "json", b"{}"), revision=req)
-    nodes[node][worker] = LocalWorker(spec=db.runs[run].run.spec, loaded={run: Residency(revision=req)})
+    nodes[node][worker] = LocalWorker(spec=db.model(run).spec, loaded={run: Residency(revision=req)})
     db.submit_command(run, Op.FORWARD_BACKWARD, b"x")
     last[run] = node
   for n, view in enumerate(nodes):

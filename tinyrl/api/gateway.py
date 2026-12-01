@@ -11,12 +11,12 @@ from typing import Any
 
 import msgspec
 import uvicorn
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from tinyrl import wire
-from tinyrl.api.resources import check_ttl, checkpoint_meta, install_resources
+from tinyrl.api.resources import check_ttl, install_resources
 from tinyrl.control import estimator
 from tinyrl.control.ledger import COUNTERS, TICK_MS, Ledger
 from tinyrl.control.samples import QueueFullError, RequestGoneError
@@ -91,7 +91,8 @@ class Tinker:
     path = model_path or None
     train_run_id = parse_uri(path)[0] if path else None
     source = self.ctrl.model(train_run_id) if train_run_id else None
-    meta = await checkpoint_meta(self.ctrl.get_checkpoint(path)) if path and not (source and source.base) else {}
+    ckpt = self.ctrl.get_checkpoint(path) if path and not (source and source.base) else None
+    meta = ckpt.meta if ckpt else {}
     base = (source.base if source else "") or meta.get("base") or base_model
     if not base:
       raise ValueError("could not resolve base_model" if path else "base_model required when model_path is None")
@@ -238,7 +239,7 @@ class Tinker:
     return self._submit(target, Op.LOAD_WEIGHTS, {"uri": uri, "optimizer": optimizer}, seq_id, uri=uri)
 
   async def weights_info(self, tinker_path: str = Body(embed=True)):
-    meta = await checkpoint_meta(self.ctrl.get_checkpoint(tinker_path))
+    meta = ckpt.meta if (ckpt := self.ctrl.get_checkpoint(tinker_path)) else {}
     if "base" not in meta:
       raise HTTPException(404, f"no checkpoint {tinker_path} that names its base model")
     rank = int(meta.get("rank") or 0)
@@ -321,7 +322,7 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
       await resources.close()
       await ledger.aclose()
 
-  api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None, dependencies=[Depends(ledger.refresh)])
+  api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
   resources = install_resources(api, ledger, store=store)
   ledger.transfer_pins = resources.pins
   service = Tinker(ledger)

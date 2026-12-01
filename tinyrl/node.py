@@ -220,7 +220,7 @@ class NodeDaemon:
     self.store.start()
     self.gpus, self.id, self.boot_id = gpus, node or f"{socket.gethostname()}-{os.getpid()}", uuid.uuid4().hex[:12]
     self.gpu_mib = gpu_memory_mib() if gpu_mib is None else gpu_mib
-    self.workers, self.staging, self.staged = {}, {}, {}
+    self.workers, self.staging, self.wanted = {}, {}, set()
     self.detaching = {}
     self.changed, self.draining = asyncio.Event(), False
     self.last_ok, self.lag, self.swept, self.sweeping, self.next_wake = time.monotonic(), 0.0, 0.0, None, None
@@ -308,7 +308,7 @@ class NodeDaemon:
   def stage(self, ver: str) -> None:
     async def fetch():
       try:
-        self.staged[ver] = (await asyncio.to_thread(self.store.local_folder, ver))[0]
+        await asyncio.to_thread(self.store.local_folder, ver)
       except Exception as exc:
         if DEBUG:
           print(f"{self.id} retrying checkpoint {ver}: {exc!r}", file=sys.stderr)
@@ -319,7 +319,10 @@ class NodeDaemon:
   def apply(self, plan: NodePlan) -> None:
     now = time.monotonic()
     self.next_wake = None if plan.wake_after is None else now + plan.wake_after
-    for ver in plan.stage:
+    self.wanted = set(plan.stage)
+    self.wanted.update(i.version for g in plan.grants if g.spec.role == Role.SAMPLER for i in g.work if i.version)
+    cached = {v: path for v in self.wanted if (path := self.store.cached_folder(v))}
+    for ver in self.wanted - cached.keys():
       if not self.draining and ver not in self.staging:
         self.stage(ver)
 
@@ -338,11 +341,7 @@ class NodeDaemon:
         continue
       if any(not set(g.gpus).isdisjoint(w.block) for wid, w in self.workers.items() if wid != g.worker):
         continue
-      ready = [
-        item
-        for item in g.work
-        if g.spec.role != Role.SAMPLER or not item.version or os.path.isdir(self.staged.get(item.version, ""))
-      ]
+      ready = [item for item in g.work if g.spec.role != Role.SAMPLER or not item.version or item.version in cached]
       if not ready:
         continue
       if (w := self.workers.get(g.worker)) is None:
@@ -355,7 +354,7 @@ class NodeDaemon:
         rid = item.cmd.request_id
         if rid not in running:
           key = rid, item.attempt
-          self.start(w.tasks, key, w.execute(item, g.gpus, self, self.staged.get(item.version)), receipt=True)
+          self.start(w.tasks, key, w.execute(item, g.gpus, self, cached.get(item.version)), receipt=True)
           running.add(rid)
 
   async def step_once(self, wait_ms: int = 0) -> bool:
@@ -368,7 +367,6 @@ class NodeDaemon:
       idle = 0 if (self.busy() or self.draining) else min(wait_ms, LEASE_MS // 2)
       if self.next_wake is not None and idle > 0:
         idle = min(idle, max(0, int((self.next_wake - time.monotonic()) * 1000)))
-      self.staged = {v: path for v, path in self.staged.items() if os.path.isdir(path)}
       due = not self.draining and time.time() - self.swept > SWEEP_S and (not self.sweeping or self.sweeping.done())
       t0 = time.monotonic()
       workers, completed, size = {}, [], 0
@@ -387,7 +385,7 @@ class NodeDaemon:
         self.draining,
         self.lag,
         workers,
-        tuple(self.staged),
+        tuple(v for v in self.wanted if self.store.cached_folder(v)),
         due,
         tuple(completed),
         tuple((wid, rid, state) for (wid, rid), (state, _) in releasing.items()),
@@ -446,7 +444,7 @@ class NodeDaemon:
     self.workers.clear()
 
   async def reset(self) -> None:
-    self.staged.clear()
+    self.wanted.clear()
     await self.clear()
     if not self.draining:
       self.boot_id, self.last_ok = uuid.uuid4().hex[:12], time.monotonic()

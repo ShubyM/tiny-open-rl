@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -19,7 +20,7 @@ def measuring(sample):
 
 class TestAccounting(BusTest):
   async def setup_node(self, role, **accounts):
-    self.receipts = self.enterContext(patch.object(self.bus, "bill", wraps=self.bus.bill))
+    self.receipts = self.enterContext(patch.object(self.bus, "settle", wraps=self.bus.settle))
     folder = tempfile.TemporaryDirectory()
     self.addCleanup(folder.cleanup)
     store = Store(root=folder.name)
@@ -31,11 +32,15 @@ class TestAccounting(BusTest):
     await node.bind("worker", *runs)
     if ts := node.tasks():
       await asyncio.gather(*ts)
-    spec = self.bus.runs[runs[0]].run.spec
+    spec = self.bus.model(runs[0]).spec
     return node, spec
 
   def gpu_ms(self, run):
-    return sum(c.args[3].gpu_ms for c in self.receipts.call_args_list if c.args[1].run == run and c.args[3])
+    return sum(
+      c.args[2].charge.gpu_ms
+      for c in self.receipts.call_args_list
+      if c.args[0].partition("/")[0] == run and c.args[2].charge
+    )
 
   async def step_turn(self, node: TestNode):
     await node.tick()
@@ -75,13 +80,20 @@ class TestAccounting(BusTest):
     node, spec = await self.setup_node(Role.SAMPLER, a1="alice", a2="alice", b="bob")
     now, uri = 0, "tinker://trainer/sampler_weights/shared"
     self.seed_checkpoint(uri, 100, version="version")
-    from dataclasses import replace
 
     for run in ("a1", "a2"):
-      self.bus.runs[run].run = replace(self.bus.runs[run].run, model_path=uri)
+      s = self.bus.inbox.sessions[run]
+      s.model = replace(s.model, model_path=uri)
     cache_dir = tempfile.TemporaryDirectory()
     self.addCleanup(cache_dir.cleanup)
-    node.store.local_folder = Mock(return_value=(cache_dir.name, "version"))
+    available = {}
+
+    def prefetch(version):
+      available[version] = cache_dir.name
+      return cache_dir.name, version
+
+    node.store.local_folder = Mock(side_effect=prefetch)
+    node.store.cached_folder = available.get
 
     async def load(_):
       nonlocal now

@@ -57,22 +57,35 @@ class State:
   """A request-scoped view of live models, observed processes, and the claims their nodes still owe."""
 
   def __init__(self, ledger):
-    self.account, self.nodes = ledger.account, ledger.nodes.active_gpus()
-    runs = {r: row.run for r, row in ledger.runs.items() if row.live}
-    self.jobs = {r: u for r, u in runs.items() if not u.spec.train_run or u.spec.train_run in runs}
-    self.backlog = {r: ledger.inbox.depth(r) for r in self.jobs}
-    self.service, self.procs, self.home = ledger.service, {}, {}
-    balances = ledger.meta.get("plan", {})
-    self.lag, self.seen, self.weights = (balances.get(k, {}) for k in ("lag", "seen", "weights"))
+    self.nodes = ledger.nodes.active_gpus()
+    self.records = {r.id: r for r in ledger.sql("SELECT * FROM trainers WHERE status!='deleted' ORDER BY id")} | {
+      rid: s for rid, s in ledger.inbox.sessions.items() if not s.deleted_at
+    }
+    runs = {k: r.model for k, r in self.records.items()}
+    self.jobs = {k: u for k, u in runs.items() if not u.spec.train_run or u.spec.train_run in runs}
+    self.backlog = {k: self.records[k].depth for k in self.jobs}
+    self.procs, self.home = {}, {}
+    accounts = list(ledger.sql("SELECT id,service,lag,seen,weight FROM accounts"))
+    self.service, self.lag, self.seen, self.weights = (
+      {r.id: r[k] for r in accounts if r[k] != (1 if k == "weight" else 0)}
+      for k in ("service", "lag", "seen", "weight")
+    )
+
+    def account(k):
+      u = runs[k]
+      u = runs.get(u.train_run, u) if not u.account else u
+      return u.account or u.session or u.id
+
+    self.account = account
     for n, node in ledger.nodes.items():
       for wid, obs in node.status.workers.items():
         if obs.spec:
           self.procs[wid] = Slot(n, wid, obs.spec, obs)
         for r, receipt in obs.loaded.items():
-          if r in self.jobs and (not (version := ledger.runs[r].snapshot) or version == receipt.snapshot):
+          if r in self.jobs and (not (version := self.records[r].snapshot) or version == receipt.snapshot):
             self.home[r] = wid
-    claims = ((c.cmd.run, c.owner, c) for c in ledger.inbox.owned())
-    for r, owner, call in chain(((r, ledger.runs[r].owner, None) for r in self.jobs), claims):
+    claims = ((c.run, c.owner, c) for c in ledger.inbox.owned())
+    for r, owner, call in chain(((r, self.records[r].owner, None) for r in self.jobs), claims):
       if not owner or r not in self.jobs:
         continue
       wid, n, _ = owner
@@ -121,7 +134,7 @@ def projected_lag(state, slots, capacity, desired):
   reserved = Counter(state.service)
   for w in slots:
     if w.claims:
-      for account, k in Counter(state.account(c.cmd.run) for c in w.claims).items():
+      for account, k in Counter(state.account(c.run) for c in w.claims).items():
         reserved[account] += k * w.spec.gpus * QUANTUM_MS / len(w.claims)
   projected, _ = update_lag(state.lag, state.seen, reserved, capacity, desired, state.weights)
   return lambda r: projected.get(state.account(r), 0)
@@ -143,7 +156,7 @@ class Match:
     self.actors = {wid: w for wid, w in self.s.procs.items() if w.node in self.s.nodes}
     self.local = [w for w in self.actors.values() if w.node == node]
     self.cached = {n: set(db.nodes[n].status.staged) | {None} for n in self.s.nodes}
-    self.ready = {r: q for r in self.s.jobs if (q := db.inbox.ready(r))}
+    self.ready = {r: q for r in self.s.jobs if (q := db.inbox.ready(self.s.jobs[r]))}
     self.fair = db.run_priorities(self.s)
     self.wait, self.reserved, self.stage = [], set(), set()
     self.pools = defaultdict(list)
@@ -237,7 +250,7 @@ class Match:
         self.wait.append(time - v.resident_s)
         return v.current
       if any(
-        rc.open_grad and (not ready or r in ready and next(iter(self.ready[r].values())).cmd.op == Op.OPTIM_STEP)
+        rc.open_grad and (not ready or r in ready and next(iter(self.ready[r].values())).op == Op.OPTIM_STEP)
         for r, rc in v.loaded.items()
       ):
         return v.current
@@ -249,7 +262,7 @@ class Match:
 
   def workers_for(self, r):
     spec = self.s.jobs[r].spec
-    if (src := self.db.runs[r].owner) and src[1] != self.here:
+    if (src := self.s.records[r].owner) and src[1] != self.here:
       return []
     copies = [w for w in self.actors.values() if w.spec == spec]
 
@@ -277,7 +290,7 @@ class Match:
 
   def offer(self, r):
     spec = self.s.jobs[r].spec
-    owner = self.db.runs[r].owner
+    owner = self.s.records[r].owner
     workers = self.workers_for(r)
     for block in blocks(self.s.nodes[self.here], spec.gpus):
       cards = set(block)
@@ -306,7 +319,7 @@ class Match:
           actions = {p.worker: Release.PARK for p in others}
           if w is None:
             setup = Setup.START
-          elif (snap := self.db.runs[r].snapshot) and getattr(w.view.loaded.get(r), "snapshot", None) != snap:
+          elif (snap := self.s.records[r].snapshot) and getattr(w.view.loaded.get(r), "snapshot", None) != snap:
             setup = Setup.RESTORE
           else:
             setup = Setup.RESIDENT if w.occupied() == block else Setup.RESUME
@@ -332,23 +345,21 @@ class Match:
       self.actors[w.worker] = w
     owner = (w.worker, self.here, self.db.nodes[self.here].boot_id)
     if w.spec.role == Role.TRAINER:
-      batch = self.db.grant_training(r, owner, block)
+      requests = self.ready[r].values()
     else:
       cache = self.cached[self.here]
       heads = [
         c for k in self.pools[w.spec] if (c := next((c for v, c in self.ready.get(k, {}).items() if v in cache), None))
       ]
       active = [c for p in self.actors.values() if p.spec == w.spec for c in p.claims]
-      batch = [
-        self.db.inbox.claim(c, owner, block)
-        for c in admit_samples(heads, self.db.inbox.queued, self.s.account, lag, self.fair, w.spec, w.claims, active)
-      ]
+      requests = admit_samples(heads, self.db.inbox.queued, self.s.account, lag, self.fair, w.spec, w.claims, active)
+    batch = [work for c in requests if (work := self.db.claim(c, owner, block))]
     if batch:
       if not w.view.spec and not w.claims:
         self.db.record_event(Ev.PLACED, {"proc": w.worker, "node": self.here, "rule": "place.new"})
       if w.spec.role == Role.TRAINER and self.s.home.get(r) != w.worker:
         self.db.record_event(Ev.ASSIGNED, {"run": r, "proc": w.worker})
-      w.claims.extend(self.db.inbox[i.cmd.request_id] for i in batch)
+      w.claims.extend(self.db.inbox.get(i.cmd.request_id) for i in batch)
       w.block = block
       self.out.grants.append(Grant(w.worker, w.spec, block, tuple(batch)))
 
@@ -356,7 +367,6 @@ class Match:
     if self.here not in self.s.nodes:
       return self.out
     keep = set()
-    staged = self.cached[self.here]
     for spec, runs in self.pools.items():
       copies = sorted((w for w in self.actors.values() if w.spec == spec), key=lambda w: (w.node, w.worker))
       existing = {w.node for w in copies}
@@ -367,16 +377,14 @@ class Match:
       )
       keep.update(w.worker for w in copies[: self.limit[spec]])
       if self.here in sites[: self.limit[spec]]:
-        self.stage.update(v for r in runs for v in self.ready.get(r, {}) if v and v not in staged)
+        self.stage.update(v for r in runs for v in self.ready.get(r, {}) if v)
     for r, dest in self.routes.items():
-      src = self.db.runs[r].owner
-      if src and src[1] == self.here and src[1] != dest and all(c.cmd.run != r for c in self.s.procs[src[0]].claims):
+      src = self.s.records[r].owner
+      if src and src[1] == self.here and src[1] != dest and all(c.run != r for c in self.s.procs[src[0]].claims):
         self.out.release[src[0]] = DetachRun(r)
     for w in self.local:
       missed = [
-        self.db.inbox.work(c, None if c.sample else self.s.jobs[c.cmd.run])
-        for c in w.claims
-        if c.cmd.request_id not in w.view.holding
+        self.db.inbox.work(c, None if c.sample else self.s.jobs[c.run]) for c in w.claims if c.id not in w.view.holding
       ]
       if missed:
         self.reserved.update(w.block)
@@ -384,7 +392,7 @@ class Match:
     remaining = {r for r in self.ready if self.routes.get(r, self.here) == self.here}
     while remaining and len(self.reserved) < self.s.nodes[self.here]:
       lag = projected_lag(self.s, self.actors.values(), self.capacity, self.want)
-      heads = [next(iter(self.ready[r].values())).cmd for r in remaining]
+      heads = [next(iter(self.ready[r].values())) for r in remaining]
       r = rank_runs(heads, lag, self.fair, lambda k: self.s.jobs[k].exclusive)[0]
       remaining.remove(r)
       self.admit(r, lag)

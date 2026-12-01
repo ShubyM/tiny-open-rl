@@ -253,6 +253,12 @@ class Store:
       except Exception as exc:
         print(f"upload failed for {version}, trying again: {exc!r}", file=sys.stderr, flush=True)
 
+  def cached_folder(self, reference: str) -> str | None:
+    """Inspect local availability without fetching or extending the cache entry's life."""
+    version = reference.partition("@")[0]
+    path = self.objects / version
+    return str(path) if object_id(version) and path.is_dir() else None
+
   def local_folder(self, reference: str) -> tuple[str, str]:
     """Resolve exactly the published version through shared disk, the local cache, a peer, or the bucket."""
     version, _, peer = (reference or "").partition("@")

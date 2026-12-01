@@ -172,12 +172,12 @@ class TestLedger(BusTest):
   async def test_expired_dedupe_keys_are_swept_less_often_than_the_tick(self):
     self.bus.maintain()
     with self.bus.db:
-      self.bus.db.remember("s:run:1", "run/1-1", 0.0)
+      self.bus.sql("INSERT INTO dedup VALUES(?,?,?,?)", ("run", 1, "run/1-1", 0.0))
     self.bus.maintain()
-    self.assertEqual(self.bus.db.conn.execute("SELECT id FROM history").fetchall(), [("s:run:1",)])
+    self.assertEqual([tuple(r) for r in self.bus.sql("SELECT run_id,seq_id FROM dedup")], [("run", 1)])
     self.bus.gc_due = 0.0
     self.bus.maintain()
-    self.assertFalse(self.bus.db.conn.execute("SELECT id FROM history").fetchall())
+    self.assertFalse(list(self.bus.sql("SELECT req_id FROM dedup")))
 
   async def test_state_prunes_deleted_runs_and_late_finish_is_ignored(self):
     run_id = self.new_run()
@@ -272,7 +272,7 @@ class TestLedger(BusTest):
     service = self.bus.service["bob"]
     self.assertEqual(service, 40.5 + winner)
 
-    self.bus.inbox.samples.replies.pop(req, None)
+    self.bus.inbox.results.discard((req,))
     self.assertFalse(self.bus.finish("n1", "b1", wid, req, ok(late=True), Charge(busy_ms=100, gpu_ms=100)))
     with self.assertRaises(RequestGoneError):
       await self.bus.wait_for_reply(req, 0)
@@ -320,15 +320,15 @@ class TestLedger(BusTest):
     run_id = self.new_run(session="s")
     self.bus.end_session("s")
     self.assertEqual(self.bus.queued_and_in_flight(run_id)["queued"], 1)
-    self.assertTrue(self.bus.sessions["s"]["active"])
+    self.assertTrue(self.bus.get_session("s")["active"])
     with self.bus.db:
       for call in list(self.bus.inbox.rows(run_id)):
-        self.bus.inbox.remove(call)
+        self.bus.sql("DELETE FROM commands WHERE id=?", (call.id,))
     self.bus.end_session("s")
     self.assertEqual(self.bus.queued_and_in_flight(run_id)["queued"], 1)
     self.bus.delete_run(run_id)
     self.bus.end_session("s")
-    self.assertFalse(self.bus.sessions["s"]["active"])
+    self.assertFalse(self.bus.get_session("s")["active"])
 
   async def test_a_deleted_run_does_not_hide_another_runs_command(self):
     run_id, gone = self.new_run(role=Role.SAMPLER), self.new_run(role=Role.SAMPLER)
@@ -386,13 +386,13 @@ class TestLedger(BusTest):
 
   async def test_db_table_rolls_back_in_memory_mutations_on_error(self):
     with self.bus.db:
-      self.bus.meta["k"] = "good"
+      self.bus.sql("INSERT INTO accounts(id,service) VALUES('k',5)")
     with self.assertRaises(RuntimeError), self.bus.db:
-      self.bus.meta["k"] = "bad"
-      self.bus.meta["new"] = 1
+      self.bus.sql("UPDATE accounts SET service=9 WHERE id='k'")
+      self.bus.sql("INSERT INTO accounts(id) VALUES('new')")
       raise RuntimeError("abort")
-    self.assertEqual(self.bus.meta["k"], "good")
-    self.assertNotIn("new", self.bus.meta)
+    self.assertEqual(self.bus.service["k"], 5)
+    self.assertNotIn("new", self.bus.service)
 
   async def test_sample_reply_lru_evicts_read_replies_before_unread(self):
     sid = self.new_run(role=Role.SAMPLER)

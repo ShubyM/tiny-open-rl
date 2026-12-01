@@ -5,11 +5,11 @@ from __future__ import annotations
 import time
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from operator import itemgetter
 
 from tinyrl.helpers import getenv
-from tinyrl.types import Reply
+from tinyrl.types import Reply, Run
 
 SAMPLE_QUEUE_BYTES = getenv("SAMPLE_QUEUE_BYTES", 256 * 2**20)
 SAMPLE_REPLY_BYTES = getenv("SAMPLE_REPLY_BYTES", 256 * 2**20)
@@ -27,6 +27,29 @@ class QueueFullError(RuntimeError):
 def flight_status(total: int, active: list[tuple[str, str, float]], now: float) -> dict:
   fly = [{"request_id": k, "trainer": w, "deliveries": 1, "seconds": max(0.0, now - t)} for k, w, t in active]
   return {"live": True, "queued": total - len(fly), "in_flight": fly}
+
+
+@dataclass
+class SamplingSession:
+  model: Run
+  created: float
+  clients: int = 0
+  deleted_at: float = 0.0
+  fair_ms: float | None = None
+  streams: dict = field(default_factory=lambda: defaultdict(dict))
+  counters: dict = field(
+    default_factory=lambda: dict.fromkeys(("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms"), 0)
+  )
+  sample = True
+  owner = snapshot = None
+
+  @property
+  def status(self):
+    return "deleted" if self.deleted_at else "fresh"
+
+  @property
+  def depth(self):
+    return sum(map(len, self.streams.values()))
 
 
 class SampleReplies:
@@ -48,7 +71,7 @@ class SampleReplies:
     return None
 
   def publish(self, entry, reply, ttl):
-    req_id = entry.cmd.request_id
+    req_id = entry.id
     if reply.stability:
       reply = replace(reply, stability=None)
     self.reply_bytes += len(reply.body)
@@ -57,7 +80,7 @@ class SampleReplies:
       oldest = next(iter(self.read), None) or next(iter(self.replies))
       self.discard((oldest,))
     self.cursor += 1
-    self.receipts[entry.cmd.run, entry.clone].append((self.cursor, req_id, len(reply.body) if reply.ok else None))
+    self.receipts[entry.run, entry.clone].append((self.cursor, req_id, len(reply.body) if reply.ok else None))
 
   def discard(self, ids):
     for req in ids:
@@ -85,7 +108,7 @@ class SampleReplies:
 
   def gc(self, now: float, runs) -> None:
     for key in tuple(self.receipts):
-      if (row := runs.get(key[0])) is None or not row.live:
+      if (row := runs.get(key[0])) is None or row.deleted_at:
         del self.receipts[key]
     self.discard([k for k, (_, exp) in self.replies.items() if exp <= now])
     self.seen = {k: v for k, v in self.seen.items() if v[1] > now}

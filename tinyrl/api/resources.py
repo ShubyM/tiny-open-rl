@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -17,8 +17,7 @@ from fastapi import APIRouter, Body, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 
 from tinyrl.control import catalog
-from tinyrl.control.catalog import iso, page, public, user_metadata
-from tinyrl.types import Checkpoint
+from tinyrl.control.catalog import iso, user_metadata
 
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
 
@@ -82,21 +81,6 @@ class Transfer:
       except BaseException:
         self.finishing = None
         raise
-
-
-async def checkpoint_meta(checkpoint) -> dict:
-  if checkpoint is None:
-    return {}
-  if not checkpoint.meta.get("legacy_header"):
-    return checkpoint.meta
-  # The old checkpoint rows kept the model description only in the immutable safetensors header.
-  from tinyrl.storage.store import Store
-
-  try:
-    meta = await asyncio.to_thread(lambda: Store().read_meta(checkpoint.version))
-  except (OSError, IndexError, ValueError):
-    return {}
-  return Checkpoint.model_info(meta)
 
 
 class Resources:
@@ -179,9 +163,11 @@ def install_resources(api: FastAPI, ledger, *, store=None):
 
   @router.get("/sessions")
   async def list_sessions(limit: int = 20, offset: int = 0, access_scope: str = "owned"):
-    ids = sorted(ledger.sessions, key=lambda sid: (-ledger.sessions[sid]["created"], sid))
-    start = max(0, offset)
-    return {"sessions": ids[start : start + max(0, limit)]}
+    rows = ledger.db.conn.execute(
+      "SELECT id FROM sessions ORDER BY created DESC,id LIMIT ? OFFSET ?",
+      (max(0, limit), max(0, offset)),
+    )
+    return {"sessions": [sid for (sid,) in rows]}
 
   @router.get("/sessions/{session_id}")
   async def session(session_id: str, access_scope: str = "owned"):
@@ -233,13 +219,11 @@ def install_resources(api: FastAPI, ledger, *, store=None):
 
   @router.get("/training_runs/{run}/checkpoints")
   async def list_checkpoints(run: str):
-    return {"checkpoints": [public(c) for c in ledger.list_checkpoints(run)]}
+    return catalog.checkpoints(ledger, run)
 
   @router.get("/checkpoints")
   async def all_checkpoints(limit: int = 100, offset: int = 0):
-    result = page("checkpoints", ledger.list_checkpoints(), limit, offset)
-    result["checkpoints"] = [public(c) for c in result["checkpoints"]]
-    return result
+    return catalog.checkpoints(ledger, limit=limit, offset=offset)
 
   @router.post("/sessions/search")
   @router.post("/checkpoints/search")
@@ -253,9 +237,7 @@ def install_resources(api: FastAPI, ledger, *, store=None):
   @router.post("/training_runs/{run}/checkpoints/{cid:path}/publish")
   @router.delete("/training_runs/{run}/checkpoints/{cid:path}/publish")
   async def publish_checkpoint(run: str, cid: str, request: Request):
-    if not ledger.modify_checkpoint(
-      f"tinker://{run}/{cid}", lambda c: replace(c, meta=c.meta | {"public": request.method == "POST"})
-    ):
+    if not ledger.publish_checkpoint(f"tinker://{run}/{cid}", request.method == "POST"):
       raise HTTPException(404, f"no checkpoint {cid} in {run}")
 
   @router.put("/training_runs/{run}/checkpoints/{cid:path}/ttl")

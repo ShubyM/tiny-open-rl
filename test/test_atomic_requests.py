@@ -1,7 +1,6 @@
 import asyncio
 import sqlite3
 import time
-from unittest.mock import patch
 
 from test.helpers import BusTest
 from tinyrl.control.ledger import Ledger
@@ -14,20 +13,31 @@ class TestAtomicRequests(BusTest):
   async def test_first_request_and_its_model_are_one_transaction(self):
     run = Run("model", "base", 2)
     conn = self.bus.db.conn
-    conn.execute(
-      "CREATE TEMP TRIGGER fail BEFORE INSERT ON history WHEN NEW.id GLOB 's:*' BEGIN SELECT RAISE(ABORT,'failed'); END"
-    )
+    conn.execute("CREATE TEMP TRIGGER fail BEFORE INSERT ON dedup BEGIN SELECT RAISE(ABORT,'failed'); END")
     with self.assertRaises(sqlite3.IntegrityError):
       self.bus.submit_command(run, Op.CREATE_MODEL, {}, -1)
     self.assertIsNone(self.bus.model(run.id))
     self.assertFalse(self.bus.events)
-    self.assertFalse(self.bus.inbox)
+    self.assertFalse(self.bus.one("SELECT id FROM pending LIMIT 1"))
     conn.execute("DROP TRIGGER fail")
     req = self.bus.submit_command(run, Op.CREATE_MODEL, {}, -1)
     other = Ledger(self.db_path)
     self.addAsyncCleanup(other.aclose)
     self.assertEqual(other.submit_command(run, Op.CREATE_MODEL, {}, -1), req)
-    self.assertEqual(list(other.inbox), [req])
+    self.assertEqual([c.id for c in other.sql("SELECT id FROM pending")], [req])
+
+  def test_first_sampler_request_over_budget_leaves_no_session_or_receipt(self):
+    from unittest.mock import patch
+
+    from tinyrl.control.samples import QueueFullError
+
+    run = Run("samp-test", "base", 2, role=Role.SAMPLER)
+    with patch("tinyrl.control.samples.SAMPLE_QUEUE_BYTES", 1), self.assertRaises(QueueFullError):
+      self.bus.submit_command(run, Op.SAMPLE, b"large", seq_id=1)
+    self.assertIsNone(self.bus.model(run.id))
+    self.assertIsNone(self.bus.seen_request(run.id, 1))
+    self.assertFalse(self.bus.events)
+    self.assertFalse(self.bus.inbox.by_id)
 
   async def test_settling_a_sample_is_atomic_and_only_its_clone_wakes_up(self):
     run = Run("samp-test", "base", 2, role=Role.SAMPLER, account="team")
@@ -39,13 +49,18 @@ class TestAtomicRequests(BusTest):
     await asyncio.sleep(0)
     reply = Reply(True, "application/json", b"{}", {"sequence": ("object", 0, 41)})
     charge = Charge(busy_ms=5, gpu_ms=5)
-    with patch.object(self.bus, "flush", side_effect=sqlite3.IntegrityError("simulated commit failure")):
+    self.bus.sql(
+      "CREATE TEMP TRIGGER reject_account BEFORE INSERT ON accounts BEGIN SELECT RAISE(ABORT,'simulated commit failure'); END"
+    )
+    try:
       with self.assertRaises(sqlite3.IntegrityError):
         self.bus.settle(req, owner, Completion(reply, charge))
+    finally:
+      self.bus.sql("DROP TRIGGER reject_account")
     self.assertFalse(any(w.done() for w in watchers))
     self.assertFalse(self.bus.db.read_stability({"sequence"}, time.time()))
-    self.assertFalse(self.bus.inbox.samples.replies)
-    self.assertEqual(self.bus.runs[run.id].counters["cmds"], 0)
+    self.assertFalse(self.bus.inbox.results.replies)
+    self.assertEqual(self.bus.get_run(run.id)["cmds"], 0)
     self.assertTrue(self.bus.settle(req, owner, Completion(reply, charge)))
     self.assertFalse(self.bus.settle(req, owner, Completion(reply, charge)))
     (other, _), (matched, cursor) = await asyncio.gather(*watchers)
@@ -95,8 +110,8 @@ class TestAtomicRequests(BusTest):
     self.assertTrue(self.bus.finish("east", "boot", grant.worker, req, OK, Charge(busy_ms=8, gpu_ms=8), revision=req))
     self.assertFalse(self.bus.finish("east", "boot", grant.worker, req, OK, revision=req))
     self.assertEqual(await self.bus.wait_for_reply(req, 0), cancelled)
-    row = self.bus.runs[run.id]
-    self.assertEqual((row.source.revision, row.counters["steps"], row.counters["cmds"]), (req, 1, 1))
+    row = self.bus.record(run.id)
+    self.assertEqual((row.revision, row.steps, row.cmds), (req, 1, 1))
     self.assertFalse(self.bus.detach("east", "boot", grant.worker, run.id, "old", revision="old"))
     view = NodeStatus(1, workers={grant.worker: LocalWorker(current=(0,), loaded={run.id: Residency(False)})})
     [next_grant] = (await self.bus.take("east", "boot", view)).grants
@@ -107,15 +122,15 @@ class TestAtomicRequests(BusTest):
     req = self.bus.submit_command(run, Op.CREATE_MODEL, {})
     conn = self.bus.db.conn
     conn.execute(
-      "CREATE TEMP TRIGGER lock_runs BEFORE INSERT ON kv WHEN new.ns='runs' BEGIN SELECT raise(ABORT,'rewrote the model'); END"
+      "CREATE TEMP TRIGGER lock_runs BEFORE UPDATE OF status,owner_wid,owner_node,owner_boot,snapshot,revision ON training_runs BEGIN SELECT raise(ABORT,'rewrote the model'); END"
     )
     [grant] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    self.assertIsNone(self.bus.runs[run.id].owner)
+    self.assertIsNone(self.bus.record(run.id).owner)
     self.assertEqual(self.bus.get_run(run.id)["owner"], [grant.worker, "east", "boot"])
     conn.execute("DROP TRIGGER lock_runs")
     self.assertTrue(self.bus.finish("east", "boot", grant.worker, req, OK, revision=req))
-    self.assertEqual(self.bus.runs[run.id].source.revision, req)
-    self.assertEqual(self.bus.inbox.depth(run.id), 0)
+    self.assertEqual(self.bus.record(run.id).revision, req)
+    self.assertEqual(len(list(self.bus.inbox.rows(run.id))), 0)
 
   async def test_sample_cancellation_wakes_a_node_already_waiting_for_its_next_grant(self):
     from tinyrl.types import LocalWorker
@@ -154,10 +169,10 @@ class TestAtomicRequests(BusTest):
       req = self.bus.submit_command(run, Op.SAMPLE, {})
       self.assertTrue(self.bus.settle(req, None, Completion(OK)))
     self.bus.delete_run("samp-deleted")
-    self.assertNotIn(("samp-deleted", 0), self.bus.inbox.samples.receipts)
-    del self.bus.runs["samp-orphan"]
+    self.assertNotIn(("samp-deleted", 0), self.bus.inbox.results.receipts)
+    del self.bus.inbox.sessions["samp-orphan"]
     self.bus.maintain()
-    self.assertEqual(set(self.bus.inbox.samples.receipts), {("samp-live", 0)})
+    self.assertEqual(set(self.bus.inbox.results.receipts), {("samp-live", 0)})
 
   async def test_waiting_reader_sees_another_ledger_commit_without_loading_its_request_history(self):
     other = Ledger(self.db_path)

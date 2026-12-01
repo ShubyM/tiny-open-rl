@@ -57,16 +57,16 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
       "record_stability_info": True,
     }
     rid = ledger.submit_command("sample", Op.SAMPLE, json.dumps(job).encode())
-    cmd = ledger.inbox.ready("sample")[None].cmd
+    cmd = ledger.inbox.work(ledger.inbox.ready(ledger.model("sample"))[None]).cmd
     worker = Sampler("base", True, engine=AsyncMock())
     worker.running = AsyncMock()
     worker.running.sample.side_effect = [Out([Seq([t], [-1.0], [{t: -1.0}], False)], []) for t in (1, 2)]
     previous, current = ("w1", "a", "b1"), ("w2", "b", "b2")
 
-    ledger.inbox.claim(ledger.inbox[rid], previous, ())
+    ledger.claim(ledger.inbox.get(rid), previous, ())
     early = await worker.execute(cmd)
-    ledger.inbox.reclaim(lambda entry: entry.owner == previous)
-    retried = ledger.inbox.claim(ledger.inbox[rid], current, ())
+    ledger.inbox.reclaim(*previous[1:])
+    retried = ledger.claim(ledger.inbox.get(rid), current, ())
     winner = await worker.execute(cmd)
     self.assertTrue(ledger.settle(rid, current, Completion(winner, attempt=retried.attempt)))
     self.assertFalse(ledger.settle(rid, previous, Completion(early)))
@@ -78,5 +78,5 @@ class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):
     sid = f"{rid}:0"
     ledger.create_run(Run("train", "base", 8))
     req = ledger.submit_command("train", Op.FORWARD_BACKWARD, b"", stability_refs={sid})
-    ids, _ = wire.unpack_stability(ledger.inbox.work(ledger.inbox[req]).cmd.stability[sid])
+    ids, _ = wire.unpack_stability(ledger.inbox.work(ledger.inbox.get(req)).cmd.stability[sid])
     self.assertEqual(ids.tolist(), [[2]])

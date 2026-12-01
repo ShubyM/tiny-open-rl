@@ -15,6 +15,7 @@ from tinyrl.types import (
   Residency,
   Role,
   Run,
+  entry_sort_key,
 )
 
 
@@ -23,14 +24,16 @@ class TestDirectScheduler(unittest.IsolatedAsyncioTestCase):
     def fifo(ledger, node):
       if not ledger.nodes[node].status.gpus or any(ledger.inbox.owned()):
         return NodePlan()
-      call = min((head for rid in ledger.runs if (head := ledger.inbox.head(rid))), key=lambda c: c.seq, default=None)
+      call = min(
+        (head for run in ledger.state().jobs.values() for head in ledger.inbox.ready(run).values()),
+        key=lambda c: entry_sort_key(c.entry_id),
+        default=None,
+      )
       if not call:
         return NodePlan()
       owner = ("custom-worker", node, ledger.nodes[node].boot_id)
-      run = ledger.runs[call.cmd.run].run
-      work = (
-        [ledger.inbox.claim(call, owner, (0,))] if call.sample else ledger.grant_training(call.cmd.run, owner, (0,))
-      )
+      run = ledger.model(call.run)
+      work = [item] if (item := ledger.claim(call, owner, (0,))) else []
       return NodePlan([Grant(owner[0], run.spec, (0,), tuple(work))])
 
     ledger = Ledger(":memory:", scheduler=fifo)
@@ -57,7 +60,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     return await self.ledger.take(node, "boot", NodeStatus(capacity, workers=workers or {}, staged=versions))
 
   def submit(self, run, op=Op.OPTIM_STEP):
-    if run.id not in self.ledger.runs:
+    if self.ledger.model(run.id) is None:
       self.ledger.create_run(run)
     return self.ledger.submit_command(run.id, op, b"{}")
 
@@ -70,7 +73,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     [grant] = (await self.pull("wide", 2)).grants
     self.assertEqual(grant.gpus, (0, 1))
     self.assertEqual(self.ledger.state().home, {"wide": grant.worker})
-    self.assertNotIn("home", self.ledger.meta.get("plan", {}))
+    self.assertFalse(self.ledger.one("SELECT 1 FROM sqlite_master WHERE name='home'"))
 
   async def test_full_model_and_its_sampler_prefer_a_shared_host_with_room(self):
     await self.pull("a", 1)
@@ -103,7 +106,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
       for r in ("x", "y"):
         uri = f"tinker://parent/sampler_weights/{r}"
         with self.ledger.db:
-          self.ledger.checkpoints[uri] = Checkpoint(uri, r, 0)
+          self.ledger.put_checkpoint(Checkpoint(uri, r, 0))
         self.submit(Run(r, "m", 0, role=Role.SAMPLER, model_path=uri), Op.SAMPLE)
       [one] = (await self.pull("a", 1, versions=("x", "y"))).grants
       [two] = (await self.pull("b", 1, versions=("x", "y"))).grants
@@ -192,7 +195,7 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(self.ledger.finish("n", "boot", x.worker, e, Reply(True, "json", b"{}"), revision=e))
     ex = LocalWorker(spec=x.spec, current=(0,), bound=(0,), loaded={exclusive.id: Residency(revision=e)})
     request = self.submit(busy)
-    [b] = self.ledger.grant_training(busy.id, ("busy", "n", "boot"), (3,))
+    b = self.ledger.claim(self.ledger.inbox.head(busy.id), ("busy", "n", "boot"), (3,))
     self.assertEqual(b.cmd.request_id, request)
     running = LocalWorker(spec=busy.spec, current=(3,), bound=(3,), holding=(request,))
     self.submit(gang)

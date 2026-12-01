@@ -64,11 +64,11 @@ def rank_runs(heads: list[Cmd], ready_lag, service: dict[str, float], exclusive=
 def admit_samples(heads, queued, account, ready_lag, service, spec, held, active):
   """Split this engine's available sequence slots across accounts and compatible immutable weights."""
   groups = defaultdict(deque)
-  streams = {head.cmd.run: head for head in heads}
-  for r in rank_runs([h.cmd for h in heads], ready_lag, service):
+  streams = {head.run: head for head in heads}
+  for r in rank_runs(heads, ready_lag, service):
     groups[account(r)].append(iter(queued(streams[r])))
   versions = {c.version for c in held if c.version is not None or not spec.lora}
-  counts = Counter(account(c.cmd.run) for c in active)
+  counts = Counter(account(c.run) for c in active)
   slots = types.MAX_SEQS - len(held)
   priority = [(counts.get(a, 0), i, a) for i, a in enumerate(groups)]
   heapify(priority)

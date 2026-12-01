@@ -361,7 +361,7 @@ class TestSampler(BusTest):
     await node.bind("sampler", "high", "low")
     req_low = self.bus.submit_command("low", Op.SAMPLE, json.dumps(JOB | {"prompt": [1]}).encode())
     req_high = self.bus.submit_command("high", Op.SAMPLE, json.dumps(JOB | {"prompt": [2]}).encode())
-    self.bus.service["bob"] = 1000.0
+    self.bus.sql("INSERT INTO accounts(id,service) VALUES(?,?)", ("bob", 1000.0))
     self.pump(node)
     self.assertTrue((await self.bus.wait_for_reply(req_high, 5)).ok)
     self.assertTrue((await self.bus.wait_for_reply(req_low, 5)).ok)

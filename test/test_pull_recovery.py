@@ -260,7 +260,8 @@ time.sleep(60)
     with tempfile.TemporaryDirectory() as root:
       folder = Path(root, "version-a")
       folder.mkdir()
-      self.node.staged = {"version-a": str(folder)}
+      self.node.wanted = {"version-a"}
+      self.node.store.cached_folder.side_effect = lambda _: str(folder) if folder.is_dir() else None
       folder.rmdir()
       self.node.open_model = Mock()
       self.node.apply(NodePlan([sample]))
@@ -268,6 +269,15 @@ time.sleep(60)
       self.control.take = AsyncMock(return_value=NodePlan())
       await self.node.step_once()
       self.assertFalse(self.control.take.await_args.args[2].staged)
+
+  async def test_completed_checkpoints_fall_out_of_heartbeats_when_the_queue_moves_on(self):
+    self.node.store.cached_folder.side_effect = lambda v: "/cache/" + v
+    self.node.apply(NodePlan(stage=("used", "still-needed")))
+    self.control.take = AsyncMock(return_value=NodePlan(stage=("still-needed",)))
+    await self.node.step_once()
+    await self.node.step_once()
+    reports = [set(call.args[2].staged) for call in self.control.take.await_args_list]
+    self.assertEqual(reports, [{"used", "still-needed"}, {"still-needed"}])
 
   async def test_detach_during_a_claim_preserves_resident_revision_for_replay(self):
     model = SimpleNamespace(call=AsyncMock(return_value="snap"), close=AsyncMock(), proc=None)
@@ -278,7 +288,7 @@ time.sleep(60)
     ledger.create_run(Run("a", "base", 0))
     ledger.submit_command("a", Op.OPTIM_STEP, {})
     owner = "w", self.node.id, self.node.boot_id
-    self.assertTrue(ledger.grant_training("a", owner, (0,)))
+    self.assertTrue(ledger.claim(ledger.inbox.head("a"), owner, (0,)))
     self.control.take = ledger.take
     self.node.swept = float("inf")
     task = self.node.start(local.tasks, None, self.node.release(local, DetachRun("a")))
@@ -290,7 +300,7 @@ time.sleep(60)
         await task
     model.call.assert_awaited_once()
     [held] = ledger.state().procs["w"].claims
-    self.assertEqual((held.cmd.run, held.block), ("a", (0,)))
+    self.assertEqual((held.run, held.block), ("a", (0,)))
     self.assertEqual(local.loaded["a"].revision, "a/1")
 
   async def test_early_transport_timeout_preserves_boot_and_empty_sweep_collects_all_objects(self):
@@ -407,7 +417,7 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     plan = await self.bus.take("east", "boot", NodeStatus(1))
     self.assertFalse(plan.grants)
     self.assertFalse((await self.bus.wait_for_reply(second, 0)).ok)
-    self.assertEqual(self.bus.runs["r"].status, RunStatus.LOST)
+    self.assertEqual(self.bus.record("r").status, RunStatus.LOST)
 
   async def test_unseen_grant_for_dirty_state_is_failed_after_its_process_disappears(self):
     self.bus.create_run(Run("r", "tiny", 8))
@@ -422,7 +432,7 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     plan = await self.bus.take("east", "boot", NodeStatus(1))
     self.assertFalse(plan.grants)
     self.assertFalse((await self.bus.wait_for_reply(second, 0)).ok)
-    self.assertEqual(self.bus.runs["r"].status, RunStatus.LOST)
+    self.assertEqual(self.bus.record("r").status, RunStatus.LOST)
 
   async def test_equal_boot_strings_on_different_hosts_survive_replacement_and_restart(self):
     for host in ("east", "west"):
@@ -446,15 +456,15 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     self.bus.create_run(Run("r", "tiny", 8))
     req = self.bus.submit_command("r", Op.OPTIM_STEP, b"{}")
     [grant] = (await self.bus.take("east", "boot", NodeStatus(1))).grants
-    self.bus.db.conn.execute("""CREATE TRIGGER fail_release BEFORE DELETE ON kv WHEN old.ns='cmds'
+    self.bus.db.conn.execute("""CREATE TRIGGER fail_release BEFORE DELETE ON commands
       BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
     with self.assertRaises(sqlite3.IntegrityError):
       self.bus.expire_node("east", "boot")
     self.assertIn("east", self.bus.nodes)
-    self.assertEqual(self.bus.meta["live_boots"], {"east": "boot"})
-    self.assertFalse(self.bus.meta.get("expired_boots"))
+    self.assertEqual(dict(self.bus.sql("SELECT id,boot FROM live_nodes")), {"east": "boot"})
+    self.assertFalse(self.bus.one("SELECT 1 FROM fenced"))
     self.assertIsNone(self.bus.inbox.read_reply(req, False, 1))
-    self.assertEqual(self.bus.inbox[req].owner, (grant.worker, "east", "boot"))
+    self.assertEqual(self.bus.inbox.get(req).owner, (grant.worker, "east", "boot"))
     self.bus.db.conn.execute("DROP TRIGGER fail_release")
     self.bus.expire_node("east", "boot")
     self.assertFalse((await self.bus.wait_for_reply(req, 0)).ok)

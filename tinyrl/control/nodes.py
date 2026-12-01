@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+import msgspec
+
 from tinyrl.helpers import LEASE_MS
 from tinyrl.types import FencedError, NodeStatus
 
@@ -19,33 +21,33 @@ class Node:
 
 
 class NodeTable(dict[str, Node]):
-  def __init__(self, meta, owners):
-    self.meta = meta
-    restored = {owner[1]: owner[2] for owner in owners if owner} | meta.get("live_boots", {})
+  def __init__(self, db):
+    self.db = db
     grace = time.monotonic() + LEASE_MS / 1000
-    super().__init__((nid, Node(boot, grace, NodeStatus(0))) for nid, boot in restored.items())
+    super().__init__((n, Node(boot, grace, NodeStatus(0))) for n, boot in db.sql("SELECT id,boot FROM live_nodes"))
+
+  def boot(self, n):
+    return row[0] if (row := self.db.one("SELECT boot FROM live_nodes WHERE id=?", (n,))) else None
 
   def expired(self):
     now = time.monotonic()
     return [(nid, n.boot_id) for nid, n in self.items() if n.until <= now]
 
   def check_fence(self, node_id, boot_id):
-    denied = self.meta.get("expired_boots", ())
-    if boot_id in denied or [node_id, boot_id] in denied:  # legacy fences contained only the boot
+    if self.db.one(
+      "SELECT 1 FROM fenced WHERE boot_id IN (?,?)", (boot_id, msgspec.msgpack.encode((node_id, boot_id)))
+    ):
       raise FencedError(f"fenced boot {node_id}/{boot_id}")
 
-  def mark_fenced(self, node_id, boot_id):
-    live = self.meta.get("live_boots", {})
-    if live.get(node_id) == boot_id:
-      self.meta["live_boots"] = {n: b for n, b in live.items() if n != node_id}
-    denied, pair = self.meta.get("expired_boots", []), [node_id, boot_id]
-    if pair not in denied and boot_id not in denied:
-      self.meta["expired_boots"] = [*denied[-(MAX_EXPIRED_BOOTS - 1) :], pair]
+  def mark_fenced(self, node, boot):
+    self.db.sql("DELETE FROM live_nodes WHERE id=? AND boot=?", (node, boot))
+    self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgspec.msgpack.encode((node, boot)),))
+    self.db.sql("DELETE FROM fenced WHERE seq<=(SELECT max(seq)-? FROM fenced)", (MAX_EXPIRED_BOOTS,))
 
   def fence(self, node_id, boot_id) -> Node | None:
     self.check_fence(node_id, boot_id)
     cur = self.get(node_id)
-    if (cur and cur.boot_id != boot_id) or self.meta.get("live_boots", {}).get(node_id, boot_id) != boot_id:
+    if (cur and cur.boot_id != boot_id) or self.boot(node_id) not in (None, boot_id):
       raise FencedError(f"superseded boot {node_id}/{boot_id}")
     if cur:
       cur.until = time.monotonic() + LEASE_MS / 1000

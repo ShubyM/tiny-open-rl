@@ -287,7 +287,7 @@ class TestRegistry(BusTest):
     other = Checkpoint("tinker://r/weights/keep", "keep", 1, time=1.0)
     with self.bus.db:
       for row in (saved, other):
-        self.bus.checkpoints[row.uri] = row
+        self.bus.put_checkpoint(row)
     self.assertEqual(self.bus.checkpoint_version(saved.uri), "saved")
     self.assertEqual(self.bus.checkpoint_version(other.uri), "keep")
     self.assertTrue(self.bus.set_checkpoint_ttl(saved.uri, -1))

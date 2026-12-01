@@ -68,18 +68,18 @@ class TestLocalQuantum(unittest.TestCase):
     queues = {
       run: [Cmd(run, f"{i}-{j}", Op.SAMPLE, b"{}") for j in range(3)] for i, run in enumerate(("a1", "a2", "a3", "b1"))
     }
-    from tinyrl.control.inbox import Call
+    from tinyrl.control.inbox import Sample
     from tinyrl.types import WorkerSpec
 
     versions = {"a1": "v1", "a2": "v1", "a3": "v2", "b1": "v1"}
-    rows = {r: [Call(cmd, i, version=versions[r]) for i, cmd in enumerate(q)] for r, q in queues.items()}
+    rows = {r: [Sample(r, cmd.entry_id, cmd.body, cmd.cost, versions[r], 0) for cmd in q] for r, q in queues.items()}
     heads = [q[0] for q in rows.values()]
 
     def admit(n, active=()):
       with mock.patch("tinyrl.types.MAX_SEQS", n), mock.patch("tinyrl.types.MAX_LORAS", 1):
         items = admit_samples(
           heads,
-          lambda h: rows[h.cmd.run],
+          lambda h: rows[h.run],
           lambda r: r[0],
           lambda _: 0,
           {},
@@ -87,7 +87,7 @@ class TestLocalQuantum(unittest.TestCase):
           [],
           active,
         )
-      return [c.cmd.run for c in items]
+      return [c.run for c in items]
 
     self.assertEqual(admit(4), ["a1", "a2", "b1", "b1"])
     self.assertEqual(admit(3, rows["a1"][:2]), ["a1", "b1", "b1"])
@@ -190,30 +190,33 @@ class TestMultiNodeExecution(BusTest):
     raise AssertionError(f"no live owner found for {run}")
 
   async def test_the_plan_is_written_only_when_it_changes(self):
-    from tinyrl.control.db import Table
     from tinyrl.types import NodeStatus
 
     await self.bus.take("n", "bn", NodeStatus(1))
     self.bus.create_run(Run("r", "tiny", 4, lora=LORA, account="acct"))
-    writes, orig_set = 0, Table.__setitem__
-
-    def count_writes(tbl, k, v):
-      nonlocal writes
-      if tbl is self.bus.meta and k == "plan":
-        writes += 1
-      orig_set(tbl, k, v)
-
-    with mock.patch.object(Table, "__setitem__", count_writes):
-      self.bus.maintain()  # the run gets a process, and the process a node
-      self.bus.maintain()  # nothing changed
-      self.bus.service["acct"] = self.bus.service.get("acct", 0.0) + 5.0
-      self.bus.maintain()  # account service moved
+    writes = []
+    self.bus.db.conn.set_trace_callback(
+      lambda stmt: writes.append(stmt) if "INSERT INTO accounts(id,lag,seen)" in stmt else None
+    )
+    try:
+      self.bus.maintain()
+      self.bus.maintain()
+      self.assertFalse(writes)
+      for expected in (1, 2):
+        self.bus.sql(
+          "INSERT INTO accounts(id,service) VALUES('acct',5) ON CONFLICT(id) DO UPDATE SET service=service+5"
+        )
+        self.bus.maintain()
+        self.assertEqual(len(writes), expected)
+        self.bus.maintain()
       self.bus.create_run(Run("r2", "tiny", 4, lora=LORA, account="acct"))
-      self.bus.maintain()  # a run joined the process
+      self.bus.maintain()
       self.bus.nodes.pop("n", None)
-      await self.bus.take("m", "bm", NodeStatus(1))  # the process moved to m
-    self.assertEqual(writes, 2)
-    self.assertTrue({"home", "procs", "made"}.isdisjoint(self.bus.meta["plan"]))
+      await self.bus.take("m", "bm", NodeStatus(1))
+      self.assertEqual(len(writes), 2)
+    finally:
+      self.bus.db.conn.set_trace_callback(None)
+    self.assertTrue({"home", "procs", "made"}.isdisjoint(r.name for r in self.bus.sql("PRAGMA table_info(accounts)")))
 
   async def test_new_node_rebalances_mid_accumulation_with_exact_model_parameters(self):
     opt = json.dumps({"adam_params": {"learning_rate": 1e-2}}).encode()

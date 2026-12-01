@@ -1,188 +1,190 @@
-"""Pending calls keep a FIFO position per model and a physical owner until settlement."""
+"""Commands retain the PR139 row from submission until their fenced settlement."""
 
-from __future__ import annotations
-
-import itertools
 import time
-from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from itertools import chain
 
 import msgspec
 
 from tinyrl.control import samples
-from tinyrl.control.db import Table
-from tinyrl.types import Cmd, Op, Owner, Reply, Work
+from tinyrl.types import Cmd, Op, Reply, Work
+
+COLUMNS = (
+  "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,attempt,cancelled"
+)
 
 
 @dataclass
-class Call:
-  cmd: Cmd
-  seq: int
-  uri: str | None = None
-  owner: Owner | None = None
-  snapshot: str | None = None
-  version: str | None = None
-  block: tuple[int, ...] = ()
-  claimed_at: float = 0.0
-  cancelled: bool = False
+class Sample:
+  run: str
+  entry_id: str
+  body: bytes
+  cost: int
+  version: str | None
+  clone: int
+  owner: tuple | None = None
+  block: tuple = ()
+  claimed_at: float = 0
   attempt: int = 0
-  clone: int = 0
+  op = Op.SAMPLE
+  sample = True
+  snapshot = None
+  cancelled = False
 
   @property
-  def sample(self):
-    return self.cmd.op == Op.SAMPLE
+  def id(self):
+    return f"{self.run}/{self.entry_id}"
+
+  @property
+  def owner_wid(self):
+    return self.owner[0] if self.owner else None
 
 
-class Inbox(Table):
-  """Active calls indexed by request ID, immutable model version and physical owner."""
+class Inbox:
+  def __init__(self, db):
+    self.db, self.sql = db, db.sql
+    self.by_id, self.active = {}, {}
+    self.sessions, self.results = {}, samples.SampleReplies()
+    self.queued_bytes = 0
+    self.sql(f"CREATE TEMP VIEW pending AS SELECT {COLUMNS},0 AS sample FROM commands")
 
-  def __init__(self, db, losses):
-    self.streams, self.active = defaultdict(lambda: defaultdict(dict)), {}
-    self.losses, self.samples, self.queued_bytes = losses, samples.SampleReplies(), 0
-    super().__init__(db, "cmds", Call, volatile=lambda call: call.sample)
-
-  def reload(self):
-    super().reload()
-    self.streams.clear()
-    # Rebuilding a durable index never reorders the still-active RAM grants.
-    self.active = {k: c for k, c in self.active.items() if c.sample}
-    for key, call in sorted(self.items(), key=lambda entry: entry[1].seq):
-      self.index(key, call)
-
-  def index(self, key, call):
-    self.streams[call.cmd.run][call.version if call.sample else None][key] = call
-    if call.owner:
-      self.active[key] = call
-
-  def __setitem__(self, key, call):
-    super().__setitem__(key, call)
-    self.index(key, call)
+  def get(self, req):
+    return self.by_id.get(req) or self.db.one("SELECT * FROM pending WHERE id=?", (req,))
 
   def rows(self, run):
-    return itertools.chain.from_iterable(stream.values() for stream in self.streams.get(run, {}).values())
-
-  def depth(self, run):
-    return sum(map(len, self.streams.get(run, {}).values()))
+    if session := self.sessions.get(run):
+      return chain.from_iterable(stream.values() for stream in session.streams.values())
+    return self.sql("SELECT * FROM pending WHERE run=? ORDER BY seq", (run,))
 
   def owned(self):
-    return self.active.values()
+    return chain(
+      self.active.values(), self.sql("SELECT * FROM pending WHERE owner_wid IS NOT NULL ORDER BY claimed_at,seq")
+    )
 
   def head(self, run):
-    return next(self.rows(run), None)
+    if run in self.sessions:
+      return next(self.rows(run), None)
+    return self.db.one("SELECT * FROM pending WHERE run=? ORDER BY seq LIMIT 1", (run,))
 
   def ready(self, run):
-    """Return the first claimable call per immutable version; a claimed trainer head holds its whole FIFO."""
-    ready = {}
-    for version, stream in self.streams.get(run, {}).items():
-      head = next(iter(stream.values()))
-      if head.owner and head.sample:
-        head = next((c for c in stream.values() if not c.owner), None)
-      if head and not head.owner:
-        ready[version] = head
-    return ready
+    if run.role != "sampler":
+      c = self.head(run.id)
+      return {None: c} if c and c.owner is None else {}
+    return {
+      v: head
+      for v, stream in self.sessions[run.id].streams.items()
+      if (head := next((c for c in stream.values() if not c.owner), None))
+    }
 
   def queued(self, head):
-    stream = self.streams[head.cmd.run][head.version]
-    return (c for c in stream.values() if not c.owner)
+    return (c for c in self.sessions[head.run].streams[head.version].values() if not c.owner)
 
-  def held(self, owner):
-    return [c for c in self.owned() if c.owner == owner]
+  def remove_sample(self, c):
+    self.queued_bytes -= len(c.body)
+    del self.by_id[c.id]
+    self.active.pop(c.id, None)
+    streams = self.sessions[c.run].streams
+    del streams[c.version][c.id]
+    if not streams[c.version]:
+      del streams[c.version]
 
-  def versions(self):
-    roots = {v for c in self.values() for v in (c.version, c.snapshot) if v}
-    roots.update(
-      ref[0] for c in self.values() for ref in (c.cmd.stability or {}).values() if not isinstance(ref, bytes)
-    )
-    return roots
+  def seen(self, run, client, sample):
+    if client is not None:
+      if sample:
+        hit = self.results.seen.get(f"{run}:{client}")
+        return hit[0] if hit and hit[1] > time.time() else None
+      row = self.db.one(
+        "SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run, client, time.time())
+      )
+      return row[0] if row else None
 
-  def seen_id(self, run, seq, sample):
-    if seq is None:
-      return None
-    if not sample:
-      return self.db.recall(f"s:{run}:{seq}", str)
-    hit = self.samples.seen.get(f"{run}:{seq}")
-    return hit[0] if hit and hit[1] > time.time() else None
-
-  def submit(self, cmd, seq, client, ttl, uri=None, refs=None, version=None):
-    call = Call(cmd, seq, uri, version=version, clone=max(0, client or 0) // 1_000_000_000)
-    if call.sample:
+  def submit(self, cmd, seq, client, ttl, uri, pins, version, session):
+    ram = cmd.op == Op.SAMPLE
+    if ram:
       if self.queued_bytes + len(cmd.body) > samples.SAMPLE_QUEUE_BYTES:
         raise samples.QueueFullError("sampling queue memory limit reached")
+      c = Sample(cmd.run, cmd.entry_id, cmd.body, cmd.cost, version, max(0, client or 0) // 1_000_000_000)
+      self.sessions[c.run] = session
+      self.by_id[c.id] = session.streams[version][c.id] = c
       self.queued_bytes += len(cmd.body)
     else:
-      pins = self.db.read_stability(refs, time.time()) if refs else {}
-      inline = {k: v for k, v in pins.items() if isinstance(v, bytes)}
-      if inline:
-        self.db.put_blob(f"s:{cmd.request_id}", msgspec.msgpack.encode(inline))
-      self.db.put_blob(f"c:{cmd.request_id}", cmd.body)
-      call.cmd = replace(cmd, body=b"", stability={k: v for k, v in pins.items() if k not in inline} or None)
-    self[cmd.request_id] = call
-    if client is not None:
-      key, expires = f"{cmd.run}:{client}", time.time() + ttl
-      if call.sample:
-        self.samples.seen[key] = (cmd.request_id, expires)
-      else:
-        self.db.remember("s:" + key, cmd.request_id, expires)
-
-  def work(self, call, run=None):
-    cmd = call.cmd
-    if not call.sample:
-      key = cmd.request_id
-      pins = cmd.stability or {}
-      if cmd.op == Op.FORWARD_BACKWARD and (raw := self.db.get_blob(f"s:{key}")):
-        pins = pins | msgspec.msgpack.decode(raw)
-      cmd = replace(
-        cmd,
-        body=self.db.get_blob(f"c:{key}") or b"",
-        stability=pins or None,
-        custom_loss=self.losses.get(call.uri) if call.uri and cmd.op == Op.FORWARD_BACKWARD else None,
+      self.sql(
+        """INSERT INTO commands(seq,id,run_id,op,cost,uri,body,stab,version)
+        VALUES(?,?,?,?,?,?,?,?,?)""",
+        (
+          seq,
+          cmd.request_id,
+          cmd.run,
+          cmd.op,
+          cmd.cost,
+          uri,
+          cmd.body,
+          msgspec.msgpack.encode(pins) if pins else None,
+          version,
+        ),
       )
-    return Work(cmd, run, call.snapshot, call.version, call.attempt)
+    if client is not None:
+      expires = time.time() + ttl
+      if ram:
+        self.results.seen[f"{cmd.run}:{client}"] = (cmd.request_id, expires)
+      else:
+        self.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (cmd.run, client, cmd.request_id, expires))
 
-  def claim(self, call, owner, block, run=None, *, snapshot=None, version=None):
-    call.owner, call.block, call.claimed_at = owner, block, time.time()
-    if not call.sample:
-      call.snapshot, call.version = snapshot, version
-    self.save(call.cmd.request_id)
-    return self.work(call, run)
-
-  def reclaim(self, pred):
-    for c in list(self.owned()):
-      if c.sample and pred(c):
-        del self.active[c.cmd.request_id]
-        c.owner, c.block, c.claimed_at, c.attempt = None, (), 0.0, c.attempt + 1
-
-  def status(self, run):
-    rows = self.rows(run)
-    return samples.flight_status(
-      self.depth(run), [(c.cmd.request_id, c.owner[0], c.claimed_at) for c in rows if c.owner], time.time()
+  def work(self, c, run=None):
+    if c.sample:
+      return Work(Cmd(c.run, c.entry_id, Op.SAMPLE, c.body, c.cost), None, None, c.version, c.attempt)
+    body, pins, loss = self.db.one(
+      """SELECT c.body,c.stab,l.data FROM commands c LEFT JOIN custom_losses l ON l.id=c.uri AND c.op='forward_backward' WHERE c.id=?""",
+      (c.id,),
     )
+    cmd = Cmd(
+      c.run,
+      c.entry_id,
+      Op(c.op),
+      body,
+      c.cost,
+      msgspec.msgpack.decode(pins, type=dict[str, bytes | tuple[str, int, int]]) if pins else None,
+      msgspec.msgpack.decode(loss) if loss else None,
+    )
+    return Work(cmd, run, c.snapshot, c.version, c.attempt)
 
-  def remove(self, call):
-    key = call.cmd.request_id
-    del self[key]
-    self.active.pop(key, None)
-    streams = self.streams[call.cmd.run]
-    version = call.version if call.sample else None
-    del streams[version][key]
-    if not streams[version]:
-      del streams[version]
-    if not streams:
-      del self.streams[call.cmd.run]
-    if call.sample:
-      self.queued_bytes -= len(call.cmd.body)
-    else:
-      self.db.del_blob(f"c:{key}")
-      self.db.del_blob(f"s:{key}")
+  def reclaim(self, node, boot, holding=(), staged=None, drain=False):
+    for key, c in list(self.active.items()):
+      if c.owner[1:] == (node, boot) and (
+        staged is None or (key not in holding and (drain or c.version and c.version not in staged))
+      ):
+        del self.active[key]
+        c.owner, c.block, c.claimed_at, c.attempt = None, (), 0, c.attempt + 1
 
-  def store_reply(self, key, reply, ttl):
-    self.db.remember("r:" + key, reply, time.time() + ttl)
+  def versions(self, now):
+    roots = {
+      v
+      for (v,) in self.sql(
+        """SELECT version FROM pending WHERE version IS NOT NULL UNION SELECT snapshot FROM pending WHERE snapshot IS NOT NULL
+       UNION SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>?""",
+        (now,),
+      )
+    }
+    for (raw,) in self.sql("SELECT stab FROM commands WHERE stab IS NOT NULL"):
+      roots.update(ref[0] for ref in msgspec.msgpack.decode(raw).values() if not isinstance(ref, bytes))
+    return roots | {c.version for c in self.by_id.values() if c.version}
+
+  def consume(self, req, owner, attempt):
+    """Consume one durable claim, or identify the matching process-local claim before committing its bill."""
+    if req in self.by_id:
+      c = self.by_id[req]
+      return c if (c.owner, c.attempt) == (owner, attempt) else None
+    return self.db.one(
+      f"""DELETE FROM commands WHERE id=? AND attempt=? AND owner_wid IS ? AND owner_node IS ? AND owner_boot IS ?
+        RETURNING {COLUMNS},0 AS sample""",
+      (req, attempt, *(owner or (None, None, None))),
+    )
 
   def read_reply(self, req, sample, ttl):
     if sample:
-      return self.samples.read_reply(req, ttl, pending=req in self)
-    return self.db.recall("r:" + req, Reply, ttl)
-
-  def gc(self, now, runs):
-    self.samples.gc(now, runs)
-    self.db.expire(now)
+      return self.results.read_reply(req, ttl, pending=req in self.by_id)
+    now = time.time()
+    if row := self.db.one("SELECT data,expires FROM replies WHERE id=? AND expires>?", (req, now)):
+      if row.expires > now + ttl:
+        self.sql("UPDATE replies SET expires=min(expires,?) WHERE id=?", (now + ttl, req))
+      return msgspec.msgpack.decode(row.data, type=Reply)

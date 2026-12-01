@@ -1,11 +1,11 @@
 import unittest
 from dataclasses import replace
 
-from tinyrl.control.inbox import Call
+from tinyrl.control.inbox import Sample
 from tinyrl.control.ledger import Ledger
 from tinyrl.control.nodes import Node
 from tinyrl.control.scheduler import QUANTUM_MS, Slot, demand, projected_lag
-from tinyrl.types import MAX_SEQS, Cmd, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
+from tinyrl.types import MAX_SEQS, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
 
 
 def inventory(test, *, accounts=None, specs=None, backlogs=None, nodes=None):
@@ -25,7 +25,7 @@ def project(state, claims):
   slots = []
   for (wid, node, _), wave in claims.items():
     spec = state.jobs[wave[0][0]].spec
-    calls = [Call(Cmd(run, "0-0", Op.SAMPLE, b""), 0, block=block) for run, block in wave]
+    calls = [Sample(run, "0-0", b"", 1, None, 0, block=block) for run, block in wave]
     slots.append(Slot(node, wid, spec, claims=calls))
   capacity = sum(state.nodes.values())
   return projected_lag(state, slots, capacity, demand(state, capacity))
