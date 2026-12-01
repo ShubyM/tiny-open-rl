@@ -60,7 +60,7 @@ class TestShardedFiles(unittest.TestCase):
         "--standalone",
         "--nproc_per_node=2",
         "-m",
-        __name__,
+        "test.test_sharded_files",
         path,
       ]
       result = subprocess.run(

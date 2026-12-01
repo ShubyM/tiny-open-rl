@@ -342,6 +342,35 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     root = Path(reader.local_folder(old)[0])
     self.assertEqual((root / "adapter_model.safetensors").read_bytes(), b"adapter_model.safetensors")
 
+  async def test_cross_device_draft_upload_publishes_without_a_second_cache_copy(self):
+    ram = Path("/dev/shm")
+    if not ram.is_dir() or ram.stat().st_dev == self.path.stat().st_dev:
+      self.skipTest("requires a second local filesystem")
+    with tempfile.TemporaryDirectory(dir=ram) as shared:
+      ledger = Ledger(str(Path(shared, "ledger.db")))
+      gateway = app(ledger, store=self.store)
+      self.addAsyncCleanup(ledger.aclose)
+      self.addAsyncCleanup(gateway.state.resources.close)
+      async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=gateway), base_url="http://test/api/v1/"
+      ) as client:
+        issued = (await client.post("external_weights_upload_start", json={"base_model": "base"})).json()
+        for name, url in issued["urls"].items():
+          await client.put(url, content=name.encode())
+        finish = {"upload_id": issued["upload_id"]}
+        with patch.object(self.store.fs, "pipe_file", side_effect=OSError("lost connection")):
+          with self.assertRaisesRegex(OSError, "lost connection"):
+            await client.post("external_weights_upload_finish", json=finish)
+        version = ledger.one("SELECT version FROM transfers WHERE token=?", (issued["upload_id"],)).version
+        self.assertIsNone(self.store.cached_folder(version))
+        with self.assertRaisesRegex(ValueError, "has not landed"):
+          self.store.local_folder(version)
+        reply = await client.post("external_weights_upload_finish", json=finish)
+        self.assertEqual(ledger.get_checkpoint(reply.json()["tinker_path"]).version, version)
+        self.assertIsNone(self.store.cached_folder(version))
+        folder = Path(self.store.local_folder(version)[0])
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, {n: n.encode() for n in issued["urls"]})
+
   async def test_other_gateway_writes_and_finishes_an_existing_upload(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
     peer = Ledger(str(self.path / "ledger.db"))

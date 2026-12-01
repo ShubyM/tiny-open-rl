@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 
 import aiohttp
 import fsspec
+from filelock import FileLock
 
 if TYPE_CHECKING:
   import torch
@@ -111,7 +112,7 @@ class Store:
     self.cache = os.path.join(self.cache_root, namespace) if self.remote else self.cache_root
     self.objects = Path(self.cache) if self.remote else Path(self.base, "objects")
     self.unreferenced: dict[str, float] = {}
-    self.uploading, self.stopping, self.uploader, self.server = threading.Lock(), threading.Event(), None, None
+    self.stopping, self.uploader, self.server = threading.Event(), None, None
     self.peer = os.environ.get("CKPT_PEER", "")  # host:port of this node's cache server, set by start()
 
   def env(self) -> dict[str, str]:
@@ -235,18 +236,21 @@ class Store:
   def publish_draft(self, version: str, source: Path, names) -> None:
     """Draft writes replace files atomically. An immutable snapshot can share their inodes and retry its upload."""
 
-    def copy_file(src, dst):
-      try:
-        os.link(src, dst)
-      except OSError:
-        shutil.copy2(src, dst)
-
     if not object_id(version):
       raise ValueError(f"invalid checkpoint version {version!r}")
+    self.objects.mkdir(parents=True, exist_ok=True)
+    if self.remote and source.stat().st_dev != self.objects.stat().st_dev:
+      dest = f"{self.base}/objects/{version}"
+      if not self.fs.exists(f"{dest}/manifest.json"):
+        self.write_bucket(dest, source, json.dumps(sorted(names)).encode())
+      return
     if self.cached_folder(version) is None:
       with self.writing(version) as (folder, _):
         for name in names:
-          copy_file(source / name, folder / name)
+          try:
+            os.link(source / name, folder / name)
+          except OSError:
+            shutil.copy2(source / name, folder / name)
     self.upload_version(version)
 
   @span("store.put")
@@ -265,19 +269,26 @@ class Store:
   def get_blob(self, reference: str) -> bytes:
     return Path(self.local_folder(reference)[0], "blob.bin").read_bytes()
 
+  def publication_lock(self, version):
+    # Workers and the background uploader share a cache. Bound the number of persistent lock files by UUID prefix.
+    return FileLock(self.objects / f".publish-{version[:2]}.lock")
+
+  def write_bucket(self, dest, folder, manifest):
+    names = json.loads(manifest)
+    parallel(self.fs.put_file, [str(folder / n) for n in names], [f"{dest}/{n}" for n in names])
+    self.fs.pipe_file(f"{dest}/manifest.json", manifest)
+
   def upload_version(self, version: str) -> None:
     if not self.remote:
       return
-    with self.uploading:
+    with self.publication_lock(version):
       job = Path(self.cache, f"{version}.upload")
       folder = Path(self.cache, version)
       if not job.exists() or not folder.is_dir():
         return
       dest = f"{self.base}/objects/{version}"
       data = file_manifest(folder)
-      names = json.loads(data)
-      parallel(self.fs.put_file, [str(folder / n) for n in names], [f"{dest}/{n}" for n in names])
-      self.fs.pipe_file(f"{dest}/manifest.json", data)
+      self.write_bucket(dest, folder, data)
       folder.with_suffix(".manifest").write_bytes(data)  # retain the peer's file list after its outbox is consumed
       job.unlink(missing_ok=True)
 
@@ -376,8 +387,8 @@ class Store:
     """Allow in-flight reads a grace period after a version first becomes unreachable."""
     now = time.monotonic()
     self.unreferenced = {v: self.unreferenced.get(v, now) for v in unused}
-    with self.uploading:
-      for version in [v for v, since in self.unreferenced.items() if now - since >= grace]:
+    for version in [v for v, since in self.unreferenced.items() if now - since >= grace]:
+      with self.publication_lock(version):
         if self.remote:
           with contextlib.suppress(FileNotFoundError):
             self.fs.rm(f"{self.base}/objects/{version}", recursive=True)

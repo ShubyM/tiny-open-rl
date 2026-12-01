@@ -6,6 +6,7 @@ import json
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
+from heapq import merge
 from itertools import chain
 from math import ceil
 
@@ -33,23 +34,29 @@ SWITCH_BUDGET = max(0.01, getenv("SWITCH_BUDGET", 0.1))
 
 
 @dataclass(eq=False)
-class Slot:
+class WorkerSlot:
   node: str
-  worker: str
+  id: str
   spec: Spec
-  view: LocalWorker = field(default_factory=LocalWorker)
+  observed: LocalWorker = field(default_factory=LocalWorker)
   claims: list = field(default_factory=list)
-  block: tuple = ()  # Protected by a grant, a physical operation, or the current GPU turn.
+  protected_gpus: tuple = ()  # Protected by a grant, a physical operation, or the current GPU turn.
 
-  def occupied(self):
-    return self.claims[0].block if self.claims else self.view.current
+  @property
+  def gpus(self):
+    return self.claims[0].block if self.claims else self.observed.current
+
+  def can_accept(self):
+    if self.observed.busy or any(call.id not in self.observed.holding for call in self.claims):
+      return False
+    return not self.claims or (self.spec.elastic and len(self.claims) < types.MAX_SEQS)
 
   def describe(self):
     out = {"spec": asdict(self.spec), "node": self.node}
-    if self.view.pid:
-      out["pid"] = self.view.pid
-    if self.view.current:
-      out["gpus"] = list(self.view.current)
+    if self.observed.pid:
+      out["pid"] = self.observed.pid
+    if self.observed.current:
+      out["gpus"] = list(self.observed.current)
     return out
 
 
@@ -88,7 +95,7 @@ class State:
     for n, node in ledger.nodes.items():
       for wid, obs in node.status.workers.items():
         if obs.spec:
-          self.procs[wid] = Slot(n, wid, obs.spec, obs)
+          self.procs[wid] = WorkerSlot(n, wid, obs.spec, obs)
         for r, receipt in obs.loaded.items():
           if r in self.jobs and (not (version := self.records[r].snapshot) or version == receipt.snapshot):
             self.home[r] = wid
@@ -100,7 +107,7 @@ class State:
       if wid not in self.procs:
         node = ledger.nodes.get(n)
         view = (node.status.workers.get(wid) if node else None) or LocalWorker()
-        self.procs[wid] = Slot(n, wid, self.jobs[r].spec, view)
+        self.procs[wid] = WorkerSlot(n, wid, self.jobs[r].spec, view)
       if call:
         self.procs[wid].claims.append(call)
       if not call or not call.sample:
@@ -148,59 +155,84 @@ def projected_lag(state, slots, capacity, desired):
   return lambda r: projected.get(state.account(r), 0)
 
 
-class Match:
+@dataclass
+class Placement:
+  node: str
+  block: tuple[int, ...]
+  worker: WorkerSlot | None
+  source: WorkerSlot | None  # A live trainer must publish the run before this worker can resume it.
+  needs_parking: bool
+  waiting: bool
+  needs_weights: bool
+
+  def preparation(self):
+    """Prefer a ready block, then the placement that needs the least physical work."""
+    return (
+      self.needs_weights,
+      self.waiting,
+      self.source is not None,
+      self.needs_parking,
+      self.worker is None,
+      bool(self.worker and not self.worker.gpus),
+    )
+
+
+class Allocator:
   """Assign a cluster-wide sequence of GPU turns and issue only the next physical action for each turn."""
 
-  def __init__(self, db, node):
-    self.db, self.here, self.s, self.out = db, node, State(db, planning=True), NodePlan()
-    self.actors = [w for w in self.s.procs.values() if w.node in self.s.nodes]
-    self.ready, self.fair = db.inbox.ready(self.s.jobs), db.run_priorities(self.s)
-    self.capacity = sum(self.s.nodes.values())
-    self.want = demand(self.s, self.capacity)
-    self.cache = {n: set(db.nodes[n].status.staged) | {None} for n in self.s.nodes}
-    self.by_spec, self.pools = defaultdict(list), defaultdict(list)
-    self.used, self.wait, self.stage = set(), [], set()
-    self.physical = {(w.node, g): w for w in self.actors for g in w.occupied()}
-    for r, u in self.s.jobs.items():
+  def __init__(self, ledger, node):
+    self.ledger = ledger
+    self.requesting_node = node
+    self.state = State(ledger, planning=True)
+    self.response = NodePlan()
+    self.workers = [w for w in self.state.procs.values() if w.node in self.state.nodes]
+    self.ready, self.run_service = ledger.inbox.ready(self.state.jobs), ledger.run_priorities(self.state)
+    self.capacity = sum(self.state.nodes.values())
+    self.account_demand = demand(self.state, self.capacity)
+    self.cache = {n: set(ledger.nodes[n].status.staged) | {None} for n in self.state.nodes}
+    self.workers_by_spec, self.samplers_by_spec = defaultdict(list), defaultdict(list)
+    self.reserved_gpus, self.wake_delays, self.versions_to_stage = set(), [], set()
+    self.occupants = {(w.node, g): w for w in self.workers for g in w.gpus}
+    for r, u in self.state.jobs.items():
       if u.role == Role.SAMPLER:
-        self.pools[u.spec].append(r)
-    for w in self.actors:
-      self.by_spec[w.spec].append(w)
-      w.block = self.lease(w)
-    rates = waterfill(self.capacity, self.want, self.s.weights)
-    trainers = [r for r, u in self.s.jobs.items() if u.role == Role.TRAINER and self.s.backlog[r]]
-    peers = Counter(map(self.s.account, trainers))
-    self.share = {r: rates.get(self.s.account(r), 0) / peers[self.s.account(r)] for r in trainers}
+        self.samplers_by_spec[u.spec].append(r)
+    for w in self.workers:
+      self.workers_by_spec[w.spec].append(w)
+      w.protected_gpus = self.lease(w)
+    rates = waterfill(self.capacity, self.account_demand, self.state.weights)
+    trainers = [r for r, u in self.state.jobs.items() if u.role == Role.TRAINER and self.state.backlog[r]]
+    peers = Counter(map(self.state.account, trainers))
+    self.share = {r: rates.get(self.state.account(r), 0) / peers[self.state.account(r)] for r in trainers}
     self.load, self.floor = Counter(), {}
-    for r, wid in self.s.home.items():
-      if self.s.backlog.get(r) and (w := self.s.procs.get(wid)):
+    for r, wid in self.state.home.items():
+      if self.state.backlog.get(r) and (w := self.state.procs.get(wid)):
         self.load[w.node] += self.share.get(r, 0)
-        self.floor[w.node] = min(self.floor.get(w.node, float("inf")), self.s.ready_lag(r))
-    self.keep, self.limit = set(), {}
-    for spec, runs in self.pools.items():
-      depths = [self.s.backlog[r] for r in runs if self.s.backlog[r]]
+        self.floor[w.node] = min(self.floor.get(w.node, float("inf")), self.state.ready_lag(r))
+    self.keep_workers, self.replica_limit = set(), {}
+    for spec, runs in self.samplers_by_spec.items():
+      depths = [self.state.backlog[r] for r in runs if self.state.backlog[r]]
       copies = (
         max(1, ceil(sum(depths) / types.MAX_SEQS), ceil(len(depths) / (types.MAX_LORAS if spec.lora else 1)))
         if spec.elastic
         else 1
       )
-      self.limit[spec] = copies
-      self.keep.update(w.worker for w in sorted(self.by_spec[spec], key=lambda w: (w.node, w.worker))[:copies])
+      self.replica_limit[spec] = copies
+      self.keep_workers.update(w.id for w in sorted(self.workers_by_spec[spec], key=lambda w: (w.node, w.id))[:copies])
 
   def lease(self, w):
-    v = w.view
+    v = w.observed
     if w.claims or v.busy or w.spec.exclusive:
-      return w.occupied()
+      return w.gpus
     if not v.current:
       return ()
-    ready = self.ready.keys() & set(self.pools.get(w.spec, v.loaded))
+    ready = self.ready.keys() & set(self.samplers_by_spec.get(w.spec, v.loaded))
     grace = CYCLE_GRACE - v.idle_s if v.idle_s is not None and v.loaded else 0
     if grace > 0:
-      self.wait.append(grace)
+      self.wake_delays.append(grace)
     if ready or grace > 0:
       quantum = min(MAX_QUANTUM_MS / 1000, max(QUANTUM_MS / 1000, v.switch_s / SWITCH_BUDGET))
       if v.resident_s is not None and quantum > v.resident_s:
-        self.wait.append(quantum - v.resident_s)
+        self.wake_delays.append(quantum - v.resident_s)
         return v.current
       if any(
         rc.open_grad and (not ready or r in ready and next(iter(self.ready[r].values())).op == Op.OPTIM_STEP)
@@ -209,165 +241,176 @@ class Match:
         return v.current
     return ()
 
-  def open_slot(self, node, r):
-    return Slot(node, "p" + uuid.uuid4().hex, self.s.jobs[r].spec)
+  def open_slot(self, node, run):
+    return WorkerSlot(node, "p" + uuid.uuid4().hex, self.state.jobs[run].spec)
 
-  def workers_for(self, r):
-    spec = self.s.jobs[r].spec
-    return [w for w in self.by_spec[spec] if spec.shareable or self.s.home.get(r) == w.worker or r in w.view.loaded] + [
-      None
+  def workers_for(self, run):
+    spec = self.state.jobs[run].spec
+    return [
+      w
+      for w in self.workers_by_spec[spec]
+      if spec.shareable or self.state.home.get(run) == w.id or run in w.observed.loaded
     ]
 
-  def choices(self, r):
-    spec = self.s.jobs[r].spec
-    src = self.s.procs.get(self.s.home.get(r))
-    owner = self.s.records[r].owner
-    parent = self.s.procs.get(self.s.home.get(self.s.jobs[r].train_run))
-    workers = self.workers_for(r)
-    can_stay = src and any(
-      not any((a := self.physical.get((src.node, g))) and a is not src and a.spec.exclusive for g in block)
-      for block in blocks(self.s.nodes.get(src.node, 0), spec.gpus)
+  def can_start_worker(self, run):
+    spec = self.state.jobs[run].spec
+    existing = self.workers_by_spec[spec]
+    if spec.role == Role.TRAINER or len(existing) < self.replica_limit[spec]:
+      return True
+    has_weights = any(not self.cache[w.node].isdisjoint(self.ready[run]) for w in existing)
+    return not spec.exclusive and not has_weights
+
+  def placements(self, run):
+    job = self.state.jobs[run]
+    spec = job.spec
+    home = self.state.procs.get(self.state.home.get(run))
+    owner = home if self.state.records[run].owner else None
+    parent = self.state.procs.get(self.state.home.get(job.train_run))
+    workers = self.workers_for(run)
+    can_open = self.can_start_worker(run)
+
+    def occupants(node, block):
+      return {w for gpu in block if (w := self.occupants.get((node, gpu)))}
+
+    can_stay = owner and any(
+      all(w is owner or not w.spec.exclusive for w in occupants(owner.node, block))
+      for block in blocks(self.state.nodes.get(owner.node, 0), spec.gpus)
     )
-    for n, capacity in self.s.nodes.items():
-      if owner and n != src.node and can_stay:
-        balance = round(
-          (self.load[src.node] - self.share.get(r, 0)) / self.s.nodes[src.node] - self.load[n] / capacity, 6
-        )
-        if balance < 0 or balance == 0 and self.s.ready_lag(r) - self.floor.get(n, float("inf")) <= REBALANCE_MS:
+    for node, capacity in self.state.nodes.items():
+      if can_stay and node != owner.node:
+        remaining_load = (self.load[owner.node] - self.share.get(run, 0)) / self.state.nodes[owner.node]
+        difference = round(remaining_load - self.load[node] / capacity, 6)
+        lag = self.state.ready_lag(run) - self.floor.get(node, float("inf"))
+        if difference < 0 or (difference == 0 and lag <= REBALANCE_MS):
           continue
+      needs_weights = self.cache[node].isdisjoint(self.ready[run])
+      away_from_parent = bool(parent and node != parent.node)
+      small_host = spec.role == Role.TRAINER and not spec.lora and not home and capacity < 2 * spec.gpus
       for block in blocks(capacity, spec.gpus):
-        cards = {(n, g) for g in block}
-        if cards & self.used:
+        if any((node, gpu) in self.reserved_gpus for gpu in block):
           continue
-        occupants = {self.physical[k] for k in cards if k in self.physical}
-        usable = [
-          w for w in workers if w and w.node == n and w.view.bound in ((), block) and w.occupied() in ((), block)
+        resident = occupants(node, block)
+        compatible = [
+          w for w in workers if w.node == node and w.observed.bound in ((), block) and w.gpus in ((), block)
         ]
-        w = min(usable, key=lambda w: (w is not src, w not in occupants, w.worker), default=None)
-        copies = self.by_spec[spec]
-        if not w and (
-          None not in workers
-          or spec.role == Role.SAMPLER
-          and len(copies) >= self.limit[spec]
-          and (spec.exclusive or any(not self.cache[c.node].isdisjoint(self.ready[r]) for c in copies))
-        ):
+        worker = min(compatible, key=lambda w: (w is not home, w not in resident, w.id), default=None)
+        if worker is None and not can_open:
           continue
-        others = occupants - {w}
-        if any(o.spec.exclusive for o in others) or owner and src.spec.exclusive and w is not src:
+        blockers = resident - {worker}
+        if any(w.spec.exclusive for w in blockers):
           continue
-        busy = any(o.block for o in others) or bool(
-          w
-          and (
-            w.view.busy
-            or any(c.id not in w.view.holding for c in w.claims)
-            or w.claims
-            and (not spec.elastic or len(w.claims) >= types.MAX_SEQS)
-          )
-        )
-        foreign = bool(owner and w is not src)
-        if foreign:
-          if any(c.run == r for c in src.claims):
+        source = owner if worker is not owner else None
+        if source:
+          if source.spec.exclusive or any(call.run == run for call in source.claims):
             continue
-          if (
-            n == src.node
-            and (others or set(src.occupied()).intersection(block))
-            and not (src.view.bound and src.view.bound != block)
-          ):
+          overlap = blockers or set(source.gpus).intersection(block)
+          rebind = source.observed.bound and source.observed.bound != block
+          if node == source.node and overlap and not rebind:
             continue
-        needs_stage = self.cache[n].isdisjoint(self.ready[r])
-        # First choose a turn the node can serve, then minimize physical work and favor the warm copy.
-        disruption = spec.exclusive and any(
-          a.node == n and a.spec.gpus > 1 and set(block).intersection(a.view.bound) for a in self.actors
+        waiting = any(w.protected_gpus for w in blockers) or (worker is not None and not worker.can_accept())
+        placement = Placement(node, block, worker, source, bool(blockers), waiting, needs_weights)
+        breaks_gang = spec.exclusive and any(
+          w.node == node and w.spec.gpus > 1 and set(block).intersection(w.observed.bound) for w in self.workers
         )
-        room = spec.role == Role.TRAINER and not spec.lora and not src and capacity < 2 * spec.gpus
-        rank = (
-          needs_stage,
-          busy,
-          foreign,
-          bool(others),
-          w is None,
-          bool(w and not w.occupied()),
-          bool(parent and n != parent.node),
-          bool(room),
-          disruption,
-          n,
-          block,
-        )
-        yield rank, n, block, w, src if foreign else None, others
+        preference = placement.preparation(), away_from_parent, small_host, breaks_gang, node, block
+        yield preference, placement
+
+  def claim_turn(self, run, placement, debt):
+    node, block = placement.node, placement.block
+    worker = placement.worker or self.open_slot(node, run)
+    spec = worker.spec
+    requests = self.ready[run].values()
+    if spec.role == Role.SAMPLER:
+      heads = []
+      for sampler in self.samplers_by_spec[spec]:
+        for version, head in self.ready.get(sampler, {}).items():
+          if version in self.cache[node]:
+            heads.append(head)
+            break
+      active = [call for w in self.workers_by_spec[spec] for call in w.claims]
+      requests = admit_samples(
+        heads, self.ledger.inbox.queued, self.state.account, debt, self.run_service, spec, worker.claims, active
+      )
+    owner = worker.id, node, self.ledger.nodes[node].boot_id
+    batch = [claim for req in requests if (claim := self.ledger.reserve(req, owner, block))]
+    if not batch:
+      return
+    if not worker.observed.spec and not worker.claims:
+      self.ledger.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
+    if spec.role == Role.TRAINER and self.state.home.get(run) != worker.id:
+      self.ledger.record_event(Ev.ASSIGNED, {"run": run, "proc": worker.id})
+    worker.claims.extend(batch)
+    if worker not in self.workers:
+      self.workers.append(worker)
+      self.workers_by_spec[spec].append(worker)
+
+  def turns(self, debt, charged):
+    """Each account's requests stay in run order. Only the account just served needs a new priority."""
+    widest = max(self.state.nodes.values(), default=0)
+    heads = [next(iter(q.values())) for r, q in self.ready.items() if self.state.jobs[r].gpus <= widest]
+    exclusive, shared = defaultdict(list), defaultdict(list)
+    for position, run in enumerate(rank_runs(heads, lambda _: 0, self.run_service)):
+      accounts = exclusive if self.state.jobs[run].exclusive else shared
+      accounts[self.state.account(run)].append((position, run))
+
+    def scores(account, requests):
+      for position, run in requests:
+        yield round(charged[account] - debt(run), 3), position, run
+
+    for accounts in (exclusive, shared):
+      for _, _, run in merge(*(scores(account, requests) for account, requests in accounts.items())):
+        yield run
 
   def plan(self):
-    heads = [next(iter(q.values())) for q in self.ready.values()]
-    pending = {r: i for i, r in enumerate(rank_runs(heads, lambda _: 0, self.fair))}
-    debt = projected_lag(self.s, self.actors, self.capacity, self.want)
+    debt = projected_lag(self.state, self.workers, self.capacity, self.account_demand)
     charged = Counter()
-    while pending and len(self.used) < self.capacity:
-      r = min(
-        pending,
-        key=lambda r: (not self.s.jobs[r].exclusive, round(charged[self.s.account(r)] - debt(r), 3), pending[r]),
-      )
-      del pending[r]
-      chosen = min(self.choices(r), key=lambda x: x[0], default=None)
-      if not chosen:
+    for run in self.turns(debt, charged):
+      if len(self.reserved_gpus) == self.capacity:
+        break
+      _, turn = min(self.placements(run), key=lambda pair: pair[0], default=(None, None))
+      if turn is None:
         continue
-      rank, n, block, w, source, others = chosen
-      spec = self.s.jobs[r].spec
-      if n == self.here and spec.role == Role.SAMPLER:
-        self.stage.update(v for k in self.pools[spec] for v in self.ready.get(k, {}) if v)
-      if rank[0]:
+      spec = self.state.jobs[run].spec
+      if turn.node == self.requesting_node and spec.role == Role.SAMPLER:
+        self.versions_to_stage.update(
+          v for sampler in self.samplers_by_spec[spec] for v in self.ready.get(sampler, {}) if v
+        )
+      if turn.needs_weights:
         continue
-      cards = {(n, g) for g in block}
-      if rank[1]:
-        cards -= {(a.node, g) for a in self.actors if not a.claims for g in a.block}
-      self.used.update(cards)
-      charged[self.s.account(r)] += QUANTUM_MS * len(block)
-      if rank[1]:
+
+      cards = {(turn.node, gpu) for gpu in turn.block}
+      if turn.waiting:
+        cards -= {(w.node, gpu) for w in self.workers if not w.claims for gpu in w.protected_gpus}
+      self.reserved_gpus.update(cards)
+      charged[self.state.account(run)] += QUANTUM_MS * len(turn.block)
+      if turn.waiting:
         continue
-      if source:
-        if source.node == self.here:
-          rebind = source.node == n and source.view.bound and source.view.bound != block
-          self.out.release[source.worker] = Release.STOP if rebind else DetachRun(r)
-        continue
-      if n != self.here:
-        continue
-      if others:
-        # An empty offer clears this block. The physical node owns parking and never starts a claimed command early.
-        self.out.grants.append(Grant(w.worker if w else "", spec, block, ()))
-        continue
-      w = w or self.open_slot(n, r)
-      owner = w.worker, n, self.db.nodes[n].boot_id
-      requests = self.ready[r].values()
-      if spec.role == Role.SAMPLER:
-        heads = [
-          c
-          for k in self.pools[spec]
-          if (c := next((c for v, c in self.ready.get(k, {}).items() if v in self.cache[n]), None))
-        ]
-        active = [c for actor in self.by_spec[spec] for c in actor.claims]
-        requests = admit_samples(heads, self.db.inbox.queued, self.s.account, debt, self.fair, spec, w.claims, active)
-      batch = [c for req in requests if (c := self.db.reserve(req, owner, block))]
-      if batch:
-        if not w.view.spec and not w.claims:
-          self.db.record_event(Ev.PLACED, {"proc": w.worker, "node": n, "rule": "place.new"})
-        if spec.role == Role.TRAINER and self.s.home.get(r) != w.worker:
-          self.db.record_event(Ev.ASSIGNED, {"run": r, "proc": w.worker})
-        w.claims.extend(batch)
-        if w not in self.actors:
-          self.actors.append(w)
-          self.by_spec[spec].append(w)
-    for w in self.actors:
-      if w.node != self.here:
+      if source := turn.source:
+        if source.node == self.requesting_node:
+          rebind = source.node == turn.node and source.observed.bound and source.observed.bound != turn.block
+          self.response.release[source.id] = Release.STOP if rebind else DetachRun(run)
+      elif turn.node == self.requesting_node:
+        if turn.needs_parking:
+          # An empty grant asks the node to park the workers occupying this block.
+          self.response.grants.append(Grant(turn.worker.id if turn.worker else "", spec, turn.block, ()))
+        else:
+          self.claim_turn(run, turn, debt)
+    for w in self.workers:
+      if w.node != self.requesting_node:
         continue
       if w.claims:
-        owed = [c for c in w.claims if c.id not in w.view.holding]
+        owed = [c for c in w.claims if c.id not in w.observed.holding]
         if owed:
-          work = tuple(self.db.inbox.work(c, None if c.sample else self.s.jobs[c.run]) for c in owed)
-          self.out.grants.append(Grant(w.worker, w.spec, w.occupied(), work))
-      elif invalid := w.view.loaded.keys() - self.s.jobs.keys():
-        self.out.release[w.worker] = DetachRun(min(invalid))
-      elif w.view.spec and not w.view.loaded and w.worker not in self.keep:
-        self.out.release[w.worker] = Release.STOP
-    return replace(self.out, stage=tuple(sorted(self.stage)), wake_after=min(self.wait, default=None))
+          work = tuple(self.ledger.inbox.work(c, None if c.sample else self.state.jobs[c.run]) for c in owed)
+          self.response.grants.append(Grant(w.id, w.spec, w.gpus, work))
+      elif invalid := w.observed.loaded.keys() - self.state.jobs.keys():
+        self.response.release[w.id] = DetachRun(min(invalid))
+      elif w.observed.spec and not w.observed.loaded and w.id not in self.keep_workers:
+        self.response.release[w.id] = Release.STOP
+    return replace(
+      self.response, stage=tuple(sorted(self.versions_to_stage)), wake_after=min(self.wake_delays, default=None)
+    )
 
 
 def schedule(db, node):
-  return Match(db, node).plan()
+  return Allocator(db, node).plan()

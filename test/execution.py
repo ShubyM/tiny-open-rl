@@ -65,24 +65,22 @@ class TestNode(NodeDaemon):
     """Choose readable identities on the first real grant to these test models."""
     if not hasattr(self.control, "named_slots"):
       self.control.named_slots = {}
-      base = scheduler.Match
+      base = scheduler.Allocator
 
       class NamedWorkers(base):
         def open_slot(match, node, run):
           slot = super().open_slot(node, run)
-          slot.worker = match.db.named_slots.get(run, slot.worker)
+          slot.id = match.ledger.named_slots.get(run, slot.id)
           return slot
 
         def workers_for(match, run):
-          ws = super().workers_for(run)
-          if name := match.db.named_slots.get(run):
-            return [
-              w
-              for w in ws
-              if (w and w.worker == name)
-              or (w is None and (name not in match.s.procs or match.s.procs[name].view.bound))
-            ]
-          return ws
+          workers = super().workers_for(run)
+          name = match.ledger.named_slots.get(run)
+          return [w for w in workers if not name or w.id == name]
+
+        def can_start_worker(match, run):
+          existing = match.state.procs.get(match.ledger.named_slots.get(run))
+          return super().can_start_worker(run) and (existing is None or bool(existing.observed.bound))
 
       self.control.schedule = lambda ledger, node: NamedWorkers(ledger, node).plan()
     self.control.named_slots.update(dict.fromkeys(runs, proc))

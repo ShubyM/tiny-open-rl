@@ -54,6 +54,56 @@ class TestStore(unittest.TestCase):
     with self.assertRaises(ValueError):
       loader.get("tinker://run-1/weights/missing")
 
+  def test_concurrent_uploaders_cannot_expose_a_partially_rewritten_bucket_file(self):
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import fsspec
+
+    with tempfile.TemporaryDirectory() as root:
+      bucket, cache = f"file://{root}/bucket", f"{root}/cache"
+      first, second, reader = Store(bucket, cache), Store(bucket, cache), Store(bucket, f"{root}/reader")
+      second.fs = fsspec.filesystem("file", auto_mkdir=True, skip_instance_cache=True)
+      payload = b"complete" * 1024
+      version = first.put_blob(payload)
+      at_manifest, started, truncated, publish, finish = (threading.Event() for _ in range(5))
+      commit, copy = first.fs.pipe_file, second.fs.put_file
+
+      def hold_manifest(path, data):
+        at_manifest.set()
+        assert publish.wait(5)
+        commit(path, data)
+
+      def slow_copy(src, dst):
+        Path(dst).write_bytes(payload[:1])
+        truncated.set()
+        assert finish.wait(5)
+        copy(src, dst)
+
+      def second_uploader():
+        started.set()
+        second.upload_version(version)
+
+      with (
+        patch.object(first.fs, "pipe_file", side_effect=hold_manifest),
+        patch.object(second.fs, "put_file", side_effect=slow_copy),
+        ThreadPoolExecutor() as pool,
+      ):
+        try:
+          one = pool.submit(first.upload_version, version)
+          self.assertTrue(at_manifest.wait(5))
+          two = pool.submit(second_uploader)
+          self.assertTrue(started.wait(5))
+          truncated.wait(0.2)
+          publish.set()
+          one.result(5)
+          self.assertEqual(reader.get_blob(version), payload)
+        finally:
+          publish.set()
+          finish.set()
+        two.result(5)
+
   def test_durable_put_blob_survives_writer_cache_loss(self):
     with tempfile.TemporaryDirectory() as tmp:
       writer = Store(f"file://{tmp}/bucket", cache=f"{tmp}/writer")
