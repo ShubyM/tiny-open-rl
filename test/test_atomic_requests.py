@@ -37,7 +37,43 @@ class TestAtomicRequests(BusTest):
     self.assertIsNone(self.bus.model(run.id))
     self.assertIsNone(self.bus.seen_request(run.id, 1))
     self.assertFalse(self.bus.events)
-    self.assertFalse(self.bus.inbox.by_id)
+    self.assertIsNone(self.bus.inbox.sessions.get(run.id))
+
+  def test_rejected_trainer_admission_never_exposes_its_dependent_sampler(self):
+    db = self.bus.db.conn
+    db.executescript("""
+      PRAGMA foreign_keys=ON;
+      CREATE TABLE parent(x PRIMARY KEY);
+      CREATE TABLE dependent(x REFERENCES parent(x) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER reject_on_commit AFTER INSERT ON dedup BEGIN INSERT INTO dependent VALUES(1); END;
+    """)
+    trainer = Run("model", "base", 2)
+    sampler = Run("samp-dependent", "base", 2, role=Role.SAMPLER)
+    with self.assertRaises(sqlite3.IntegrityError):
+      self.bus.submit_command(trainer, Op.SAVE_WEIGHTS_FOR_SAMPLER, {}, 7, sampler=sampler)
+    self.assertIsNone(self.bus.model(trainer.id))
+    self.assertIsNone(self.bus.model(sampler.id))
+    self.assertFalse(self.bus.events)
+
+  def test_session_expiry_only_drops_samples_after_committing_its_durable_changes(self):
+    self.bus.heartbeat_session("client")
+    run = Run("samp-client", "base", 2, session="client", role=Role.SAMPLER)
+    req = self.bus.submit_command(run, Op.SAMPLE, {})
+    self.bus.sql("CREATE TEMP TRIGGER reject_expiry BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT,'failed'); END")
+    with self.assertRaises(sqlite3.IntegrityError):
+      self.bus.end_session("client")
+    self.assertTrue(self.bus.get_session("client")["active"])
+    self.assertEqual(self.bus.queued_and_in_flight(run.id), {"live": True, "queued": 1, "in_flight": []})
+    self.assertEqual(self.bus.inbox.get(req).id, req)
+
+  def test_admission_uses_the_runs_actual_queue_for_every_operation(self):
+    trainer, sampler = Run("model", "base", 2), Run("samp-live", "base", 2, role=Role.SAMPLER)
+    sample = self.bus.submit_command(sampler, Op.OPTIM_STEP, {})
+    train = self.bus.submit_command(trainer, Op.SAMPLE, {})
+    self.assertTrue(self.bus.inbox.get(sample).sample)
+    self.assertFalse(self.bus.inbox.get(train).sample)
+    self.assertEqual([r.id for r in self.bus.sql("SELECT id FROM commands")], [train])
+    self.assertEqual(set(self.bus.inbox.sessions), {sampler.id})
 
   async def test_settling_a_sample_is_atomic_and_only_its_clone_wakes_up(self):
     run = Run("samp-test", "base", 2, role=Role.SAMPLER, account="team")
@@ -59,7 +95,8 @@ class TestAtomicRequests(BusTest):
       self.bus.sql("DROP TRIGGER reject_account")
     self.assertFalse(any(w.done() for w in watchers))
     self.assertFalse(self.bus.db.read_stability({"sequence"}, time.time()))
-    self.assertFalse(self.bus.inbox.results.replies)
+    self.assertFalse(self.bus.inbox.results.unread)
+    self.assertFalse(self.bus.inbox.results.read)
     self.assertEqual(self.bus.get_run(run.id)["cmds"], 0)
     self.assertTrue(self.bus.settle(req, owner, Completion(reply, charge)))
     self.assertFalse(self.bus.settle(req, owner, Completion(reply, charge)))
@@ -102,6 +139,11 @@ class TestAtomicRequests(BusTest):
     self.assertTrue(self.bus.cancel_request(req))
     cancelled = await self.bus.wait_for_reply(req, 0)
     self.assertIn(b"cancelled", cancelled.body)
+    # The worker can outlive the public reply TTL. Its pending call still pins the client's cancellation.
+    self.bus.sql("UPDATE replies SET expires=0 WHERE id=?", (req,))
+    self.bus.gc_due = 0
+    self.bus.maintain()
+    self.assertEqual(await self.bus.wait_for_reply(req, 0), cancelled)
     tail = self.bus.submit_command(run.id, Op.OPTIM_STEP, {})
     await self.bus.aclose()
     self.bus = Ledger(self.db_path)
@@ -169,10 +211,12 @@ class TestAtomicRequests(BusTest):
       req = self.bus.submit_command(run, Op.SAMPLE, {})
       self.assertTrue(self.bus.settle(req, None, Completion(OK)))
     self.bus.delete_run("samp-deleted")
-    self.assertNotIn(("samp-deleted", 0), self.bus.inbox.results.receipts)
+    self.assertFalse(self.bus.inbox.sessions["samp-deleted"].receipts)
     del self.bus.inbox.sessions["samp-orphan"]
     self.bus.maintain()
-    self.assertEqual(set(self.bus.inbox.results.receipts), {("samp-live", 0)})
+    self.assertEqual(
+      {(rid, clone) for rid, s in self.bus.inbox.sessions.items() for clone in s.receipts}, {("samp-live", 0)}
+    )
 
   async def test_waiting_reader_sees_another_ledger_commit_without_loading_its_request_history(self):
     other = Ledger(self.db_path)

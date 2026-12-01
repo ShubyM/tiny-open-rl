@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -19,6 +18,7 @@ from fastapi.responses import FileResponse
 from tinyrl.control import catalog
 from tinyrl.control.catalog import iso, user_metadata
 
+URL_TTL, PIN_RENEWAL_S = 3600, 60.0
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
 
 
@@ -28,21 +28,26 @@ def check_ttl(seconds: int | None):
   return seconds
 
 
+def links(request, verb, uid, files, expires):
+  base = f"{request.base_url}api/v1/external_weights/{verb}/{uid}/"
+  return {"urls": {f: base + quote(f, safe="") for f in files}, "expires": iso(expires)}
+
+
 @dataclass
-class Transfer:
+class Upload:
   folder: Path
-  files: tuple[str, ...]
-  upload: dict | None = None
+  request: dict
   version: str | None = None
-  expires: float = field(default_factory=lambda: time.time() + 3600)
+  expires: float = field(default_factory=lambda: time.time() + URL_TTL)
+  uid: str = field(default_factory=lambda: uuid.uuid4().hex)
   lock: asyncio.Lock = field(default_factory=asyncio.Lock)
   finishing: asyncio.Task | None = None
 
   def busy(self):
     return self.lock.locked() or (self.finishing is not None and not self.finishing.done())
 
-  async def write(self, name, stream):
-    if name not in self.files:
+  async def write(self, name, stream, db):
+    if name not in ADAPTER_FILES:
       raise HTTPException(400, f"unexpected file {name}")
     async with self.lock:
       if self.finishing is not None:
@@ -53,40 +58,52 @@ class Transfer:
           async for chunk in stream:
             await file.write(chunk)
         tmp.replace(self.folder / name)
-        self.version = None
+        if self.version:
+          db.pin_transfer(self.uid, self.version, 0)
+          self.version = None
       finally:
         tmp.unlink(missing_ok=True)
 
-  async def publish(self, uid, get_store, ledger):
+  async def publish(self, get_store, ledger):
     async with self.lock:
       try:
-        paths = [self.folder / name for name in self.files]
+        paths = [self.folder / name for name in ADAPTER_FILES]
         if missing := [p.name for p in paths if not p.is_file()]:
           raise ValueError(f"missing uploaded files: {', '.join(missing)}")
-        store = get_store()
-        if self.version is None:
-          self.version = uuid.uuid4().hex
-          try:
-            self.version = await asyncio.to_thread(
-              store.publish, self.version, lambda dst: shutil.copytree(self.folder, dst, dirs_exist_ok=True)
-            )
-          except BaseException:
-            self.version = None
-            raise
-        if store.remote:
-          await asyncio.to_thread(store.upload_version, self.version.partition("@")[0])
-        uri = ledger.import_weights(uid, self.upload, self.version, sum(p.stat().st_size for p in paths))
+        size = sum(p.stat().st_size for p in paths)
+        while True:
+          self.version = self.version or uuid.uuid4().hex
+          upload, until, continuous = None, None, True
+          while True:
+            with ledger.db:
+              now = time.time()
+              continuous = continuous and (until is None or now < until)
+              until = max(self.expires, now + PIN_RENEWAL_S)
+              ledger.db.pin_transfer(self.uid, self.version, until)
+            if upload is None:
+              upload = asyncio.create_task(asyncio.to_thread(get_store().publish_draft, self.version, self.folder))
+            if (await asyncio.wait([upload], timeout=max(0, until - time.time()) / 2))[0]:
+              break
+          upload.result()
+          with ledger.db:
+            if continuous and time.time() < until:
+              uri = ledger.import_weights(self.uid, self.request, self.version, size)
+              ledger.db.pin_transfer(self.uid, self.version, 0)
+              break
+          self.version = None  # A suspended gateway can lose its pin during upload. Publish a fresh immutable object.
         shutil.rmtree(self.folder, ignore_errors=True)
         return {"tinker_path": uri}
       except BaseException:
         self.finishing = None
+        if self.version:
+          ledger.db.pin_transfer(self.uid, self.version, self.expires)
         raise
 
 
 class Resources:
-  def __init__(self, store):
-    self.store = store
-    self.transfers: dict[str, Transfer] = {}
+  def __init__(self, store, db):
+    self.store, self.db = store, db
+    self.uploads: dict[str, Upload] = {}
 
   def get_store(self):
     if self.store is None:
@@ -95,46 +112,28 @@ class Resources:
       self.store = Store()
     return self.store
 
-  def pins(self):
-    return {
-      t.version.partition("@")[0]
-      for t in self.transfers.values()
-      if t.version and (t.finishing is None or not t.finishing.done())
-    }
-
   def collect(self, now=None):
     now = time.time() if now is None else now
-    for uid, t in list(self.transfers.items()):
-      if t.expires <= now and not t.busy():
-        del self.transfers[uid]
-        if t.upload is not None:
-          shutil.rmtree(t.folder, ignore_errors=True)
+    for uid, upload in list(self.uploads.items()):
+      if upload.expires <= now and not upload.busy():
+        del self.uploads[uid]
+        if upload.version:
+          self.db.pin_transfer(uid, upload.version, 0)
+        shutil.rmtree(upload.folder, ignore_errors=True)
 
   async def close(self):
-    await asyncio.gather(*(t.finishing for t in self.transfers.values() if t.finishing), return_exceptions=True)
+    await asyncio.gather(*(u.finishing for u in self.uploads.values() if u.finishing), return_exceptions=True)
     self.collect(float("inf"))
 
-  def links(self, request, transfer):
-    self.collect()
-    uid = uuid.uuid4().hex
-    self.transfers[uid] = transfer
-    verb = "download" if transfer.upload is None else "upload"
-    base = f"{request.base_url}api/v1/external_weights/{verb}/{uid}/"
-    result = {"urls": {f: base + quote(f, safe="") for f in transfer.files}, "expires": iso(transfer.expires)}
-    if transfer.upload is not None:
-      result["upload_id"] = uid
-    return result
-
-  def grant(self, uid, *, upload):
-    t = self.transfers.get(uid)
-    if t is None or t.expires <= time.time() or (t.upload is not None) != upload:
+  def upload(self, uid):
+    if not (u := self.uploads.get(uid)) or u.expires <= time.time():
       self.collect()
       raise HTTPException(404, "expired or unknown transfer")
-    return t
+    return u
 
 
 def install_resources(api: FastAPI, ledger, *, store=None):
-  resources = Resources(store)
+  resources = Resources(store, ledger.db)
 
   router = APIRouter(prefix="/api/v1")
   api.state.resources = resources
@@ -254,19 +253,26 @@ def install_resources(api: FastAPI, ledger, *, store=None):
   async def download_start(run: str, cid: str, request: Request):
     if not cid.startswith("external_weights/"):
       raise ValueError("get_external_weights_urls only accepts external_weights checkpoints")
-    if (checkpoint := ledger.get_checkpoint(f"tinker://{run}/{cid}")) is None:
+    uri = f"tinker://{run}/{cid}"
+    if (checkpoint := ledger.get_checkpoint(uri)) is None:
       raise HTTPException(404, f"no checkpoint {cid} in {run}")
-    folder, _ = await asyncio.to_thread(resources.get_store().local_folder, checkpoint.version)
-    root = Path(folder)
-    files = tuple(sorted(p.name for p in root.iterdir() if p.is_file()))
-    return resources.links(request, Transfer(root, files, version=checkpoint.version))
+    files = await asyncio.to_thread(resources.get_store().filenames, checkpoint.version)
+    uid, expires = uuid.uuid4().hex, time.time() + URL_TTL
+    with ledger.db:
+      if not (current := ledger.get_checkpoint(uri)) or current.version != checkpoint.version:
+        raise HTTPException(404, f"checkpoint {cid} changed during download authorization")
+      ledger.db.pin_transfer(uid, checkpoint.version, expires, files)
+    return links(request, "download", uid, files, expires)
 
   @router.get("/external_weights/download/{token}/{filename:path}")
   async def download(token: str, filename: str):
-    t = resources.grant(token, upload=False)
-    if filename not in t.files:
-      raise HTTPException(404, f"no file {filename}")
-    folder, _ = await asyncio.to_thread(resources.get_store().local_folder, t.version)
+    grant = ledger.one(
+      "SELECT version FROM transfers WHERE token=? AND expires>? AND ? IN (SELECT value FROM json_each(files))",
+      (token, time.time(), filename),
+    )
+    if not grant:
+      raise HTTPException(404, "expired or unknown download")
+    folder, _ = await asyncio.to_thread(resources.get_store().local_folder, grant.version)
     target = (Path(folder) / filename).resolve()
     if Path(folder).resolve() not in target.parents or not target.is_file():
       raise HTTPException(404, f"no file {filename}")
@@ -276,18 +282,21 @@ def install_resources(api: FastAPI, ledger, *, store=None):
   async def upload_start(request: Request, req: dict[str, Any] = Body()):
     if not req.get("base_model"):
       raise ValueError("base_model is required")
-    return resources.links(request, Transfer(Path(tempfile.mkdtemp(prefix="tinyrl-ext-up-")), ADAPTER_FILES, req))
+    resources.collect()
+    u = Upload(resources.get_store().draft_folder(), req)
+    resources.uploads[u.uid] = u
+    return links(request, "upload", u.uid, ADAPTER_FILES, u.expires) | {"upload_id": u.uid}
 
   @router.put("/external_weights/upload/{upload_id}/{filename:path}")
   async def upload_file(upload_id: str, filename: str, request: Request):
-    await resources.grant(upload_id, upload=True).write(filename, request.stream())
+    await resources.upload(upload_id).write(filename, request.stream(), ledger.db)
     return Response(status_code=200)
 
   @router.post("/external_weights_upload_finish")
   async def upload_finish(upload_id: str = Body(embed=True)):
-    t = resources.grant(upload_id, upload=True)
+    t = resources.upload(upload_id)
     if t.finishing is None:
-      t.finishing = asyncio.create_task(t.publish(upload_id, resources.get_store, ledger))
+      t.finishing = asyncio.create_task(t.publish(resources.get_store, ledger))
     return await asyncio.shield(t.finishing)
 
   api.include_router(router)

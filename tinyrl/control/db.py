@@ -9,7 +9,7 @@ import msgspec
 
 from tinyrl.control import upgrade
 from tinyrl.control.catalog import index_catalog
-from tinyrl.types import Checkpoint, Reply, Role, Run
+from tinyrl.types import Checkpoint, Reply, Run
 
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
 SCHEMA = """
@@ -72,13 +72,10 @@ class Record(sqlite3.Row):
       self.base_model,
       self.rank,
       self.session_id,
-      self.model_path,
-      json.loads(self.lora),
-      bool(self.exclusive),
-      Role.TRAINER,
-      self.train_run,
-      self.gpus,
-      self.account,
+      lora=json.loads(self.lora),
+      exclusive=bool(self.exclusive),
+      gpus=self.gpus,
+      account=self.account,
     )
 
   @property
@@ -118,20 +115,8 @@ class DB:
         if (prev := upgrade.schema_version(self.conn)) != upgrade.SCHEMA_VERSION:
           for stmt in SCHEMA.strip().rstrip(";").split(";"):
             self.sql(stmt)
-          for tbl, fields in (
-            (
-              "training_runs",
-              (
-                "fair_ms REAL",
-                "revision TEXT",
-                "train_run TEXT",
-                "model_path TEXT",
-              ),
-            ),
-            ("commands", ("attempt INT DEFAULT 0", "cancelled INT DEFAULT 0")),
-          ):
-            for field in fields:
-              self.sql(f"ALTER TABLE {tbl} ADD COLUMN {field}")
+          self.sql("ALTER TABLE training_runs ADD COLUMN fair_ms REAL")
+          self.sql("ALTER TABLE training_runs ADD COLUMN revision TEXT")
           self.sql(
             "INSERT OR IGNORE INTO live_nodes SELECT owner_node,owner_boot FROM training_runs WHERE owner_node IS NOT NULL UNION SELECT owner_node,owner_boot FROM commands WHERE owner_node IS NOT NULL"
           )
@@ -141,6 +126,10 @@ class DB:
             self.sql("UPDATE training_runs SET owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE status!='live'")
             self.sql("UPDATE training_runs SET status='lost' WHERE status='live' AND owner_wid IS NULL")
           self.sql(f"PRAGMA user_version={upgrade.SCHEMA_VERSION}")
+        self.sql(
+          "CREATE TABLE IF NOT EXISTS transfers(token TEXT PRIMARY KEY, version TEXT NOT NULL, expires REAL NOT NULL, files TEXT)"
+        )
+        self.sql("CREATE INDEX IF NOT EXISTS transfer_expiry ON transfers(expires)")
       self.sql("CREATE INDEX IF NOT EXISTS active_commands ON commands(claimed_at,seq) WHERE owner_wid IS NOT NULL")
       self.sql("""CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
         (SELECT count(*) FROM commands c WHERE c.run_id=r.id) AS depth FROM training_runs r""")
@@ -171,6 +160,15 @@ class DB:
       except BaseException:
         self.conn.rollback()
         raise
+
+  def pin_transfer(self, token, version, expires, files=None):
+    if expires:
+      self.sql(
+        "INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)",
+        (token, version, expires, json.dumps(files) if files is not None else None),
+      )
+    else:
+      self.sql("DELETE FROM transfers WHERE token=?", (token,))
 
   def record_stability(self, entries, expires, budget):
     last = self.one("SELECT start_byte+max(1,length) FROM stability ORDER BY start_byte DESC LIMIT 1")

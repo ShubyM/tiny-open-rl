@@ -10,7 +10,7 @@ from tinyrl.control import samples
 from tinyrl.types import Cmd, Op, Reply, Work
 
 COLUMNS = (
-  "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,attempt,cancelled"
+  "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,0 AS attempt"
 )
 
 
@@ -29,31 +29,28 @@ class Sample:
   op = Op.SAMPLE
   sample = True
   snapshot = None
-  cancelled = False
 
   @property
   def id(self):
     return f"{self.run}/{self.entry_id}"
 
-  @property
-  def owner_wid(self):
-    return self.owner[0] if self.owner else None
-
 
 class Inbox:
   def __init__(self, db):
     self.db, self.sql = db, db.sql
-    self.by_id, self.active = {}, {}
+    self.active = {}
     self.sessions, self.results = {}, samples.SampleReplies()
     self.queued_bytes = 0
     self.sql(f"CREATE TEMP VIEW pending AS SELECT {COLUMNS},0 AS sample FROM commands")
 
   def get(self, req):
-    return self.by_id.get(req) or self.db.one("SELECT * FROM pending WHERE id=?", (req,))
+    if s := self.sessions.get(req.partition("/")[0]):
+      return s.calls.get(req)
+    return self.db.one("SELECT * FROM pending WHERE id=?", (req,))
 
   def rows(self, run):
     if session := self.sessions.get(run):
-      return chain.from_iterable(stream.values() for stream in session.streams.values())
+      return session.calls.values()
     return self.sql("SELECT * FROM pending WHERE run=? ORDER BY seq", (run,))
 
   def owned(self):
@@ -63,7 +60,7 @@ class Inbox:
 
   def head(self, run):
     if run in self.sessions:
-      return next(self.rows(run), None)
+      return next(iter(self.rows(run)), None)
     return self.db.one("SELECT * FROM pending WHERE run=? ORDER BY seq LIMIT 1", (run,))
 
   def ready(self, run):
@@ -81,7 +78,7 @@ class Inbox:
 
   def remove_sample(self, c):
     self.queued_bytes -= len(c.body)
-    del self.by_id[c.id]
+    del self.sessions[c.run].calls[c.id]
     self.active.pop(c.id, None)
     streams = self.sessions[c.run].streams
     del streams[c.version][c.id]
@@ -91,7 +88,7 @@ class Inbox:
   def seen(self, run, client, sample):
     if client is not None:
       if sample:
-        hit = self.results.seen.get(f"{run}:{client}")
+        hit = s.seen.get(client) if (s := self.sessions.get(run)) else None
         return hit[0] if hit and hit[1] > time.time() else None
       row = self.db.one(
         "SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (run, client, time.time())
@@ -99,13 +96,13 @@ class Inbox:
       return row[0] if row else None
 
   def submit(self, cmd, seq, client, ttl, uri, pins, version, session):
-    ram = cmd.op == Op.SAMPLE
+    ram = session is not None
     if ram:
       if self.queued_bytes + len(cmd.body) > samples.SAMPLE_QUEUE_BYTES:
         raise samples.QueueFullError("sampling queue memory limit reached")
       c = Sample(cmd.run, cmd.entry_id, cmd.body, cmd.cost, version, max(0, client or 0) // 1_000_000_000)
       self.sessions[c.run] = session
-      self.by_id[c.id] = session.streams[version][c.id] = c
+      session.calls[c.id] = session.streams[version][c.id] = c
       self.queued_bytes += len(cmd.body)
     else:
       self.sql(
@@ -126,7 +123,7 @@ class Inbox:
     if client is not None:
       expires = time.time() + ttl
       if ram:
-        self.results.seen[f"{cmd.run}:{client}"] = (cmd.request_id, expires)
+        session.seen[client] = (cmd.request_id, expires)
       else:
         self.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (cmd.run, client, cmd.request_id, expires))
 
@@ -167,24 +164,30 @@ class Inbox:
     }
     for (raw,) in self.sql("SELECT stab FROM commands WHERE stab IS NOT NULL"):
       roots.update(ref[0] for ref in msgspec.msgpack.decode(raw).values() if not isinstance(ref, bytes))
-    return roots | {c.version for c in self.by_id.values() if c.version}
+    return roots | {v for s in self.sessions.values() for v in s.streams if v}
 
   def consume(self, req, owner, attempt):
     """Consume one durable claim, or identify the matching process-local claim before committing its bill."""
-    if req in self.by_id:
-      c = self.by_id[req]
-      return c if (c.owner, c.attempt) == (owner, attempt) else None
+    if s := self.sessions.get(req.partition("/")[0]):
+      c = s.calls.get(req)
+      return c if c and (c.owner, c.attempt) == (owner, attempt) else None
+    # A training call is executed once. Only sampler deliveries can advance the attempt.
+    if attempt:
+      return None
     return self.db.one(
-      f"""DELETE FROM commands WHERE id=? AND attempt=? AND owner_wid IS ? AND owner_node IS ? AND owner_boot IS ?
+      f"""DELETE FROM commands WHERE id=? AND owner_wid IS ? AND owner_node IS ? AND owner_boot IS ?
         RETURNING {COLUMNS},0 AS sample""",
-      (req, attempt, *(owner or (None, None, None))),
+      (req, *(owner or (None, None, None))),
     )
 
   def read_reply(self, req, sample, ttl):
     if sample:
-      return self.results.read_reply(req, ttl, pending=req in self.by_id)
+      return self.results.read_reply(req, ttl, pending=bool(self.get(req)))
     now = time.time()
-    if row := self.db.one("SELECT data,expires FROM replies WHERE id=? AND expires>?", (req, now)):
+    if row := self.db.one(
+      "SELECT data,expires FROM replies WHERE id=? AND (expires>? OR EXISTS(SELECT 1 FROM commands WHERE id=replies.id))",
+      (req, now),
+    ):
       if row.expires > now + ttl:
         self.sql("UPDATE replies SET expires=min(expires,?) WHERE id=?", (now + ttl, req))
       return msgspec.msgpack.decode(row.data, type=Reply)

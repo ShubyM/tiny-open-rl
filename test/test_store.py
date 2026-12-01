@@ -193,8 +193,11 @@ class TestStore(unittest.TestCase):
     saver.stopping.set()  # no uploads, so the copy can only come from the saver
     saver.uploader.join()
     meta, w = {"lora": False, "config": {"model_type": "x"}}, torch.randn(64, 64).to(torch.bfloat16)
+    meta["labels"] = "x" * (64 * 1024)  # The metadata spans several normal range blocks.
     versions = [saver.put({"w": w * step}, meta) for step in range(2)]
     self.assertFalse(saver.fs.exists(f"{saver.base}/objects"))
+    self.assertEqual(loader.read_meta(versions[0]), meta)
+    self.assertIsNone(loader.cached_folder(versions[0]))
     folder, version = loader.local_folder(versions[1])
     self.assertEqual(version, versions[1].partition("@")[0])
     for name in os.listdir(f"{saver.cache}/{version}"):

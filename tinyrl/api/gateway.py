@@ -324,7 +324,6 @@ def app(ledger: Ledger | None = None, *, control: bool = False, store=None) -> F
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
   resources = install_resources(api, ledger, store=store)
-  ledger.transfer_pins = resources.pins
   service = Tinker(ledger)
   for name in vars(Tinker):
     if not name.startswith("_"):

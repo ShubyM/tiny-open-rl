@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from bisect import bisect_right
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
 
@@ -36,6 +36,9 @@ class SamplingSession:
   clients: int = 0
   deleted_at: float = 0.0
   fair_ms: float | None = None
+  calls: dict = field(default_factory=dict)
+  seen: dict = field(default_factory=dict)
+  receipts: dict = field(default_factory=lambda: defaultdict(list))
   streams: dict = field(default_factory=lambda: defaultdict(dict))
   counters: dict = field(
     default_factory=lambda: dict.fromkeys(("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms"), 0)
@@ -49,47 +52,10 @@ class SamplingSession:
 
   @property
   def depth(self):
-    return sum(map(len, self.streams.values()))
+    return len(self.calls)
 
-
-class SampleReplies:
-  def __init__(self):
-    self.replies, self.seen, self.read = {}, {}, OrderedDict()
-    self.cursor = self.reply_bytes = 0
-    self.receipts = defaultdict(list)
-
-  def read_reply(self, req_id: str, read_ttl: float, *, pending: bool) -> Reply | None:
-    if hit := self.replies.get(req_id):
-      if hit[1] > (now := time.time()):
-        self.replies[req_id] = (hit[0], min(hit[1], now + read_ttl))
-        self.read[req_id] = None
-        self.read.move_to_end(req_id)
-        return hit[0]
-      self.discard((req_id,))
-    if not pending:
-      raise RequestGoneError(f"sampling request not found: {req_id}")
-    return None
-
-  def publish(self, entry, reply, ttl):
-    req_id = entry.id
-    if reply.stability:
-      reply = replace(reply, stability=None)
-    self.reply_bytes += len(reply.body)
-    self.replies[req_id] = (reply, time.time() + ttl)
-    while self.reply_bytes > SAMPLE_REPLY_BYTES and len(self.replies) > 1:
-      oldest = next(iter(self.read), None) or next(iter(self.replies))
-      self.discard((oldest,))
-    self.cursor += 1
-    self.receipts[entry.run, entry.clone].append((self.cursor, req_id, len(reply.body) if reply.ok else None))
-
-  def discard(self, ids):
-    for req in ids:
-      self.read.pop(req, None)
-      if hit := self.replies.pop(req, None):
-        self.reply_bytes -= len(hit[0].body)
-
-  def completions(self, key, after):
-    if ready := self.receipts.get(key):
+  def completions(self, clone, after):
+    if ready := self.receipts.get(clone):
       del ready[: bisect_right(ready, after, key=itemgetter(0))]
       if ready:
         items = [
@@ -99,16 +65,41 @@ class SampleReplies:
           for _, req, size in ready
         ]
         return items, ready[-1][0]
-      del self.receipts[key]
+      del self.receipts[clone]
 
-  def drop(self, run):
-    self.seen = {k: v for k, v in self.seen.items() if k.rpartition(":")[0] != run}
-    for key in [k for k in self.receipts if k[0] == run]:
-      del self.receipts[key]
 
-  def gc(self, now: float, runs) -> None:
-    for key in tuple(self.receipts):
-      if (row := runs.get(key[0])) is None or row.deleted_at:
-        del self.receipts[key]
-    self.discard([k for k, (_, exp) in self.replies.items() if exp <= now])
-    self.seen = {k: v for k, v in self.seen.items() if v[1] > now}
+class SampleReplies:
+  """The two FIFO queues share one byte limit; previously read payloads leave first."""
+
+  def __init__(self):
+    self.unread, self.read = {}, {}
+    self.cursor = self.reply_bytes = 0
+
+  def read_reply(self, req_id: str, read_ttl: float, *, pending: bool) -> Reply | None:
+    if hit := self.read.pop(req_id, None) or self.unread.pop(req_id, None):
+      if hit[1] > (now := time.time()):
+        self.read[req_id] = (hit[0], min(hit[1], now + read_ttl))
+        return hit[0]
+      self.reply_bytes -= len(hit[0].body)
+    if not pending:
+      raise RequestGoneError(f"sampling request not found: {req_id}")
+
+  def publish(self, session, entry, reply, ttl):
+    if reply.stability:
+      reply = replace(reply, stability=None)
+    size = len(reply.body)
+    self.reply_bytes += size
+    self.unread[entry.id] = (reply, time.time() + ttl)
+    while self.reply_bytes > SAMPLE_REPLY_BYTES and len(self.read) + len(self.unread) > 1:
+      self.discard((next(iter(self.read or self.unread)),))
+    self.cursor += 1
+    session.receipts[entry.clone].append((self.cursor, entry.id, size if reply.ok else None))
+
+  def discard(self, ids):
+    for req in ids:
+      if hit := self.read.pop(req, None) or self.unread.pop(req, None):
+        self.reply_bytes -= len(hit[0].body)
+
+  def gc(self, now):
+    for queue in (self.read, self.unread):
+      self.discard([req for req, (_, expires) in queue.items() if expires <= now])

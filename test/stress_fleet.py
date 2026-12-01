@@ -478,7 +478,10 @@ class Stress(BusTest):
         f"did not settle after deleting every run: procs {sorted(self.bus.state().procs)} workers {workers}"
       )
     left = {
-      "queues": sorted([r.id for r in self.bus.sql("SELECT id FROM commands")] + list(self.bus.inbox.by_id)),
+      "queues": sorted(
+        [r.id for r in self.bus.sql("SELECT id FROM commands")]
+        + [rid for s in self.bus.inbox.sessions.values() for rid in s.calls]
+      ),
       "writing": sorted(self.bus.inbox.versions(time.time())),
       "owners": [r for r in trainers if (row := self.bus.record(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},

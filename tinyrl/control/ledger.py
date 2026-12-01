@@ -50,9 +50,8 @@ class Ledger:
     self.sql, self.one = self.db.sql, self.db.one
     self.inbox, self.nodes = Inbox(self.db), NodeTable(self.db)
     self.schedule = scheduler or globals()["scheduler"].schedule
-    self.events, self.waiters, self.work_event = deque(maxlen=100_000), weakref.WeakValueDictionary(), asyncio.Event()
+    self.events, self.waiters = deque(maxlen=100_000), weakref.WeakValueDictionary()
     self.plan_due = self.gc_due = self.sweep_due = 0.0
-    self.transfer_pins = lambda: ()
     self.seq = self.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
 
   async def aclose(self):
@@ -75,8 +74,8 @@ class Ledger:
       return
     params = asdict(u) | dict(lora=json.dumps(u.lora), created=created or time.time(), status=status)
     self.sql(
-      """INSERT OR IGNORE INTO training_runs(id,base_model,rank,session_id,model_path,lora,exclusive,train_run,gpus,account,created,status)
-      VALUES(:id,:base,:rank,:session,:model_path,:lora,:exclusive,:train_run,:gpus,:account,:created,:status)""",
+      """INSERT OR IGNORE INTO training_runs(id,base_model,rank,session_id,lora,exclusive,gpus,account,created,status)
+      VALUES(:id,:base,:rank,:session,:lora,:exclusive,:gpus,:account,:created,:status)""",
       params,
     )
 
@@ -93,8 +92,8 @@ class Ledger:
 
   def get_run(self, rid):
     if r := self.record(rid):
-      head = self.inbox.head(rid)
-      owner = r.owner or (head.owner if head and not head.sample else None)
+      head = None if r.sample or r.owner else self.inbox.head(rid)
+      owner = r.owner or (head.owner if head else None)
       fields = {"created": r.created, "status": r.status} | (r.counters if r.sample else {k: r[k] for k in COUNTERS})
       if owner:
         fields["owner"] = list(owner)
@@ -125,7 +124,7 @@ class Ledger:
           params,
         )
     if finish:
-      self.notify_work()
+      self.notify()
 
   def get_session(self, sid):
     if r := self.one("SELECT * FROM sessions WHERE id=?", (sid,)):
@@ -155,13 +154,13 @@ class Ledger:
         self.sql("SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id", (sid,))
       ):
         train |= bool(self.submit_command(rid, Op.DELETE_MODEL, b"{}"))
-      for rid, session in self.inbox.sessions.items():
-        if not session.deleted_at and session.model.session == sid:
-          self.delete_run(rid)
       self.sql(
         "UPDATE sessions SET seen=CASE WHEN ? THEN ? ELSE seen END,active=? WHERE id=?",
         (train, time.time(), train, sid),
       )
+    for rid, session in self.inbox.sessions.items():
+      if not session.deleted_at and session.model.session == sid:
+        self.delete_run(rid)
 
   def create_custom_loss(self, session_id, seq_id, spec):
     types.validate_custom_loss(spec)
@@ -186,7 +185,8 @@ class Ledger:
 
   def put_reply(self, key, reply):
     self.sql(
-      "INSERT OR REPLACE INTO replies VALUES(?,?,?)", (key, time.time() + REPLY_TTL, msgspec.msgpack.encode(reply))
+      "INSERT INTO replies VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET expires=excluded.expires",
+      (key, time.time() + REPLY_TTL, msgspec.msgpack.encode(reply)),
     )
 
   def seen_request(self, rid, seq_id):
@@ -226,8 +226,6 @@ class Ledger:
       self.inbox.submit(
         cmd, self.seq, seq_id, SESSION_TTL, uri, pins, ckpt.version if ckpt else None, row if sample else None
       )
-      if sampler:
-        self.insert_model(sampler)
       if sample and row.model.model_path and not ckpt:
         self.settle(
           cmd.request_id, None, Completion(Reply.error(ValueError(f"no checkpoint at {row.model.model_path}")))
@@ -235,29 +233,33 @@ class Ledger:
     if new:
       self._created(target)
     if sampler:
+      self.insert_model(sampler)
       self._created(sampler)
-    self.notify_work()
+    self.notify()
     return cmd.request_id
 
   def cancel_request(self, req):
-    with self.db:
+    with contextlib.nullcontext() if req.partition("/")[0] in self.inbox.sessions else self.db:
       if not (c := self.inbox.get(req)):
         return False
       error = Reply.error(RuntimeError(f"request {req} was cancelled"))
       if c.owner and not c.sample:
-        if not c.cancelled:
-          self.sql("UPDATE commands SET cancelled=1 WHERE id=?", (req,))
-          self.put_reply(req, error)
-          self.notify(req)
+        # Publish cancellation now and retain the in-flight command until the trainer reports its state.
+        self.put_reply(req, error)
+        self.notify(req)
       else:
         self.settle(req, c.owner, Completion(error, attempt=c.attempt))
-    self.notify_work()
+    self.notify()
     return True
 
   async def retrieve_futures(self, sid, clone=0, prev_cursor=0, timeout=30, retrieved_request_ids=()):
     self.inbox.results.discard(retrieved_request_ids)
     key = (sid, clone)
-    return await self._wait(key, lambda: self.inbox.results.completions(key, prev_cursor), timeout) or ([], prev_cursor)
+
+    def read():
+      return s.completions(clone, prev_cursor) if (s := self.inbox.sessions.get(sid)) else None
+
+    return await self._wait(key, read, timeout) or ([], prev_cursor)
 
   def queue_state(self, req):
     if (
@@ -273,7 +275,7 @@ class Ledger:
     if not (r := self.record(rid)) or r.status == "deleted":
       return {"live": False}
     calls = list(self.inbox.rows(rid))
-    return flight_status(len(calls), [(c.id, c.owner_wid, c.claimed_at) for c in calls if c.owner], time.time())
+    return flight_status(len(calls), [(c.id, c.owner[0], c.claimed_at) for c in calls if c.owner], time.time())
 
   def put_checkpoint(self, c):
     rid, name = parse_uri(c.uri)
@@ -317,40 +319,41 @@ class Ledger:
       roots = {
         r[0]
         for r in self.sql(
-          "SELECT version FROM checkpoints UNION SELECT snapshot FROM training_runs WHERE status='saved' AND snapshot IS NOT NULL"
+          "SELECT version FROM checkpoints UNION SELECT snapshot FROM training_runs WHERE status='saved' AND snapshot IS NOT NULL UNION SELECT version FROM transfers WHERE expires>?",
+          (time.time(),),
         )
       }
-      roots.update(self.inbox.versions(time.time()) | set(self.transfer_pins()))
+      roots.update(self.inbox.versions(time.time()))
       return sorted({v.partition("@")[0] for v in roots if v})
 
   def delete_run(self, rid, owned=False):
     with self.db:
       if not (r := self.record(rid)):
         return
-      if r.sample:
-        r.deleted_at = time.time()
-        self.inbox.results.drop(rid)
-      else:
+      if owned:
+        self.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
+      if not r.sample:
         self.sql(
           """UPDATE training_runs SET status='deleted',deleted_at=?,owner_wid=NULL,owner_node=NULL,owner_boot=NULL,snapshot=NULL,revision=NULL WHERE id=?""",
           (time.time(), rid),
         )
-      if r.sample:
-        for c in list(self.inbox.rows(rid)):
-          self.inbox.remove_sample(c)
-          self.notify(c.id)
-      else:
         error = msgspec.msgpack.encode(Reply.error(RuntimeError(f"run {rid} was deleted")))
         self.sql(
-          "INSERT OR REPLACE INTO replies SELECT id,?,? FROM commands WHERE run_id=? AND NOT cancelled",
+          """INSERT INTO replies SELECT id,?,? FROM commands WHERE run_id=?
+          ON CONFLICT(id) DO UPDATE SET expires=excluded.expires""",
           (time.time() + REPLY_TTL, error, rid),
         )
         for (req,) in self.sql("DELETE FROM commands WHERE run_id=? RETURNING id", (rid,)):
           self.notify(req)
-      if owned:
-        self.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
+    if r.sample:
+      r.deleted_at = time.time()
+      r.receipts.clear()
+      r.seen.clear()
+      for c in list(r.calls.values()):
+        self.inbox.remove_sample(c)
+        self.notify(c.id)
     self.record_event(Ev.RUN_DELETED, {"run": rid})
-    self.notify_work()
+    self.notify()
 
   def account(self, rid):
     run = self.model(rid)
@@ -402,7 +405,7 @@ class Ledger:
 
   def claim(self, c, owner, block):
     if c.sample:
-      if c.owner or c.id not in self.inbox.by_id:
+      if c.owner or self.inbox.get(c.id) is not c:
         return None
       c.owner, c.block, c.claimed_at = owner, block, time.time()
       self.inbox.active[c.id] = c
@@ -420,7 +423,7 @@ class Ledger:
       snapshot = None if c.op == Op.LOAD_WEIGHTS else run.snapshot
       claimed = self.one(
         f"""UPDATE commands SET owner_wid=:wid,owner_node=:node,owner_boot=:boot,gpus=:gpus,claimed_at=:at,snapshot=:snapshot,version=:version
-        WHERE id=:id AND attempt=:attempt AND owner_wid IS NULL AND seq=(SELECT min(seq) FROM commands WHERE run_id=:run)
+        WHERE id=:id AND owner_wid IS NULL AND seq=(SELECT min(seq) FROM commands WHERE run_id=:run)
         AND NOT EXISTS(SELECT 1 FROM commands WHERE owner_wid=:wid AND owner_node=:node AND owner_boot=:boot)
         RETURNING {COLUMNS},0 AS sample""",
         dict(
@@ -432,7 +435,6 @@ class Ledger:
           snapshot=snapshot,
           version=version,
           id=c.id,
-          attempt=c.attempt,
           run=c.run,
         ),
       )
@@ -455,8 +457,7 @@ class Ledger:
         wait_ms=max(0, charge.started_ms - entry_sort_key(c.entry_id)[0]) if charge else 0,
       )
       if not c.sample:
-        if not c.cancelled:
-          self.put_reply(c.id, reply)
+        self.put_reply(c.id, reply)
         changes = ",".join(f"{k}={k}+:{k}" for k in COUNTERS)
         self.sql(
           f"UPDATE training_runs SET {changes},fair_ms=CASE WHEN EXISTS(SELECT 1 FROM commands WHERE run_id=:run) THEN fair_ms+:gpu END WHERE id=:run",
@@ -485,10 +486,10 @@ class Ledger:
       for k, n in delta.items():
         session.counters[k] += n
       session.fair_ms = session.fair_ms + gpu if session.depth and session.fair_ms is not None else None
-      self.inbox.results.publish(c, reply, REPLY_TTL)
+      self.inbox.results.publish(session, c, reply, REPLY_TTL)
       self.notify((c.run, c.clone))
     self.notify(key)
-    self.notify_work()
+    self.notify()
     return True
 
   def clear_owners(self, node, boot, workers=None):
@@ -526,16 +527,12 @@ class Ledger:
         "UPDATE training_runs SET status=?,snapshot=?,revision=NULL,owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE id=?",
         ("saved" if snapshot else "lost", snapshot, rid),
       )
-    self.notify_work()
+    self.notify()
     return True
 
-  def notify(self, req_id: str) -> None:
+  def notify(self, req_id=None) -> None:
     if ev := self.waiters.pop(req_id, None):
       ev.set()
-
-  def notify_work(self) -> None:
-    ev, self.work_event = self.work_event, asyncio.Event()
-    ev.set()
 
   def record_event(self, kind: Ev, body: dict) -> Event:
     self.seq += 1
@@ -550,7 +547,7 @@ class Ledger:
   def _created(self, run):
     info = {k: getattr(run, k) for k in ("role", "base", "rank", "exclusive", "train_run", "gpus")}
     self.record_event(Ev.RUN_CREATED, {"run": run.id} | info)
-    self.notify_work()
+    self.notify()
 
   async def _wait(self, key, read, timeout):
     deadline = time.monotonic() + timeout
@@ -621,7 +618,7 @@ class Ledger:
       del self.nodes[node_id]
     self.inbox.reclaim(node_id, boot_id)
     self.record_event(Ev.NODE_LOST, {"node": node_id})
-    self.notify_work()
+    self.notify()
 
   def expire_nodes(self) -> None:
     for nid, bid in self.nodes.expired():
@@ -695,7 +692,7 @@ class Ledger:
     ):
       delay = wait_ms / 1000 if plan.wake_after is None else min(wait_ms / 1000, plan.wake_after)
       with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(self.work_event.wait(), delay)
+        await asyncio.wait_for(self.waiters.setdefault(None, asyncio.Event()).wait(), delay)
       current = self.fence(node, boot_id)
       if time.monotonic() >= self.plan_due:
         self.reconcile()
@@ -756,7 +753,11 @@ class Ledger:
       self.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
       if mono >= self.gc_due:
         self.gc_due = mono + GC_S
-        for table in ("dedup", "replies", "stability"):
+        self.sql(
+          "DELETE FROM replies WHERE expires<=? AND NOT EXISTS(SELECT 1 FROM commands WHERE commands.id=replies.id)",
+          (now,),
+        )
+        for table in ("dedup", "stability", "transfers"):
           self.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
         cutoff = now - SESSION_TTL
         self.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
@@ -764,8 +765,9 @@ class Ledger:
           "DELETE FROM training_runs WHERE 0<deleted_at AND deleted_at<=? AND session_id NOT IN (SELECT id FROM sessions)",
           (cutoff,),
         )
-        self.inbox.results.gc(now, self.inbox.sessions)
+        self.inbox.results.gc(now)
         for rid, s in list(self.inbox.sessions.items()):
+          s.seen = {k: v for k, v in s.seen.items() if v[1] > now}
           if 0 < s.deleted_at <= cutoff and not self.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
             del self.inbox.sessions[rid]
     return self.reconcile()

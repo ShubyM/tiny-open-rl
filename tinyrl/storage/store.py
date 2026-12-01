@@ -16,6 +16,7 @@ import os
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -213,6 +214,26 @@ class Store:
       shutil.rmtree(folder, ignore_errors=True)
     return f"{version}@{self.peer}" if self.remote and self.peer else version
 
+  def draft_folder(self) -> Path:
+    # Keep uncommitted uploads outside the peer HTTP root, on the checkpoint filesystem where possible.
+    self.objects.parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="tinyrl-upload-", dir=self.objects.parent))
+
+  def publish_draft(self, version: str, source: Path) -> None:
+    """Draft writes replace files atomically. An immutable snapshot can share their inodes and retry its upload."""
+
+    def copy_file(src, dst):
+      try:
+        os.link(src, dst)
+      except OSError:
+        shutil.copy2(src, dst)
+
+    if not object_id(version):
+      raise ValueError(f"invalid checkpoint version {version!r}")
+    if self.cached_folder(version) is None:
+      self.publish(version, functools.partial(shutil.copytree, source, dirs_exist_ok=True, copy_function=copy_file))
+    self.upload_version(version)
+
   @span("store.put")
   def put(self, tensors: dict[str, torch.Tensor], meta: dict | None = None, *, version: str | None = None) -> str:
     return self.publish(version, lambda folder: self.write_checkpoint_files(folder, tensors, meta or {}))
@@ -259,55 +280,69 @@ class Store:
     path = self.objects / version
     return str(path) if object_id(version) and path.is_dir() else None
 
-  def local_folder(self, reference: str) -> tuple[str, str]:
-    """Resolve exactly the published version through shared disk, the local cache, a peer, or the bucket."""
+  def read_files(self, reference, local, remote):
+    """Try the immutable local, peer and bucket sources. A failed peer operation retries against the bucket."""
     version, _, peer = (reference or "").partition("@")
     if not object_id(version):
       raise ValueError(f"no checkpoint for version {version!r}")
-    folder = str(self.objects / version)
-    if os.path.isdir(folder):
+    folder = self.objects / version
+    if folder.is_dir():
       if self.remote:
         os.utime(folder)
-      return folder, version
+      return local(folder)
     if not self.remote:
       raise ValueError(f"no checkpoint for version {version}")
-    dest = f"{self.base}/objects/{version}"
 
-    def download(fs, prefix: str, listing: str) -> tuple[str, str]:
-      data = fs.cat_file(f"{prefix}/{listing}")
-
-      def fill(tmp):
-        parallel(lambda n: fs.get_file(f"{prefix}/{n}", f"{tmp}/{n}"), json.loads(data))
-        # The rehydrated directory can itself serve the original peer reference during a later eviction.
-        marker = Path(tmp, ".files")
-        marker.write_bytes(data)
-        marker.replace(Path(folder).with_suffix(".manifest"))
-
-      return atomic_dir(folder, fill), version
+    def read(fs, prefix, listing):
+      names = json.loads(fs.cat_file(f"{prefix}/{listing}"))
+      if not all(isinstance(n, str) and n not in ("", ".", "..") and Path(n).name == n for n in names):
+        raise ValueError("a checkpoint manifest must name files in its directory")
+      return remote(folder, fs, prefix, names)
 
     if peer:
-      with contextlib.suppress(Exception):  # A vanished or incomplete peer falls back to the published bucket manifest.
+      with contextlib.suppress(Exception):
         http = fsspec.filesystem(
           "http", client_kwargs={"timeout": aiohttp.ClientTimeout(sock_connect=10, sock_read=10)}
         )
-        return download(http, f"http://{peer}/{version}", "")
+        return read(http, f"http://{peer}/{version}", "")
+    dest = f"{self.base}/objects/{version}"
     if not self.fs.exists(f"{dest}/manifest.json"):
       raise ValueError(f"version {version} has not landed" + (f", and {peer} failed to copy" if peer else ""))
-    return download(self.fs, dest, "manifest.json")
+    return read(self.fs, dest, "manifest.json")
+
+  def local_folder(self, reference: str) -> tuple[str, str]:
+    def copy(folder, fs, prefix, names):
+      def fill(tmp):
+        parallel(lambda n: fs.get_file(f"{prefix}/{n}", f"{tmp}/{n}"), names)
+        marker = Path(tmp, ".files")
+        marker.write_text(json.dumps(names))
+        marker.replace(folder.with_suffix(".manifest"))
+
+      return atomic_dir(str(folder), fill)
+
+    folder = self.read_files(reference, str, copy)
+    return folder, Path(folder).name
+
+  def filenames(self, reference):
+    return sorted(
+      self.read_files(
+        reference, lambda folder: json.loads(file_manifest(folder)), lambda folder, fs, prefix, names: names
+      )
+    )
 
   def weight_files(self, version: str) -> list[Path]:
     folder, _ = self.local_folder(version)
     return sorted(Path(folder).glob("*.safetensors"))
 
   def read_meta(self, reference: str) -> dict:
-    version = reference.partition("@")[0]
-    prefix = f"{self.base}/objects/{version}"
-    if self.remote and object_id(version) and self.fs.exists(f"{prefix}/manifest.json"):
-      names = json.loads(self.fs.cat_file(f"{prefix}/manifest.json"))
+    def read(folder, fs, prefix, names):
       first = sorted(n for n in names if n.endswith(".safetensors"))[0]
-      with self.fs.open(f"{prefix}/{first}", "rb", block_size=8192) as f:
+      # The node HTTP server streams files. Read its header in one stream even when it exceeds a range block.
+      block_size = 0 if prefix.startswith(("http://", "https://")) else 8192
+      with fs.open(f"{prefix}/{first}", "rb", block_size=block_size) as f:
         return read_header(f)
-    return header(self.weight_files(reference)[0])
+
+    return self.read_files(reference, lambda folder: header(sorted(folder.glob("*.safetensors"))[0]), read)
 
   @span("store.get")
   def get(self, version: str) -> tuple[dict[str, torch.Tensor], dict]:
