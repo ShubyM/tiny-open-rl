@@ -54,6 +54,11 @@ class SamplingSession:
   def depth(self):
     return len(self.calls)
 
+  def heads(self):
+    for stream in self.streams.values():
+      if head := next((c for c in stream.values() if not c.owner), None):
+        yield head
+
   def completions(self, clone, after):
     if ready := self.receipts.get(clone):
       del ready[: bisect_right(ready, after, key=itemgetter(0))]

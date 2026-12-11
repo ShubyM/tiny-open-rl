@@ -242,7 +242,8 @@ class WorkerPool:
     self.samplers = samplers
     self.workers = []
     self.ready = {run.id: run.heads[0].op for run in samplers if run.heads}
-    self.stage = False
+
+    self.versions = {h.version for run in samplers for h in run.heads if h.version}
     self.replicas = int(bool(samplers))
     if samplers and (spec := samplers[0].spec).elastic:
       depths = [run.depth for run in samplers if run.depth]
@@ -265,6 +266,7 @@ class Allocator:
     self.cache = {n: set(controller.nodes[n].status.staged) | {None} for n in self.state.nodes}
     samplers = defaultdict(list)
     self.reserved_gpus, self.wake_delays = set(), []
+    self.stage = set()
     self.occupants = {(w.node, g): w for w in workers for g in w.gpus}
     self.gang_devices = {(w.node, g) for w in workers if w.spec.gpus > 1 for g in w.observed.bound}
     for job in self.state.runs.values():
@@ -395,6 +397,11 @@ class Allocator:
     batch = [claim for req in requests if (claim := self.controller.reserve(req, owner, block))]
     if not batch:
       return
+    # A wave can consume several other runs' turns, or just part of a version stream.
+    if spec.role == Role.SAMPLER:
+      for rid in {c.run for c in batch}:
+        job = self.state.runs[rid]
+        job.heads = list(job.row.heads())
     if not worker.observed.spec and not worker.claims:
       self.controller.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
     if spec.role == Role.TRAINER and run.worker is not worker:
@@ -417,9 +424,10 @@ class Allocator:
     for accounts in (exclusive, shared):
       for account in account_turns(accounts, self.budget, charged):
         _, run = accounts[account].popleft()
-        yield run
+        if run.heads:
+          yield run
 
-  def plan(self):
+  def allocate(self):
     charged = Counter()
     for run in self.turns(charged):
       if len(self.reserved_gpus) == self.capacity:
@@ -429,7 +437,7 @@ class Allocator:
         continue
       spec = run.spec
       if turn.node == self.requesting_node and spec.role == Role.SAMPLER:
-        self.pools[spec].stage = True
+        self.stage.add(spec)
       if turn.needs_weights:
         continue
 
@@ -450,6 +458,9 @@ class Allocator:
             self.response.release.setdefault(other.id, Release.PARK)
         else:
           self.claim_turn(run, turn)
+
+  def plan(self):
+    self.allocate()
     for w in self.state.procs.values():
       if w.node != self.requesting_node:
         continue
@@ -460,10 +471,8 @@ class Allocator:
           self.response.grants.append(Grant(w.id, w.spec, w.gpus, work))
       elif invalid := w.observed.loaded.keys() - self.state.runs.keys():
         self.response.release[w.id] = DetachRun(min(invalid))
-    versions = set()
+    versions = {v for spec in self.stage for v in self.pools[spec].versions}
     for pool in self.pools.values():
-      if pool.stage:
-        versions.update(head.version for run in pool.samplers for head in run.heads if head.version)
       for w in pool.workers[pool.replicas :]:
         if w.node == self.requesting_node and w.observed.spec and not w.claims and not w.observed.loaded:
           self.response.release[w.id] = Release.STOP

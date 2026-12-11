@@ -66,6 +66,13 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
       self.controller.create_run(run)
     return self.controller.submit_command(run.id, op, b"{}")
 
+  async def test_batched_sessions_leave_the_next_gpu_for_training(self):
+    samples = {self.submit(Run(r, "base", 0, role=Role.SAMPLER), Op.SAMPLE) for r in ("a", "b")}
+    trainer = self.submit(Run("trainer", "other", 4))
+    plan = await self.pull("node", 2)
+    self.assertEqual({g.gpus for g in plan.grants}, {(0,), (1,)})
+    self.assertCountEqual([{c.request_id for c in g.work} for g in plan.grants], [samples, {trainer}])
+
   async def test_cold_sampler_sessions_share_one_staging_request(self):
     uri = "tinker://source/sampler_weights/named"
     runs = [Run(f"samp-{i}", "base", 1, model_path=uri, role=Role.SAMPLER) for i in range(48)]

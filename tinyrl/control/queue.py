@@ -84,9 +84,7 @@ class CommandQueue:
     """One unclaimed head per trainer FIFO or sampler weight version."""
     yield from self.db.sql("SELECT * FROM ready_trainers")
     for session in self.sampling_sessions.values():
-      for stream in session.streams.values():
-        if head := next((c for c in stream.values() if not c.owner), None):
-          yield head
+      yield from session.heads()
 
   def queued(self, head):
     return (c for c in self.sampling_sessions[head.run].streams[head.version].values() if not c.owner)
