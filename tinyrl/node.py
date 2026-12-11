@@ -77,7 +77,8 @@ class Worker:
     self.idle_since = self.switch_s = self.gpu_ms = 0.0
     self.loaded: dict[str, Residency] = {}
     self.offering: str | None = None
-    self.tasks = {}  # (request id, attempt) owns work until acknowledgement; None owns exclusive maintenance
+    self.tasks: dict[tuple[str, int], asyncio.Task] = {}  # retained through acknowledgement
+    self.maintenance: asyncio.Task | None = None
     self.gpu_timer, self.shared_calls, self.broken = GpuTimer(spec.gpus), {}, False
 
   @property
@@ -87,13 +88,17 @@ class Worker:
   def exited(self) -> bool:
     return bool((p := getattr(self.model, "proc", None)) and p.poll() is not None)
 
+  @property
+  def unavailable(self):
+    return self.broken or self.exited() or self.maintenance is not None
+
   def observe(self, now: float, reported=()) -> LocalWorker:
-    holding = {key[0]: key[1] for key in self.tasks if key and key[0] not in reported}
+    holding = {rid: attempt for rid, attempt in self.tasks if rid not in reported}
     return LocalWorker(
       current=self.block,
       bound=self.bound,
       holding=holding if self.spec.role == Role.SAMPLER else tuple(holding),
-      busy=None in self.tasks or self.offering is not None or self.broken or self.exited(),
+      busy=self.unavailable or self.offering is not None,
       resident_s=now - self.resumed_at if self.resumed_at is not None else None,
       switch_s=self.switch_s,
       idle_s=now - self.idle_since if self.idle_since else None,
@@ -101,7 +106,7 @@ class Worker:
       loaded=self.loaded.copy(),
       pid=p.pid if (p := getattr(self.model, "proc", None)) and p.poll() is None else None,
       spec=self.spec,
-      offering=self.offering if None not in self.tasks else None,
+      offering=None if self.maintenance else self.offering,
     )
 
   async def place(self, gpus, open_model=None):
@@ -129,7 +134,7 @@ class Worker:
       await self.share(gpus, resume)
 
   async def close(self) -> None:
-    await cancel(*self.tasks.values())
+    await cancel(self.maintenance, *self.tasks.values())
     while self.model is not None:
       try:
         await self.model.close()
@@ -224,13 +229,20 @@ class NodeDaemon:
   def active(self):
     """A finished task remains in its slot only when its value still needs an acknowledgement."""
     active = []
-    for jobs in (self.staging, *(w.tasks for w in self.workers.values() if w.tasks)):
-      for key, task in tuple(jobs.items()):
-        if task.done() and (task.cancelled() or task.result() is None):
-          del jobs[key]
+    self.staging = {v: t for v, t in self.staging.items() if not t.done()}
+    for w in self.workers.values():
+      if w.maintenance and w.maintenance.done():
+        if not w.maintenance.cancelled():
+          w.maintenance.result()
+        w.maintenance = None
+      if w.maintenance:
+        active.append(w.maintenance)
+      for key, task in tuple(w.tasks.items()):
+        if task.cancelled():
+          del w.tasks[key]
         else:
           active.append(task)
-    return active
+    return active + list(self.staging.values())
 
   def busy(self):
     return bool(self.active())
@@ -313,8 +325,8 @@ class NodeDaemon:
         continue  # The prepared image is already waiting for the controller.
       if action == Release.PARK and (not w.block or w.spec.exclusive):
         continue
-      if action and not w.tasks:
-        w.tasks[None] = asyncio.create_task(self.transition(w, action))
+      if action and not w.tasks and not w.maintenance:
+        w.maintenance = asyncio.create_task(self.transition(w, action))
     occupied = {g: w.id for w in self.workers.values() for g in w.block}
     for grant in plan.grants:
       wid, spec, block = grant.worker, grant.spec, grant.gpus
@@ -327,16 +339,31 @@ class NodeDaemon:
         continue
       if not (w := self.workers.get(wid)):
         w = self.workers[wid] = Worker(wid, spec, bound=() if spec.movable else block)
-      if w.spec != spec or (w.block or w.bound or block) != block or None in w.tasks or w.broken or w.exited():
+      if w.spec != spec or (w.block or w.bound or block) != block or w.unavailable:
         continue
       w.block = block
       occupied.update(dict.fromkeys(block, wid))
-      held = {key[0] for key in w.tasks}
+      held = {rid for rid, _ in w.tasks}
       for i in work:
         rid = i.request_id
         if rid not in held and (spec.role == Role.SAMPLER or not w.tasks):
           w.tasks[rid, i.attempt] = asyncio.create_task(w.execute(i, block, self, ready.get(i.version)))
           held.add(rid)
+
+  def observe(self, start):
+    due = not self.draining and time.time() - self.swept > SWEEP_S and (not self.sweeping or self.sweeping.done())
+    workers, completed, total = {}, [], 0
+    for wid, w in self.workers.items():
+      reported = set()
+      for (rid, _), task in w.tasks.items():
+        if task.done() and not task.cancelled() and (result := task.result()) is not None:
+          if not completed or total + len(result.reply.body) <= 8 * 2**20:
+            completed.append((wid, rid, result))
+            reported.add(rid)
+            total += len(result.reply.body)
+      workers[wid] = w.observe(start, reported)
+    staged = tuple(v for v in self.wanted if self.store.cached_folder(v))
+    return NodeStatus(self.gpus, self.draining, self.lag, workers, staged, due, tuple(completed))
 
   async def step_once(self, wait_ms=0):
     if time.monotonic() - self.last_ok >= LEASE_MS / 1000:
@@ -348,20 +375,7 @@ class NodeDaemon:
     idle = 0 if self.busy() or self.draining else min(wait_ms, LEASE_MS // 2)
     if self.next_wake is not None:
       idle = min(idle, max(0, int((self.next_wake - start) * 1000)))
-    due = not self.draining and time.time() - self.swept > SWEEP_S and (not self.sweeping or self.sweeping.done())
-    workers, completed, total = {}, [], 0
-    for wid, w in self.workers.items():
-      reported = set()
-      for key, task in w.tasks.items():
-        if task.done() and not task.cancelled() and (result := task.result()) is not None:
-          if not completed or total + len(result.reply.body) <= 8 * 2**20:
-            rid = key[0]
-            completed.append((wid, rid, result))
-            reported.add(rid)
-            total += len(result.reply.body)
-      workers[wid] = w.observe(start, reported)
-    staged = tuple(v for v in self.wanted if self.store.cached_folder(v))
-    status = NodeStatus(self.gpus, self.draining, self.lag, workers, staged, due, tuple(completed))
+    status = self.observe(start)
     try:
       async with asyncio.timeout_at(deadline):
         plan = await self.control.take(self.id, self.boot_id, status, wait_ms=idle)
@@ -374,9 +388,9 @@ class NodeDaemon:
         await self.reset()
       return False
     self.last_ok, self.lag = start, max(0, time.monotonic() - start - idle / 1000)
-    for wid, rid, result in completed:
+    for wid, rid, result in status.completed:
       self.workers[wid].tasks.pop((rid, result.attempt), None)
-    if due:
+    if status.want_sweep:
       self.swept = time.time()
 
       def sweep():

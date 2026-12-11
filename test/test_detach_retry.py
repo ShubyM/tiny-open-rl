@@ -87,12 +87,12 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
 
     self.control.take = take
     self.node.apply(NodePlan(release={"w": DetachRun("a")}))
-    await self.worker.tasks[None]
+    await self.worker.maintenance
     self.assertFalse(await self.node.step_once())
     self.assertEqual((controller.record("a").status, controller.record("a").snapshot), ("saved", "snapshot-a"))
     self.assertIn("a", self.worker.loaded)
     self.assertTrue(await self.node.step_once())
-    await self.worker.tasks[None]
+    await self.worker.maintenance
     self.assertEqual(reports[0], reports[1])
     self.assertEqual(
       [call.args[:2] for call in self.model.call.await_args_list], [("save_run", "a"), ("drop_run", "a")]
@@ -116,10 +116,10 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
   async def test_an_old_drop_authorization_cannot_release_a_newer_offered_image(self):
     self.model.call.return_value = "latest"
     self.node.apply(NodePlan(release={"w": DetachRun("a")}))
-    await self.worker.tasks[None]
+    await self.worker.maintenance
     old = Residency(False, "a/0", "older")
     self.node.apply(NodePlan(release={"w": DetachRun("a", discard=old)}))
-    await self.worker.tasks[None]
+    await self.worker.maintenance
     self.assertEqual(self.worker.loaded["a"], Residency(False, "a/1", "latest"))
     self.assertEqual(self.worker.offering, "a")
     self.model.call.assert_awaited_once()
@@ -148,16 +148,16 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     req = controller.submit_command(run.id, Op.FORWARD_BACKWARD, read.SerializeToString())
     controller.claim(controller.queue.head(run.id), (worker.id, node.id, node.boot_id), (0,))
     node.apply(NodePlan(release={worker.id: DetachRun(run.id)}))
-    await worker.tasks[None]
+    await worker.maintenance
     image = worker.loaded[run.id].snapshot
     await node.drain(run.id)
     self.assertTrue((await controller.wait_for_reply(req, 0)).ok)
     self.assertEqual(worker.loaded[run.id], Residency(False, revision, image))
 
     node.apply(NodePlan(release={worker.id: DetachRun(run.id)}))
-    await worker.tasks[None]
+    await worker.maintenance
     await node.tick()
-    await worker.tasks[None]
+    await worker.maintenance
     self.assertNotIn(run.id, worker.loaded)
     self.assertEqual((controller.record(run.id).status, controller.record(run.id).snapshot), ("saved", image))
 

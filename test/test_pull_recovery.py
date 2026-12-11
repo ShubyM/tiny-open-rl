@@ -108,13 +108,13 @@ time.sleep(60)
     worker.loaded["run"] = Residency(revision="run/1")
     with patch("tinyrl.node.TICK", 0):
       self.node.apply(NodePlan(release={"w": Release.STOP}))
-      await asyncio.wait_for(worker.tasks[None], 10)
+      await asyncio.wait_for(worker.maintenance, 10)
       async with asyncio.timeout(2):
         while model.proc.poll() is None:
           await asyncio.sleep(0.01)
       self.node.apply(NodePlan())
-      self.assertIn(None, worker.tasks)
-      await asyncio.wait_for(worker.tasks[None], 10)
+      self.assertIsNotNone(worker.maintenance)
+      await asyncio.wait_for(worker.maintenance, 10)
     self.assertNotIn("w", self.node.workers)
     self.assertIsNotNone(model.proc.poll())
 
@@ -167,7 +167,7 @@ time.sleep(60)
     self.node.apply(NodePlan([other]))
     self.node.open_model.assert_not_called()
     parked.set()
-    await worker.tasks[None]
+    await worker.maintenance
     self.assertFalse(worker.resident)
     startup = asyncio.Event()
     self.node.open_model.side_effect = lambda w, s, g: SimpleNamespace(
@@ -215,7 +215,7 @@ time.sleep(60)
       self.assertNotIn("other", self.node.workers)
     finally:
       release.set()
-      await worker.tasks[None]
+      await worker.maintenance
     self.node.apply(NodePlan([other]))
     self.assertIn("other", self.node.workers)
 
@@ -316,9 +316,9 @@ time.sleep(60)
     self.node.apply(NodePlan(release={"w": DetachRun("a")}))
     with patch("tinyrl.node.TICK", 0):
       async with asyncio.timeout(1):
-        await local.tasks[None]
+        await local.maintenance
         await self.node.step_once()
-        self.assertNotIn(None, local.tasks)
+        self.assertIsNone(local.maintenance)
     model.call.assert_awaited_once()
     [held] = controller.state().procs["w"].claims
     self.assertEqual((held.run, held.block), ("a", (0,)))
