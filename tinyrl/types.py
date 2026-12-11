@@ -246,6 +246,16 @@ class NodePlan:
   wake_after: float | None = None
   cancel: tuple[tuple[str, str, int], ...] = ()
 
+  def actionable(self, status):
+    return (
+      self.sweep is not None
+      or status.draining
+      or self.release
+      or self.grants
+      or self.cancel
+      or set(self.stage).difference(status.staged)
+    )
+
 
 def entry_sort_key(entry_id: str) -> tuple[int, int]:
   ms, seq = entry_id.split("-", 1)

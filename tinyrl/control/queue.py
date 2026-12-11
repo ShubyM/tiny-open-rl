@@ -1,6 +1,7 @@
 """Training commands are queued in SQLite. Sample requests stay in memory until completion."""
 
 import time
+import uuid
 from dataclasses import dataclass
 from itertools import chain
 
@@ -76,9 +77,55 @@ class CommandQueue:
   def head(self, run):
     return self.db.one("SELECT * FROM training_heads WHERE run=?", (run,))
 
-  def worker_has_training_command(self, owner):
-    claim = self.db.one("SELECT 1 FROM commands WHERE owner_wid=? AND owner_node=? AND owner_boot=? LIMIT 1", owner)
-    return claim is not None
+  def last_seq(self):
+    return self.db.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
+
+  def add_training(self, seq, rid, req, op, cost, uri, payload, refs, seq_id, expires):
+    pins = self.db.read_stability(refs, time.time()) if refs else None
+    self.db.sql(
+      "INSERT INTO commands(seq,id,run_id,op,cost,uri,body,stab) VALUES(?,?,?,?,?,?,?,?)",
+      (seq, req, rid, Op(op), cost, uri, payload, msgspec.msgpack.encode(pins) if pins else None),
+    )
+    if seq_id is not None:
+      self.db.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (rid, seq_id, req, expires))
+
+  def add_sample(self, session, entry, body, cost, seq_id, expires):
+    if self.queued_bytes + len(body) > samples.SAMPLE_QUEUE_BYTES:
+      raise samples.QueueFullError("sampling queue memory limit reached")
+    model = session.model
+    path = model.model_path
+    ckpt = self.db.get_checkpoint(path) if path else None
+    c = Sample(model.id, entry, body, cost, ckpt.version if ckpt else None, max(0, seq_id or 0) // 1_000_000_000)
+    self.sampling_sessions[c.run] = session
+    session.calls[c.id] = session.streams[c.version][c.id] = c
+    self.queued_bytes += len(body)
+    if seq_id is not None:
+      session.seen[seq_id] = (c.id, expires)
+    if path and not ckpt:
+      return ValueError(f"no checkpoint at {path}")
+    expected = model.base, model.spec.lora
+    if ckpt and ckpt.sampling_model(*expected) != expected:
+      return ValueError(f"checkpoint {path} changed base model or adapter type. Create a new sampling session.")
+
+  def reserve_sample(self, c, owner, block):
+    if not c.owner and self.get(c.id) is c:
+      c.owner, c.block, c.claimed_at = owner, block, time.time()
+      self.claimed_samples[c.id] = c
+      return c
+
+  def reserve_training(self, head, owner, block):
+    if any(s.owner == owner for s in self.claimed_samples.values()):
+      return None
+    if self.db.one("SELECT 1 FROM commands WHERE owner_wid=? AND owner_node=? AND owner_boot=?", owner):
+      return None
+    saving = head.op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_EXTERNAL, Op.SAVE_WEIGHTS_FOR_SAMPLER)
+    version = uuid.uuid4().hex if saving else head.source_version
+    snapshot = None if head.op == Op.LOAD_WEIGHTS else head.saved
+    return self.db.one(
+      f"""UPDATE commands SET owner_wid=?,owner_node=?,owner_boot=?,gpus=?,claimed_at=?,snapshot=?,version=?
+      WHERE id=? AND owner_wid IS NULL RETURNING {PAYLOAD},0 AS sample""",
+      (*owner, ",".join(map(str, block)), time.time(), snapshot, version, head.id),
+    )
 
   def ready_heads(self):
     """One unclaimed head per trainer FIFO or sampler weight version."""
@@ -97,6 +144,15 @@ class CommandQueue:
     del streams[c.version][c.id]
     if not streams[c.version]:
       del streams[c.version]
+
+  def finish_sample(self, c, delta, gpu, reply, ttl):
+    # Only publish in RAM after the durable accounting transaction commits.
+    session = self.sampling_sessions[c.run]
+    self.remove_sample(c)
+    for k, n in delta.items():
+      session.counters[k] += n
+    session.fair_ms = session.fair_ms + gpu if session.depth and session.fair_ms is not None else None
+    self.sample_replies.publish(session, c, reply, ttl)
 
   def work(self, c, run=None):
     if c.sample:
@@ -129,7 +185,9 @@ class CommandQueue:
     c = session.calls.get(req)
     return c if c and (c.owner, c.attempt) == (owner, attempt) else None
 
-  def delete_claimed_training_command(self, req, owner, attempt):
+  def take_claim(self, req, owner, attempt):
+    if session := self.sampling_sessions.get(req.partition("/")[0]):
+      return self.claimed_sample(session, req, owner, attempt)
     # A training call is executed once. Only sampler deliveries can advance the attempt.
     if attempt:
       return None

@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import time
-import uuid
 import weakref
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
@@ -14,9 +13,8 @@ from dataclasses import asdict, dataclass, replace
 import msgspec
 
 from tinyrl import types
-from tinyrl.control import samples
 from tinyrl.control.db import COUNTERS, DB
-from tinyrl.control.queue import PAYLOAD, CommandQueue, Sample
+from tinyrl.control.queue import CommandQueue
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.control.scheduler import SchedulerState, schedule, service_budget
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
@@ -61,7 +59,7 @@ class Controller:
     self.events, self.waiters = deque(maxlen=100_000), weakref.WeakValueDictionary()
     self.peer_version = self.db.one("PRAGMA data_version")[0]
     self.plan_due = self.gc_due = self.sweep_due = 0.0
-    self.seq = self.db.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
+    self.seq = self.queue.last_seq()
 
   async def aclose(self):
     if self.db:
@@ -179,45 +177,20 @@ class Controller:
       if (not row and not model) or (row and row.status == "deleted"):
         return None
       if not volatile:
-        self.seq = max(
-          self.seq, self.db.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
-        )
+        self.seq = max(self.seq, self.queue.last_seq())
       self.seq += 1
       entry = f"{time.time_ns() // 1_000_000}-{self.seq}"
       req, payload = f"{rid}/{entry}", msgspec.json.encode(body) if isinstance(body, dict) else body
       expires = time.time() + SESSION_TTL
       if volatile:
         session = row or SamplingSession(model, time.time())
-        path = session.model.model_path
-        checkpoint = self.db.get_checkpoint(path) if path else None
-        expected = session.model.base, session.model.spec.lora
-        incompatible = checkpoint and checkpoint.sampling_model(*expected) != expected
-        value = Sample(
-          rid, entry, payload, cost, checkpoint.version if checkpoint else None, max(0, seq_id or 0) // 1_000_000_000
-        )
-        if self.queue.queued_bytes + len(payload) > samples.SAMPLE_QUEUE_BYTES:
-          raise samples.QueueFullError("sampling queue memory limit reached")
-        self.queue.sampling_sessions[rid] = session
-        session.calls[req] = session.streams[value.version][req] = value
-        self.queue.queued_bytes += len(payload)
-        if seq_id is not None:
-          session.seen[seq_id] = (req, expires)
-        if path and not checkpoint:
-          self.complete_command(req, None, Completion(Reply.error(ValueError(f"no checkpoint at {path}"))))
-        elif incompatible:
-          error = ValueError(f"checkpoint {path} changed base model or adapter type. Create a new sampling session.")
+        error = self.queue.add_sample(session, entry, payload, cost, seq_id, expires)
+        if error:
           self.complete_command(req, None, Completion(Reply.error(error)))
       else:
         if not row:
           self.insert_model(model)
-        pins = self.db.read_stability(stability_refs, time.time()) if stability_refs else None
-        saved_pins = msgspec.msgpack.encode(pins) if pins else None
-        self.db.sql(
-          "INSERT INTO commands(seq,id,run_id,op,cost,uri,body,stab) VALUES(?,?,?,?,?,?,?,?)",
-          (self.seq, req, rid, Op(op), cost, uri, payload, saved_pins),
-        )
-        if seq_id is not None:
-          self.db.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (rid, seq_id, req, expires))
+        self.queue.add_training(self.seq, rid, req, op, cost, uri, payload, stability_refs, seq_id, expires)
     if not row:
       self._created(model)
     if sampler:
@@ -343,32 +316,15 @@ class Controller:
 
   def reserve(self, c, owner, block):
     if c.sample:
-      if c.owner or self.queue.get(c.id) is not c:
-        return None
-      c.owner, c.block, c.claimed_at = owner, block, time.time()
-      self.queue.claimed_samples[c.id] = c
-      return c
+      return self.queue.reserve_sample(c, owner, block)
     with self.db:
       head = self.queue.head(c.run)
-      if not head or head.id != c.id or head.owner:
-        return None
-      run = self.record(c.run)
-      if run.owner not in (None, owner) or any(s.owner == owner for s in self.queue.claimed_samples.values()):
+      if not head or head.id != c.id or head.owner or self.record(c.run).owner not in (None, owner):
         return None
       if reply := self.rejection(head):
         self.complete_command(c.id, None, Completion(reply))
         return None
-      if self.queue.worker_has_training_command(owner):
-        return None
-      version = head.source_version
-      if c.op in (Op.SAVE_WEIGHTS, Op.SAVE_WEIGHTS_EXTERNAL, Op.SAVE_WEIGHTS_FOR_SAMPLER):
-        version = uuid.uuid4().hex
-      snapshot = None if c.op == Op.LOAD_WEIGHTS else head.saved
-      return self.db.one(
-        f"""UPDATE commands SET owner_wid=?,owner_node=?,owner_boot=?,gpus=?,claimed_at=?,snapshot=?,version=?
-        WHERE id=? AND owner_wid IS NULL RETURNING {PAYLOAD},0 AS sample""",
-        (*owner, ",".join(map(str, block)), time.time(), snapshot, version, c.id),
-      )
+      return self.queue.reserve_training(head, owner, block)
 
   def claim(self, c, owner, block):
     claimed = self.reserve(c, owner, block)
@@ -376,11 +332,7 @@ class Controller:
 
   def complete_command(self, key, owner, result):
     with self.db:
-      session = self.queue.sampling_sessions.get(key.partition("/")[0])
-      if session is None:
-        c = self.queue.delete_claimed_training_command(key, owner, result.attempt)
-      else:
-        c = self.queue.claimed_sample(session, key, owner, result.attempt)
+      c = self.queue.take_claim(key, owner, result.attempt)
       if c is None:
         return False
       charge, reply = result.charge, result.reply
@@ -395,6 +347,11 @@ class Controller:
         busy_ms=charge.busy_ms if charge else 0,
         wait_ms=max(0, charge.started_ms - entry_sort_key(c.entry_id)[0]) if charge else 0,
       )
+      if gpu:
+        self.db.sql(
+          "INSERT INTO accounts(id,service) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET service=service+excluded.service",
+          (self.account(c.run), gpu),
+        )
       if not c.sample:
         self.put_reply(c.id, reply)
         changes = ",".join(f"{k}={k}+:{k}" for k in COUNTERS)
@@ -402,12 +359,6 @@ class Controller:
           f"UPDATE training_runs SET {changes},fair_ms=CASE WHEN EXISTS(SELECT 1 FROM commands WHERE run_id=:run) THEN fair_ms+:gpu END WHERE id=:run",
           delta | dict(gpu=gpu, run=c.run),
         )
-      if gpu:
-        self.db.sql(
-          "INSERT INTO accounts(id,service) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET service=service+excluded.service",
-          (self.account(c.run), gpu),
-        )
-      if not c.sample:
         if result.checkpoint and reply.ok:
           self.db.put_checkpoint(result.checkpoint, self.model(c.run))
         if c.op == Op.DELETE_MODEL and reply.ok:
@@ -416,12 +367,8 @@ class Controller:
           self.set_source("live", "id=?", (c.run,), owner=owner, revision=key)
         if result.dead and owner:
           self.lose_trainers(owner[1], owner[2], [owner[0]])
-    if session is not None:
-      self.queue.remove_sample(c)
-      for k, n in delta.items():
-        session.counters[k] += n
-      session.fair_ms = session.fair_ms + gpu if session.depth and session.fair_ms is not None else None
-      self.queue.sample_replies.publish(session, c, reply, REPLY_TTL)
+    if c.sample:
+      self.queue.finish_sample(c, delta, gpu, reply, REPLY_TTL)
       self.notify((c.run, c.clone))
     self.notify(key)
     self.notify()
@@ -504,8 +451,7 @@ class Controller:
     return {n: h.status.gpus for n, h in self.nodes.items() if h.status.gpus and not h.status.draining}
 
   def live_nodes(self) -> dict[str, int]:
-    self.expire_nodes()
-    return {nid: n.status.gpus for nid, n in self.nodes.items() if n.status.gpus}
+    return {nid: st.gpus for nid, st in self.node_status().items()}
 
   def node_status(self) -> dict[str, NodeStatus]:
     self.expire_nodes()
@@ -531,6 +477,8 @@ class Controller:
         self.expire_node(n, state.boot_id)
 
   def dispatch(self, node: str, boot: str, st: NodeStatus) -> NodePlan:
+    if time.monotonic() >= self.plan_due:
+      self.reconcile()
     staged = set(st.staged)
     holding = {rid for w in st.workers.values() for rid in w.holding}
     # An unstarted sample may lose its staged checkpoint between pulls. A new attempt fences a delayed receipt.
@@ -578,8 +526,6 @@ class Controller:
         self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
       elif (st.gpus, st.draining) != (previous.status.gpus, previous.status.draining):
         self.plan_due = 0.0
-      if now >= self.plan_due:
-        self.reconcile()
       plan = self.dispatch(node, boot_id, st)
       plan.release.update(commits)
       if st.want_sweep and now >= self.sweep_due:
@@ -590,20 +536,11 @@ class Controller:
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
     with self.node_command(node, boot_id, register=True) as previous:
       plan = self.observe(node, boot_id, st, previous)
-    if wait_ms > 0 and not (
-      plan.sweep is not None
-      or st.draining
-      or set(plan.stage).difference(st.staged)
-      or plan.release
-      or plan.grants
-      or plan.cancel
-    ):
+    if wait_ms > 0 and not plan.actionable(st):
       delay = wait_ms / 1000 if plan.wake_after is None else min(wait_ms / 1000, plan.wake_after)
       with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(self.waiters.setdefault(None, asyncio.Event()).wait(), delay)
       with self.node_command(node, boot_id) as current, self.db:
-        if time.monotonic() >= self.plan_due:
-          self.reconcile()
         return self.dispatch(node, boot_id, current.status)
     return plan
 
