@@ -13,7 +13,7 @@ import msgspec
 from msgspec import msgpack
 
 from tinyrl import types
-from tinyrl.control.db import COUNTERS, DB, UNSETTLED
+from tinyrl.control.db import COUNTERS, DB, OWNER, UNSETTLED
 from tinyrl.control.queue import LIVE_REPLY, CommandQueue
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.control.scheduler import SchedulerState, schedule, service_budget
@@ -22,6 +22,12 @@ from tinyrl.types import Completion, Ev, NodePlan, NodeStatus, Op, Reply, Role, 
 
 SESSION_GRACE, GC_S, TICK_MS = getenv("SESSION_GRACE", 60), 10, getenv("TICK_MS", 100)
 REPLY_TTL, READ_REPLY_TTL, SESSION_TTL = getenv("REPLY_TTL", 3600), 60, getenv("SESSION_TTL", 7 * 24 * 3600)
+
+
+# Only a backlogged run keeps its fairness clock after the head is removed.
+BILL = "INSERT INTO accounts(id,service) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET service=service+excluded.service"
+SETTLE = f"""UPDATE training_runs SET {",".join(f"{k}={k}+:{k}" for k in COUNTERS)},
+  fair_ms=CASE WHEN EXISTS(SELECT 1 FROM commands WHERE run_id=:run) THEN fair_ms+:gpu END WHERE id=:run"""
 
 
 @dataclass
@@ -56,7 +62,8 @@ class Controller:
     return r.model if (r := self.record(rid)) else None
 
   def is_sampler(self, rid, req_id=""):
-    return bool(row.sample) if (row := self.record(rid)) else req_id.startswith("samp-")
+    # An expired sampler leaves only its prefix. Trainers can share that prefix.
+    return rid in self.samplers or (req_id.startswith("samp-") and not self.db.trainer(rid))
 
   def insert_model(self, u, created=None, status="fresh"):
     if u.role == Role.SAMPLER:
@@ -97,14 +104,16 @@ class Controller:
     return self.db.live_versions(sampler_versions)
 
   def end_session(self, sid):
-    train = False
     with self.db:
-      query = "SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id"
-      for rid in self.db.column(query, (sid,)):
-        train |= bool(self.submit_command(rid, Op.DELETE_MODEL, b"{}"))
+      trainers = self.db.column(
+        "SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id", (sid,)
+      )
+      for rid in trainers:
+        self.submit_command(rid, Op.DELETE_MODEL, b"{}")
+      # Retry expiry until deletion reaches the front of every trainer FIFO.
       self.db.sql(
-        "UPDATE sessions SET seen=CASE WHEN ? THEN ? ELSE seen END,active=? WHERE id=?",
-        (train, time.time(), train, sid),
+        "UPDATE sessions SET active=?,seen=coalesce(?,seen) WHERE id=?",
+        (bool(trainers), time.time() if trainers else None, sid),
       )
     for rid in self.session_samplers(sid):
       if not self.samplers[rid].deleted_at:
@@ -136,8 +145,8 @@ class Controller:
     if seq is None:
       return None
     if session := self.samplers.get(rid):
-      hit = session.seen.get(seq)
-      return hit[0] if hit and hit[1] > time.time() else None
+      req, expires = session.seen.get(seq, (None, 0))
+      return req if expires > time.time() else None
     return self.db.scalar("SELECT req_id FROM dedup WHERE run_id=? AND seq_id=? AND expires>?", (rid, seq, time.time()))
 
   def submit_command(self, target, op, body, seq_id=None, cost=1, uri=None, stability_refs=None, *, sampler=None):
@@ -184,11 +193,9 @@ class Controller:
       if c.owner and not c.sample:
         # Publish cancellation now and retain the in-flight command until the trainer reports its state.
         self.put_reply(req, error)
-        self.notify(req)
-      else:
-        self.complete_command(req, c.owner, Completion(error, attempt=c.attempt))
-    self.notify()
-    return True
+        self.notify(req, None)
+        return True
+      return self.complete_command(req, c.owner, Completion(error, attempt=c.attempt))
 
   async def retrieve_futures(self, sid, clone=0, prev_cursor=0, timeout=30, retrieved_request_ids=()):
     self.queue.sample_replies.discard(retrieved_request_ids)
@@ -267,7 +274,7 @@ class Controller:
 
   def rejection(self, c):
     if c.op == Op.LOAD_WEIGHTS:
-      if c.source_version is None or c.source_expires is not None and c.source_expires <= time.time():
+      if c.source_version is None or (c.source_expires is not None and c.source_expires <= time.time()):
         try:
           types.parse_uri(c.uri or "")
         except ValueError as err:
@@ -293,8 +300,8 @@ class Controller:
     if c.sample:
       return self.queue.reserve_sample(c, owner, block)
     with self.db:
-      head = self.queue.head(c.run)
-      if not head or head.id != c.id or head.owner or self.record(c.run).owner not in (None, owner):
+      head = self.queue.head(c.run, owner)
+      if not head or head.id != c.id:
         return None
       if reply := self.rejection(head):
         self.complete_command(c.id, None, Completion(reply))
@@ -311,8 +318,6 @@ class Controller:
       if c is None:
         return False
       charge, reply = result.charge, result.reply
-      if c.sample and reply.stability:
-        self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
       gpu = charge.gpu_ms if charge else 0
       delta = dict(
         cmds=int(charge is not None),
@@ -323,17 +328,12 @@ class Controller:
         wait_ms=max(0, charge.started_ms - types.entry_sort_key(c.entry_id)[0]) if charge else 0,
       )
       if gpu:
-        bill = (
-          "INSERT INTO accounts(id,service) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET service=service+excluded.service"
-        )
-        self.db.sql(bill, (self.account(c.run), gpu))
+        self.db.sql(BILL, (self.account(c.run), gpu))
+      if c.sample and reply.stability:
+        self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
       if not c.sample:
         self.put_reply(c.id, reply)
-        changes = ",".join(f"{k}={k}+:{k}" for k in COUNTERS)
-        self.db.sql(
-          f"UPDATE training_runs SET {changes},fair_ms=CASE WHEN EXISTS(SELECT 1 FROM commands WHERE run_id=:run) THEN fair_ms+:gpu END WHERE id=:run",
-          delta | dict(gpu=gpu, run=c.run),
-        )
+        self.db.sql(SETTLE, delta | dict(gpu=gpu, run=c.run))
         if result.checkpoint and reply.ok:
           self.db.put_checkpoint(result.checkpoint, self.model(c.run))
         if c.op == Op.DELETE_MODEL and reply.ok:
@@ -345,13 +345,12 @@ class Controller:
     if c.sample:
       self.queue.finish_sample(c, delta, gpu, reply, REPLY_TTL)
       self.notify((c.run, c.clone))
-    self.notify(key)
-    self.notify()
+    self.notify(key, None)
     return True
 
   def set_source(self, state, where, args, *, owner=(None, None, None), revision=None, snapshot=None):
     self.db.sql(
-      f"""UPDATE training_runs SET status=?,snapshot=?,revision=?,owner_wid=?,owner_node=?,owner_boot=?,
+      f"""UPDATE training_runs SET status=?,snapshot=?,revision=?,{OWNER}=(?,?,?),
       deleted_at=coalesce(?,deleted_at) WHERE {where}""",
       (state, snapshot, revision, *owner, time.time() if state == "deleted" else None, *args),
     )
@@ -369,10 +368,14 @@ class Controller:
 
   def detach(self, node, boot, wid, rid, snapshot=None, *, revision=None):
     with self.node_command(node, boot), self.db:
-      if not (r := self.record(rid)):
+      r = self.db.one(
+        f"""SELECT r.*, EXISTS(SELECT 1 FROM commands WHERE run_id=r.id AND {OWNER}=(?,?,?)) AS claimed
+            FROM training_runs r WHERE r.id=?""",
+        (wid, node, boot, rid),
+      )
+      if not r:
         return False
-      query = "SELECT 1 FROM commands WHERE run_id=? AND owner_wid=? AND owner_node=? AND owner_boot=?"
-      if self.db.one(query, (rid, wid, node, boot)):
+      if r.claimed:
         return None
       if r.status != "live":
         return bool(snapshot and r.snapshot == snapshot)
@@ -384,9 +387,11 @@ class Controller:
     self.notify()
     return True
 
-  def notify(self, req_id=None) -> None:
-    if ev := self.waiters.pop(req_id, None):
-      ev.set()
+  def notify(self, *keys) -> None:
+    """Wake scheduler (None), reply (ID), or batch (session, clone) waiters."""
+    for key in keys or (None,):
+      if ev := self.waiters.pop(key, None):
+        ev.set()
 
   def record_event(self, kind: Ev, body: dict) -> types.Event:
     self.seq += 1
@@ -435,17 +440,25 @@ class Controller:
     self.expire_nodes()
     return {nid: n.status for nid, n in self.nodes.items() if n.status.gpus}
 
-  def expire_node(self, node_id: str, boot_id: str) -> None:
-    with self.db:
-      self.db.sql("DELETE FROM live_nodes WHERE id=? AND boot=?", (node_id, boot_id))
-      self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgpack.encode((node_id, boot_id)),))
-      self.lose_trainers(node_id, boot_id)
-    if (cur := self.nodes.get(node_id)) and cur.boot_id == boot_id:
+  def revoke(self, node, boot):
+    """Revoke durable ownership in the caller's transaction."""
+    self.db.sql("DELETE FROM live_nodes WHERE id=? AND boot=?", (node, boot))
+    self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgpack.encode((node, boot)),))
+    self.lose_trainers(node, boot)
+
+  def forget(self, node, boot):
+    """Release in-memory work after commit."""
+    if (cur := self.nodes.get(node)) and cur.boot_id == boot:
+      del self.nodes[node]
       for wid in cur.status.workers:
         self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.node_lost"})
-      del self.nodes[node_id]
-    self.queue.reclaim(node_id, boot_id)
-    self.record_event(Ev.NODE_LOST, {"node": node_id})
+    self.queue.reclaim(node, boot)
+    self.record_event(Ev.NODE_LOST, {"node": node})
+
+  def expire_node(self, node_id: str, boot_id: str) -> None:
+    with self.db:
+      self.revoke(node_id, boot_id)
+    self.forget(node_id, boot_id)
 
   def expire_nodes(self) -> None:
     now = monotonic()
@@ -456,26 +469,17 @@ class Controller:
   def dispatch(self, node: str, boot: str, st: NodeStatus) -> NodePlan:
     if monotonic() >= self.plan_due:
       self.reconcile()
-    holding = {rid for w in st.workers.values() for rid in w.holding}
-    # An unstarted sample may lose its staged checkpoint between pulls. A new attempt fences a delayed receipt.
-    self.queue.reclaim(node, boot, holding, set(st.staged), st.draining)
-    cancel = tuple(
-      (wid, rid, attempt)
-      for wid, w in st.workers.items()
-      if isinstance(w.holding, dict)
-      for rid, attempt in w.holding.items()
-      if (entry := self.queue.get(rid)) is None or (entry.owner, entry.attempt) != ((wid, node, boot), attempt)
-    )
+    cancel = self.queue.reclaim(node, boot, st)
     if st.draining:
       return NodePlan(release=dict.fromkeys(st.workers, types.Release.STOP), cancel=cancel)
     plan = self.schedule(self, node)
     return replace(plan, cancel=cancel) if cancel else plan
 
-  def observe(self, node, boot_id, st, previous):
+  def observe(self, node, boot_id, st, lease):
     now = monotonic()
+    for wid, req, result in st.completed:
+      self.complete_command(req, (wid, node, boot_id), result)
     if st.completed:
-      for wid, rid, result in st.completed:
-        self.complete_command(rid, (wid, node, boot_id), result)
       st = replace(st, completed=())  # Inventory never retains response bodies after acknowledgement.
     commits = {}
     for wid, worker in st.workers.items():
@@ -484,20 +488,18 @@ class Controller:
         if self.detach(node, boot_id, wid, rid, image.snapshot, revision=image.revision) is not None:
           commits[wid] = types.DetachRun(rid, discard=image)
     with self.db:
-      # A first delivery can be retried without a reported process. A vanished
-      # trainer or its last dirty revision cannot be recreated from initial weights.
+      # First deliveries can replay. Missing workers with unsaved weights cannot.
       query = "SELECT owner_wid FROM training_runs WHERE status='live' AND owner_node=? AND owner_boot=?"
-      expected = set(self.db.column(query, (node, boot_id)))
-      if previous:
-        expected.update(previous.status.workers)
+      prior = lease.status
+      expected = prior.workers.keys() | self.db.column(query, (node, boot_id))
       if missing := expected - st.workers.keys():
         self.lose_trainers(node, boot_id, missing)
         for wid in sorted(missing):
           self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.emptied"})
-      self.nodes[node] = Node(boot_id, now + LEASE_MS / 1000, st)
-      if not previous or not previous.status.gpus:
+      lease.status = st
+      if not prior.gpus:
         self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
-      elif (st.gpus, st.draining) != (previous.status.gpus, previous.status.draining):
+      elif (st.gpus, st.draining) != (prior.gpus, prior.draining):
         self.plan_due = 0.0
       plan = self.dispatch(node, boot_id, st)
       plan.release.update(commits)
@@ -507,14 +509,14 @@ class Controller:
       return plan
 
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
-    with self.node_command(node, boot_id, register=True) as previous:
-      plan = self.observe(node, boot_id, st, previous)
-    if wait_ms > 0 and not plan.actionable(st):
-      delay = wait_ms / 1000 if plan.wake_after is None else min(wait_ms / 1000, plan.wake_after)
-      await self.wait_event(None, delay)
-      with self.node_command(node, boot_id) as current, self.db:
-        return self.dispatch(node, boot_id, current.status)
-    return plan
+    with self.node_command(node, boot_id, register=True) as lease:
+      plan = self.observe(node, boot_id, st, lease)
+    if wait_ms <= 0 or plan.actionable(st):
+      return plan
+    delay = wait_ms / 1000
+    await self.wait_event(None, delay if plan.wake_after is None else min(delay, plan.wake_after))
+    with self.node_command(node, boot_id) as current, self.db:
+      return self.dispatch(node, boot_id, current.status)
 
   def finish(self, node, boot, wid, rid, rep, ch=None, *, revision=None, **effects):
     with self.node_command(node, boot):
@@ -523,8 +525,7 @@ class Controller:
 
   @contextlib.contextmanager
   def node_command(self, node, boot, *, register=False):
-    # A heartbeat can acknowledge several independently committed calls. Every writer it opens
-    # must still belong to this epoch. The scope ends before the asynchronous long poll.
+    # Every receipt commits independently under the same lease. Never hold it across an await.
     prior = self.db.node_epoch
     current = self.nodes.get(node) if prior == (node, boot) else self.fence(node, boot, register=register)
     self.db.node_epoch = node, boot
@@ -537,8 +538,10 @@ class Controller:
     self.expire_nodes()
     local = self.nodes.get(node)
     with self.db:
-      active = self.db.scalar("SELECT boot FROM live_nodes WHERE id=?", (node,))
-      denied = self.db.one("SELECT 1 FROM fenced WHERE boot_id IN (?,?)", (boot, msgpack.encode((node, boot))))
+      active, denied = self.db.one(
+        "SELECT (SELECT boot FROM live_nodes WHERE id=?), EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))",
+        (node, boot, msgpack.encode((node, boot))),
+      )
       # A fresh daemon may take this name. A reset only advances its original process, in restart order.
       process, generation = types.boot_epoch(boot)
       if active and active != boot and generation:
@@ -547,17 +550,21 @@ class Controller:
           raise types.DisplacedError(f"superseded process {node}/{boot}")
       if denied or (active != boot and not register):
         raise types.FencedError(f"fenced boot {node}/{boot}")
-      for old in dict.fromkeys((active, local.boot_id if local else None)):
-        if old and old != boot:
-          self.expire_node(node, old)
+      retired = {active, local.boot_id if local else None} - {None, boot}
+      for old in retired:
+        self.revoke(node, old)
       if active != boot:
         if generation:
           # The original startup packet may still be in transit after a disconnected first boot.
           self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgpack.encode((node, process)),))
         self.db.sql("INSERT INTO live_nodes VALUES(?,?)", (node, boot))
-    if local and local.boot_id == boot:
-      local.until = monotonic() + LEASE_MS / 1000
-      return local
+    for old in retired:
+      self.forget(node, old)
+    # A registered boot has no capacity until its first inventory is accepted.
+    if not local or local.boot_id != boot:
+      local = self.nodes[node] = Node(boot, 0, NodeStatus(0))
+    local.until = monotonic() + LEASE_MS / 1000
+    return local
 
   def wake_peer_waiters(self):
     """SQLite's data version changes only when another connection commits."""

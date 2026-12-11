@@ -574,6 +574,20 @@ class TestEpochFencing(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.controller.get_run("s")["cmds"], 2)
     self.assertEqual(await self.controller.wait_for_reply(requests[1], 0), reply)
 
+  async def test_rejected_boot_replacement_keeps_the_prior_inventory_and_claims(self):
+    req = self.controller.submit_command(Run("s", "tiny", 8, role=Role.SAMPLER), Op.SAMPLE, {})
+    [grant] = (await self.controller.take("node", "old", NodeStatus(1))).grants
+    self.controller.db.sql(
+      "CREATE TEMP TRIGGER reject_boot BEFORE INSERT ON live_nodes BEGIN SELECT RAISE(ABORT,'failed'); END"
+    )
+    with self.assertRaises(sqlite3.IntegrityError):
+      await self.controller.take("node", "new", NodeStatus(1))
+
+    self.assertEqual(self.controller.live_nodes(), {"node": 1})
+    [replay] = (await self.controller.take("node", "old", NodeStatus(1))).grants
+    self.assertEqual(replay, grant)
+    self.assertEqual(self.controller.queue.get(req).attempt, 0)
+
   async def test_fence_and_trainer_cleanup_rollback_together(self):
     self.controller.create_run(Run("r", "tiny", 8))
     req = self.controller.submit_command("r", Op.OPTIM_STEP, b"{}")

@@ -3,11 +3,13 @@
 import time
 import uuid
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import chain
 
 from msgspec import msgpack
 
 from tinyrl.control import samples
+from tinyrl.control.db import OWNER
 from tinyrl.types import SAVE_KINDS, Cmd, Op, Reply, StabSlice
 
 LIVE_REPLY = "(expires>? OR EXISTS(SELECT 1 FROM commands WHERE commands.id=replies.id))"
@@ -32,7 +34,7 @@ class Sample:
   sample = True
   snapshot = None
 
-  @property
+  @cached_property
   def id(self):
     return f"{self.run}/{self.entry_id}"
 
@@ -45,6 +47,7 @@ class CommandQueue:
     self.queued_bytes = 0
     self.db.sql(f"CREATE TEMP VIEW pending AS SELECT {COLUMNS} FROM commands")
     self.db.sql("""CREATE TEMP VIEW training_heads AS SELECT p.*, r.status AS run_status,r.snapshot AS saved,
+      r.owner_wid AS source_wid,r.owner_node AS source_node,r.owner_boot AS source_boot,
       ck.version AS source_version,ck.expires_at AS source_expires
       FROM training_runs r CROSS JOIN pending p ON p.run=r.id AND p.seq=(SELECT min(seq) FROM commands WHERE run_id=r.id)
       LEFT JOIN checkpoints ck ON p.op='load_weights' AND ck.uri=p.uri WHERE r.status!='deleted'""")
@@ -67,8 +70,13 @@ class CommandQueue:
     trainers = self.db.sql("SELECT * FROM pending WHERE owner_wid IS NOT NULL ORDER BY claimed_at,seq")
     return chain(self.claimed_samples.values(), trainers)
 
-  def head(self, run):
-    return self.db.one("SELECT * FROM training_heads WHERE run=?", (run,))
+  def head(self, run, owner=None):
+    # A claim is eligible only on the worker with the latest unsaved weights.
+    sql = "SELECT * FROM training_heads WHERE run=?"
+    if not owner:
+      return self.db.one(sql, (run,))
+    sql += " AND owner_wid IS NULL AND (source_wid IS NULL OR (source_wid,source_node,source_boot)=(?,?,?))"
+    return self.db.one(sql, (run, *owner))
 
   def last_seq(self):
     return self.db.scalar("SELECT max(seq) FROM sqlite_sequence WHERE name='commands'") or 0
@@ -111,14 +119,14 @@ class CommandQueue:
   def reserve_training(self, head, owner, block):
     if any(s.owner == owner for s in self.claimed_samples.values()):
       return None
-    if self.db.one("SELECT 1 FROM commands WHERE owner_wid=? AND owner_node=? AND owner_boot=?", owner):
-      return None
     version = uuid.uuid4().hex if head.op in SAVE_KINDS else head.source_version
     snapshot = None if head.op == Op.LOAD_WEIGHTS else head.saved
     return self.db.one(
-      f"""UPDATE commands SET owner_wid=?,owner_node=?,owner_boot=?,gpus=?,claimed_at=?,snapshot=?,version=?
-      WHERE id=? AND owner_wid IS NULL RETURNING {PAYLOAD}""",
-      (*owner, ",".join(map(str, block)), time.time(), snapshot, version, head.id),
+      f"""UPDATE commands SET {OWNER}=(?,?,?),gpus=?,claimed_at=?,snapshot=?,version=?
+      WHERE id=? AND owner_wid IS NULL
+        AND NOT EXISTS(SELECT 1 FROM commands WHERE {OWNER}=(?,?,?))
+      RETURNING {PAYLOAD}""",
+      (*owner, ",".join(map(str, block)), time.time(), snapshot, version, head.id, *owner),
     )
 
   def ready_heads(self):
@@ -139,11 +147,11 @@ class CommandQueue:
     del stream[c.id]
     if not stream:
       del session.streams[c.version]
+    return session
 
   def finish_sample(self, c, delta, gpu, reply, ttl):
     # Only publish in RAM after the durable accounting transaction commits.
-    session = self.sampling_sessions[c.run]
-    self.remove_sample(c)
+    session = self.remove_sample(c)
     session.counters.update(delta)
     session.fair_ms = session.fair_ms + gpu if session.depth and session.fair_ms is not None else None
     self.sample_replies.publish(session, c, reply, ttl)
@@ -157,28 +165,38 @@ class CommandQueue:
     loss = msgpack.decode(c.loss) if c.loss else None
     return Cmd(c.run, c.entry_id, Op(c.op), c.body, c.cost, pins, loss, run, c.snapshot, c.version)
 
-  def reclaim(self, node, boot, holding=(), staged=None, drain=False):
-    for key, c in list(self.claimed_samples.items()):
-      if c.owner[1:] == (node, boot) and (
-        staged is None or (key not in holding and (drain or c.version and c.version not in staged))
-      ):
-        del self.claimed_samples[key]
-        c.owner, c.block, c.claimed_at, c.attempt = None, (), 0, c.attempt + 1
-
   @staticmethod
-  def claimed_sample(session, req, owner, attempt):
-    c = session.calls.get(req)
+  def claimed_sample(c, owner, attempt):
     return c if c and (c.owner, c.attempt) == (owner, attempt) else None
+
+  def reclaim(self, node, boot, status=None):
+    """Return unheld deliveries to the queue when a node can no longer start them."""
+    held, cancel = set(), []
+    if status:
+      for wid, worker in status.workers.items():
+        if not isinstance(worker.holding, dict):
+          held.update(worker.holding)  # Older nodes only report IDs.
+          continue
+        for req, attempt in worker.holding.items():
+          if self.claimed_sample(self.claimed_samples.get(req), (wid, node, boot), attempt):
+            held.add(req)
+          else:
+            cancel.append((wid, req, attempt))
+    staged = set(status.staged) | {None} if status and not status.draining else set()
+    for req, c in list(self.claimed_samples.items()):
+      if c.owner[1:] == (node, boot) and req not in held and c.version not in staged:
+        del self.claimed_samples[req]
+        c.owner, c.block, c.claimed_at, c.attempt = None, (), 0, c.attempt + 1
+    return tuple(cancel)
 
   def take_claim(self, req, owner, attempt):
     if session := self.sampling_sessions.get(req.partition("/")[0]):
-      return self.claimed_sample(session, req, owner, attempt)
+      return self.claimed_sample(session.calls.get(req), owner, attempt)
     # A training call is executed once. Only sampler deliveries can advance the attempt.
     if attempt:
       return None
     return self.db.one(
-      f"""DELETE FROM commands WHERE id=? AND owner_wid IS ? AND owner_node IS ? AND owner_boot IS ?
-        RETURNING {COLUMNS}""",
+      f"DELETE FROM commands WHERE id=? AND {OWNER} IS (?,?,?) RETURNING {COLUMNS}",
       (req, *(owner or (None, None, None))),
     )
 

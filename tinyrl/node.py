@@ -1,7 +1,6 @@
 """Node daemon: reports observed capacity, stages checkpoints off-GPU, and executes fleet grants."""
 
 import asyncio
-import contextlib
 import os
 import signal
 import socket
@@ -9,6 +8,8 @@ import subprocess
 import sys
 import time
 import uuid
+from asyncio import create_task, gather, to_thread
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from time import monotonic
 
@@ -17,7 +18,7 @@ import msgspec
 from tinyrl import types
 from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, span
 from tinyrl.storage.store import Store
-from tinyrl.types import Charge, Cmd, Completion, NodePlan, NodeStatus, Release, Reply, WorkerSpec
+from tinyrl.types import Charge, Cmd, Completion, DetachRun, NodePlan, NodeStatus, Release, Reply, WorkerSpec
 from tinyrl.workers.accounting import GpuTimer
 from tinyrl.workers.process import Process
 from tinyrl.workers.sampler import Sampler
@@ -28,7 +29,7 @@ GPUS, DRAIN_S, TICK, SWEEP_GRACE_S = getenv("GPUS", 1), getenv("DRAIN_S", 20.0),
 def gpu_memory_mib() -> int:
   if override := getenv("GPU_MEMORY_MIB", 0):
     return int(override)
-  with contextlib.suppress(OSError, subprocess.SubprocessError, ValueError):
+  with suppress(OSError, subprocess.SubprocessError, ValueError):
     cmd = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits", "-i", "0"]
     return int(subprocess.check_output(cmd, timeout=2, stderr=subprocess.DEVNULL))
   return 0
@@ -39,7 +40,7 @@ async def cancel(*tasks) -> None:
   for task in waiting:
     if not task.cancelling():
       task.cancel()
-  await asyncio.gather(*waiting, return_exceptions=True)
+  await gather(*waiting, return_exceptions=True)
 
 
 @dataclass
@@ -72,13 +73,14 @@ class Worker:
   def failed(self):
     return self.broken or ((proc := getattr(self.model, "proc", None)) is not None and proc.poll() is not None)
 
-  def observe(self, now: float, reported=()) -> types.LocalWorker:
-    holding = {rid: attempt for rid, attempt in self.tasks if rid not in reported}
+  def observe(self, now: float, reported=(), *, holding=None) -> types.LocalWorker:
+    if holding is None:
+      holding = {rid: attempt for rid, attempt in self.tasks if rid not in reported}
     return types.LocalWorker(
       current=self.block,
       bound=self.bound,
       holding=holding if self.spec.sampler else tuple(holding),
-      busy=self.failed or self.maintenance is not None or self.offering is not None,
+      busy=bool(self.failed or self.maintenance or self.offering),
       resident_s=now - self.resumed_at if self.resumed_at is not None else None,
       switch_s=self.switch_s,
       idle_s=now - self.idle_since if self.idle_since else None,
@@ -127,14 +129,13 @@ class Worker:
   async def share(self, key, start, charge: Charge | None = None) -> None:
     # A replacement waits for the canceled device operation to finish releasing its resources.
     while (call := self.shared_calls.get(key)) and not call.users:
-      await asyncio.shield(asyncio.gather(call.task, return_exceptions=True))
-      if self.shared_calls.get(key) is call:
-        del self.shared_calls[key]
+      await asyncio.wait([call.task])
     if call is None:
       cost = Charge() if charge else None
       work = start()
-      task = asyncio.create_task(self.gpu_timer.run(work, cost) if cost else work)
+      task = create_task(self.gpu_timer.run(work, cost) if cost else work)
       self.shared_calls[key] = call = SharedCall(task, cost)
+      task.add_done_callback(lambda _: self.shared_calls.pop(key))
     call.users += 1
     try:
       await asyncio.shield(call.task)
@@ -148,8 +149,6 @@ class Worker:
         self.broken = True
       raise
     finally:
-      if call.task.done() and self.shared_calls.get(key) is call:
-        del self.shared_calls[key]
       if charge and call.task.done() and call.users:
         charge.started_ms = call.charge.started_ms
         charge.busy_ms += call.charge.busy_ms
@@ -159,29 +158,29 @@ class Worker:
     name = cmd.version.partition("@")[0] if cmd.version else None
     if name or not self.spec.lora:
       try:
-        path = folder or self.spec.base
         if cmd.version and (not folder or not os.path.isdir(folder)):
-          path, _ = await asyncio.to_thread(store.local_folder, cmd.version)
-        await self.share((path, name), lambda: self.model.load((path, name)), charge)
+          folder, _ = await to_thread(store.local_folder, cmd.version)
+        checkpoint = folder or self.spec.base, name
+        await self.share(checkpoint, lambda: self.model.load(checkpoint), charge)
       except Exception as exc:
         return Reply.error(exc)
     return await self.model.execute(cmd, name, gpu_timer=self.gpu_timer, charge=charge)
 
   async def execute(self, cmd: Cmd, gpus: tuple[int, ...], node, folder=None):
-    charge = Charge()
+    run, charge = cmd.run, Charge()
     try:
       with span(f"node.{self.spec.role}"):
         await self.place(gpus, node.open_model)
         if self.spec.sampler:
           done = Completion(await self.sample(cmd, node.store, folder, charge))
         else:
-          if self.offering == cmd.run:
+          if self.offering == run:
             self.offering = None  # An outstanding trainer claim takes precedence over the handoff.
           done = await self.gpu_timer.run(self.model.call("execute", cmd), charge)
           if state := done.residency:
-            self.loaded[cmd.run] = state
+            self.loaded[run] = state
           else:
-            self.loaded.pop(cmd.run, None)
+            self.loaded.pop(run, None)
           self.idle_since = monotonic()
           if DEBUG:
             print(f"{self.id} {cmd.request_id} {cmd.op:24s} {charge.busy_ms:9d} ms")
@@ -206,21 +205,11 @@ class NodeDaemon:
     self.draining = True
 
   def active(self):
-    """Only request tasks with an unacknowledged result survive completion."""
-    self.staging = {v: t for v, t in self.staging.items() if not t.done()}
+    """Keep completed calls active until acknowledged."""
     active = list(self.staging.values())
     for w in self.workers.values():
-      if (task := w.maintenance) and task.done():
-        if not task.cancelled():
-          task.result()
-        w.maintenance = None
-      if w.maintenance:
-        active.append(w.maintenance)
-      for key, task in tuple(w.tasks.items()):
-        if task.done() and (task.cancelled() or task.result() is None):
-          del w.tasks[key]
-        else:
-          active.append(task)
+      # Maintenance starts only on idle workers.
+      active.extend((w.maintenance,) if w.maintenance else w.tasks.values())
     return active
 
   def busy(self):
@@ -243,69 +232,73 @@ class NodeDaemon:
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     return self.open_trainer(wid, spec.gpus, env)
 
-  async def transition(self, worker, action):
-    """Copy one run per turn. The original remains until the broker has accepted that exact image."""
-    rid = None
+  async def transition(self, w, action):
+    """Healthy trainers detach each run before STOP."""
+    rid = action.run if isinstance(action, DetachRun) else None
     try:
-      if isinstance(action, types.DetachRun) and action.discard is not None:
-        rid = action.run
-        if worker.offering == rid and worker.loaded.get(rid) == action.discard:
-          await worker.model.call("drop_run", rid)
-          del worker.loaded[rid]
-          worker.offering = None
+      if action == Release.STOP:
+        await w.close()
+        del self.workers[w.id]
       elif action == Release.PARK:
-        await worker.place(())
-      elif isinstance(action, types.DetachRun) or (action == Release.STOP and worker.loaded):
-        rid = action.run if isinstance(action, types.DetachRun) else next(iter(worker.loaded))
-        if worker.offering is None and (state := worker.loaded.get(rid)):
+        await w.place(())
+      elif state := w.loaded.get(rid):
+        if action.discard is None:
           if state.revision and not state.snapshot:
-            version = await worker.model.call("save_run", rid, uuid.uuid4().hex)
-            worker.loaded[rid] = replace(state, snapshot=version)
-          worker.offering = rid
-      else:
-        await worker.close()
-        del self.workers[worker.id]
+            version = await w.model.call("save_run", rid, uuid.uuid4().hex)
+            w.loaded[rid] = replace(state, snapshot=version)
+          w.offering = rid
+        elif w.offering == rid and state == action.discard:
+          await w.model.call("drop_run", rid)
+          del w.loaded[rid]
+          w.offering = None
     except Exception as exc:
-      if rid in worker.loaded and not worker.failed and not getattr(worker.model, "broken", False):
-        worker.loaded[rid] = worker.loaded.pop(rid)  # A failed save cannot block the other loaded runs.
-        print(f"{worker.id} could not detach {rid}, retrying: {exc!r}", file=sys.stderr, flush=True)
+      if rid in w.loaded and not w.failed and not getattr(w.model, "broken", False):
+        w.loaded[rid] = w.loaded.pop(rid)  # Give siblings their turn before retrying a failed save.
+        print(f"{w.id} could not detach {rid}, retrying: {exc!r}", file=sys.stderr, flush=True)
         await asyncio.sleep(TICK)
       else:
-        worker.broken = True
+        w.broken = True
+    finally:
+      w.maintenance = None
 
   async def stage(self, version):
     try:
-      await asyncio.to_thread(self.store.local_folder, version)
+      await to_thread(self.store.local_folder, version)
     except Exception as exc:
       if DEBUG:
         print(f"{self.id} retrying checkpoint {version}: {exc!r}", file=sys.stderr, flush=True)
       await asyncio.sleep(TICK)
+    finally:
+      self.staging.pop(version, None)
 
   def apply(self, plan):
-    self.active()
     self.next_wake = None if plan.wake_after is None else monotonic() + plan.wake_after
     samples = (i for g in plan.grants if g.spec.sampler for i in g.work)
     self.wanted = set(plan.stage) | {i.version for i in samples if i.version}
     ready = {v: path for v in self.wanted if (path := self.store.cached_folder(v))}
     if not self.draining:
       for v in self.wanted - ready.keys() - self.staging.keys():
-        self.staging[v] = asyncio.create_task(self.stage(v))
+        self.staging[v] = create_task(self.stage(v))
     self.release(plan)
     self.admit(plan.grants, ready)
 
   def release(self, plan):
     for wid, rid, attempt in plan.cancel:
-      if (w := self.workers.get(wid)) and w.spec.sampler:
-        if (task := w.tasks.get((rid, attempt))) and not task.cancelling():
-          task.cancel()
+      w = self.workers.get(wid)
+      if w and w.spec.sampler and (task := w.tasks.get((rid, attempt))) and not task.cancelling():
+        task.cancel()
     for w in self.workers.values():
-      action = "close" if w.failed else plan.release.get(w.id)
-      if w.offering and (action == Release.STOP or isinstance(action, types.DetachRun) and action.discard is None):
-        continue  # The prepared image is already waiting for the controller.
+      action = plan.release.get(w.id)
+      if w.failed:
+        action = Release.STOP
+      elif action == Release.STOP and w.loaded:
+        action = DetachRun(next(iter(w.loaded)))
+      if w.offering and isinstance(action, DetachRun) and action.discard is None:
+        continue  # Waiting for the controller to accept the previous offer.
       if action == Release.PARK and (not w.block or w.spec.exclusive):
         continue
       if action and not w.tasks and not w.maintenance:
-        w.maintenance = asyncio.create_task(self.transition(w, action))
+        w.maintenance = create_task(self.transition(w, action))
 
   def admit(self, grants, ready):
     occupied = {g: w.id for w in self.workers.values() for g in w.block}
@@ -326,21 +319,26 @@ class NodeDaemon:
       for i in work:
         rid = i.request_id
         if rid not in held and (spec.sampler or not w.tasks):
-          w.tasks[rid, i.attempt] = asyncio.create_task(w.execute(i, block, self, ready.get(i.version)))
+          w.tasks[rid, i.attempt] = create_task(w.execute(i, block, self, ready.get(i.version)))
           held.add(rid)
 
   def observe(self, start):
     due = not self.draining and time.time() - self.swept > SWEEP_S and (not self.sweeping or self.sweeping.done())
-    workers, completed, total = {}, [], 0
+    # Allow one oversized result. Keep deferred attempts in the next inventory.
+    workers, completed, remaining = {}, [], 8 * 2**20
     for wid, w in self.workers.items():
-      reported = set()
-      for (rid, _), task in w.tasks.items():
-        if task.done() and not task.cancelled() and (result := task.result()) is not None:
-          if not completed or total + len(result.reply.body) <= 8 * 2**20:
-            completed.append((wid, rid, result))
-            reported.add(rid)
-            total += len(result.reply.body)
-      workers[wid] = w.observe(start, reported)
+      holding = {}
+      for (rid, attempt), task in tuple(w.tasks.items()):
+        if not task.done():
+          holding[rid] = attempt
+        elif task.cancelled() or (result := task.result()) is None:
+          del w.tasks[rid, attempt]
+        elif completed and len(result.reply.body) > remaining:
+          holding[rid] = attempt
+        else:
+          completed.append((wid, rid, result))
+          remaining -= len(result.reply.body)
+      workers[wid] = w.observe(start, holding=holding)
     staged = tuple(v for v in self.wanted if self.store.cached_folder(v))
     return NodeStatus(self.gpus, self.draining, self.lag, workers, staged, due, tuple(completed))
 
@@ -348,14 +346,13 @@ class NodeDaemon:
     return seconds if self.next_wake is None else min(seconds, max(0, self.next_wake - monotonic()))
 
   async def step_once(self, wait_ms=0):
-    if monotonic() >= self.last_ok + LEASE_MS / 1000:
+    lease = LEASE_MS / 1000
+    if monotonic() >= self.last_ok + lease:
       await self.reset()
       if self.draining:
         return False
-    start, deadline = monotonic(), self.last_ok + LEASE_MS / 1000
-    idle = 0 if self.busy() or self.draining else min(wait_ms, LEASE_MS // 2)
-    if self.next_wake is not None:
-      idle = int(1000 * self.wake_delay(idle / 1000))
+    start, deadline = monotonic(), self.last_ok + lease
+    idle = 0 if self.busy() or self.draining else min(wait_ms, int(1000 * self.wake_delay(lease / 2)))
     status = self.observe(start)
     try:
       async with asyncio.timeout_at(deadline):
@@ -380,7 +377,7 @@ class NodeDaemon:
         else:
           self.store.sweep(self.store.versions() - set(plan.sweep), SWEEP_GRACE_S)
 
-      self.sweeping = asyncio.create_task(asyncio.to_thread(sweep))
+      self.sweeping = create_task(to_thread(sweep))
     self.apply(plan)
     return True
 
@@ -402,7 +399,7 @@ class NodeDaemon:
       await self.close()
 
   async def clear(self, *extra):
-    await asyncio.gather(cancel(*self.staging.values(), *extra), *(w.close() for w in tuple(self.workers.values())))
+    await gather(cancel(*self.staging.values(), *extra), *(w.close() for w in tuple(self.workers.values())))
     self.staging.clear()
     self.workers.clear()
 
@@ -417,7 +414,7 @@ class NodeDaemon:
   async def close(self):
     self.draining = True
     await self.clear(self.sweeping)
-    await asyncio.to_thread(self.store.close)
+    await to_thread(self.store.close)
 
 
 class ControlClient:
@@ -447,14 +444,11 @@ class ControlClient:
 
 def main(node=""):
   async def run():
-    control = ControlClient()
-    try:
+    async with aclosing(ControlClient()) as control:
       daemon = NodeDaemon(control, node=node)
       asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, daemon.begin_drain)
-      with contextlib.suppress(asyncio.CancelledError):
+      with suppress(asyncio.CancelledError):
         await daemon.serve()
-    finally:
-      await control.aclose()
 
   asyncio.run(run())
 

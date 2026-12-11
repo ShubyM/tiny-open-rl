@@ -18,6 +18,7 @@ from tinyrl.types import LORA_TARGETS, Checkpoint, FencedError, Reply, Run, pars
 
 CHECKPOINT_KINDS = {"weights": "training", "sampler_weights": "sampler", "external_weights": "external"}
 COUNTERS = ("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms")
+OWNER = "(owner_wid,owner_node,owner_boot)"
 UNSETTLED = "lag!=0 OR service!=seen OR weight!=1"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, active INT NOT NULL, seen REAL NOT NULL, created REAL NOT NULL, project_id TEXT NOT NULL DEFAULT 'default', display_name TEXT, finish_reason TEXT, meta TEXT NOT NULL DEFAULT '{}', user_meta TEXT NOT NULL DEFAULT '{}');
@@ -48,6 +49,23 @@ CREATE INDEX IF NOT EXISTS sdk_checkpoint_owner ON checkpoints(run_id,time,uri,e
 CREATE INDEX IF NOT EXISTS sdk_checkpoint_time ON checkpoints(time,uri,expires_at);
 CREATE INDEX IF NOT EXISTS sdk_checkpoint_expiry ON checkpoints(expires_at) WHERE expires_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS live_nodes(id TEXT PRIMARY KEY, boot TEXT NOT NULL);
+ALTER TABLE training_runs ADD COLUMN fair_ms REAL;
+ALTER TABLE training_runs ADD COLUMN revision TEXT;
+INSERT OR IGNORE INTO live_nodes SELECT owner_node,owner_boot FROM training_runs WHERE owner_node IS NOT NULL
+  UNION SELECT owner_node,owner_boot FROM commands WHERE owner_node IS NOT NULL;
+UPDATE training_runs SET owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE status!='live';
+UPDATE training_runs SET status='lost' WHERE status='live' AND owner_wid IS NULL;
+"""
+
+# Older databases may already have the current version without the transfers table and partial indexes.
+ADDITIONS = f"""
+CREATE TABLE IF NOT EXISTS transfers(token TEXT PRIMARY KEY, version TEXT NOT NULL, expires REAL NOT NULL, files TEXT);
+CREATE INDEX IF NOT EXISTS transfer_expiry ON transfers(expires);
+CREATE INDEX IF NOT EXISTS unsettled_accounts ON accounts(id) WHERE {UNSETTLED};
+CREATE INDEX IF NOT EXISTS resident_trainers ON training_runs(id) WHERE owner_wid IS NOT NULL;
+CREATE INDEX IF NOT EXISTS active_commands ON commands(claimed_at,seq) WHERE owner_wid IS NOT NULL;
+CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
+  (SELECT count(*) FROM commands c WHERE c.run_id=r.id) AS depth FROM training_runs r;
 """
 
 
@@ -100,13 +118,12 @@ class DB(sqlite3.Connection):
     folder = Path(tempfile.gettempdir()) if path == ":memory:" else Path(path).resolve().parent
     folder.mkdir(parents=True, exist_ok=True)
     self.drafts = folder / ".tinyrl-uploads"
-    super().__init__(path, isolation_level=None)
+    super().__init__(path, timeout=5, isolation_level=None)
     self.row_factory, self.depth, self.node_epoch = Record, 0, None
     try:
       upgrade.schema_version(self)
       register_search_functions(self)
       self.create_function("writing_draft", 1, self.writing_draft)
-      self.sql("PRAGMA busy_timeout=5000")
       limit = time.monotonic() + 5
       while True:
         try:
@@ -118,32 +135,20 @@ class DB(sqlite3.Connection):
           time.sleep(0.01)
       self.sql("PRAGMA synchronous=NORMAL")
       with self:
-        if (prev := upgrade.schema_version(self)) != upgrade.SCHEMA_VERSION:
-          for stmt in SCHEMA.strip().rstrip(";").split(";"):
-            self.sql(stmt)
-          self.sql("ALTER TABLE training_runs ADD COLUMN fair_ms REAL")
-          self.sql("ALTER TABLE training_runs ADD COLUMN revision TEXT")
-          self.sql(
-            "INSERT OR IGNORE INTO live_nodes SELECT owner_node,owner_boot FROM training_runs WHERE owner_node IS NOT NULL UNION SELECT owner_node,owner_boot FROM commands WHERE owner_node IS NOT NULL"
-          )
-          if prev <= 3:
-            for (raw,) in self.sql("SELECT data FROM replies"):
-              msgpack.decode(raw, type=Reply)
-            self.sql("UPDATE training_runs SET owner_wid=NULL,owner_node=NULL,owner_boot=NULL WHERE status!='live'")
-            self.sql("UPDATE training_runs SET status='lost' WHERE status='live' AND owner_wid IS NULL")
+        if upgrade.schema_version(self) != upgrade.SCHEMA_VERSION:
+          self._install(SCHEMA)
+          for (raw,) in self.sql("SELECT data FROM replies"):
+            msgpack.decode(raw, type=Reply)
           self.sql(f"PRAGMA user_version={upgrade.SCHEMA_VERSION}")
-        self.sql(
-          "CREATE TABLE IF NOT EXISTS transfers(token TEXT PRIMARY KEY, version TEXT NOT NULL, expires REAL NOT NULL, files TEXT)"
-        )
-        self.sql("CREATE INDEX IF NOT EXISTS transfer_expiry ON transfers(expires)")
-      self.sql("CREATE INDEX IF NOT EXISTS unsettled_accounts ON accounts(id) WHERE " + UNSETTLED)
-      self.sql("CREATE INDEX IF NOT EXISTS resident_trainers ON training_runs(id) WHERE owner_wid IS NOT NULL")
-      self.sql("CREATE INDEX IF NOT EXISTS active_commands ON commands(claimed_at,seq) WHERE owner_wid IS NOT NULL")
-      self.sql("""CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
-        (SELECT count(*) FROM commands c WHERE c.run_id=r.id) AS depth FROM training_runs r""")
+        self._install(ADDITIONS)
     except BaseException:
       self.close()
       raise
+
+  def _install(self, script):
+    # executescript commits before running, which would break atomic migrations.
+    for statement in script.strip().rstrip(";").split(";"):
+      self.sql(statement)
 
   def one(self, query, args=()):
     return self.sql(query, args).fetchone()
@@ -252,15 +257,16 @@ class DB(sqlite3.Connection):
   def checkpoint_rows(self, run=None, *, now=None):
     where = " AND c.run_id=:run" if run is not None else ""
     order = "c.time,c.rowid" if run is not None else "c.time DESC,c.uri DESC"
-    return self.sql(
-      f"SELECT c.* FROM checkpoints c WHERE {VISIBLE_CHECKPOINT}{where} ORDER BY {order}",
-      {"run": run, "now": time.time() if now is None else now},
-    )
+    query = f"SELECT c.* FROM checkpoints c WHERE {VISIBLE_CHECKPOINT}{where} ORDER BY {order}"
+    return self.sql(query, {"run": run, "now": time.time() if now is None else now})
+
+  def _checkpoint(self, uri, operation, **params):
+    parse_uri(uri)
+    query = f"{operation} WHERE uri=:uri AND {VISIBLE_CHECKPOINT}"
+    return self.sql(query, dict(params, uri=uri, now=time.time()))
 
   def get_checkpoint(self, uri):
-    parse_uri(uri)
-    query = f"SELECT * FROM checkpoints c WHERE uri=:uri AND {VISIBLE_CHECKPOINT}"
-    if r := self.one(query, dict(uri=uri, now=time.time())):
+    if r := self._checkpoint(uri, "SELECT * FROM checkpoints AS c").fetchone():
       return Checkpoint(uri, r.version, r.size, r.time, r.expires_at, bool(r.owned), r.metadata)
 
   def definition(self, checkpoint):
@@ -294,20 +300,16 @@ class DB(sqlite3.Connection):
       now = time.time()
       return self._bind_weights(run, Checkpoint(uri, src.version, src.size, now, now + ttl if ttl else None, meta=meta))
 
-  def _edit_checkpoint(self, uri, operation, values=()):
-    parse_uri(uri)
-    query = operation + " WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
-    return self.sql(query, (*values, uri, time.time())).rowcount > 0
-
   def publish_checkpoint(self, uri, public):
-    query = "UPDATE checkpoints SET public=?,meta=json_set(meta,'$.public',json(?))"
-    return self._edit_checkpoint(uri, query, (public, json.dumps(bool(public))))
+    query = "UPDATE checkpoints AS c SET public=:flag,meta=json_set(meta,'$.public',json(:value))"
+    return bool(self._checkpoint(uri, query, flag=public, value=json.dumps(bool(public))).rowcount)
 
   def set_checkpoint_ttl(self, uri, ttl):
-    return self._edit_checkpoint(uri, "UPDATE checkpoints SET expires_at=?", (time.time() + ttl if ttl else None,))
+    query = "UPDATE checkpoints AS c SET expires_at=:now+:ttl"
+    return bool(self._checkpoint(uri, query, ttl=ttl or None).rowcount)
 
   def delete_checkpoint(self, uri):
-    return self._edit_checkpoint(uri, "DELETE FROM checkpoints")
+    return bool(self._checkpoint(uri, "DELETE FROM checkpoints AS c").rowcount)
 
   def writing_draft(self, token):
     folder = self.drafts / token
@@ -332,10 +334,8 @@ class DB(sqlite3.Connection):
 
   def pin_transfer(self, token, version, expires, files=None):
     if expires:
-      self.sql(
-        "INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)",
-        (token, version, expires, json.dumps(files) if files is not None else None),
-      )
+      data = json.dumps(files) if files is not None else None
+      self.sql("INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)", (token, version, expires, data))
     else:
       self.sql("DELETE FROM transfers WHERE token=?", (token,))
 
