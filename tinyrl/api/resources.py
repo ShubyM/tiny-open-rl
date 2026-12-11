@@ -246,7 +246,10 @@ def install_resources(api: FastAPI, controller, *, store=None):
     if not req.get("base_model"):
       raise ValueError("base_model is required")
     uid, expires = transfers.create_upload(req)
-    return links(request, "upload", uid, ADAPTER_FILES, expires) | {"upload_id": uid}
+    result = links(request, "upload", uid, ADAPTER_FILES, expires)
+    if req.get("supports_urls_v2"):
+      result["urls_v2"] = {name: {"url": url, "headers": {}} for name, url in result["urls"].items()}
+    return result | {"upload_id": uid}
 
   @api.put("/api/v1/external_weights/upload/{upload_id}/{filename:path}")
   async def upload_file(upload_id: str, filename: str, request: Request):
