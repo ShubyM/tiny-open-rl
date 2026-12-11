@@ -22,7 +22,6 @@ from tinyrl.control import estimator
 from tinyrl.control.controller import TICK_MS, Controller
 from tinyrl.control.db import COUNTERS
 from tinyrl.control.samples import QueueFullError, RequestGoneError
-from tinyrl.control.scheduler import SchedulerState
 from tinyrl.helpers import getenv
 from tinyrl.types import DisplacedError, FencedError, NodeStatus, Op, Role, Run, parse_uri
 
@@ -366,15 +365,14 @@ def app(controller: Controller | None = None, *, control: bool = False, store=No
 
   @api.get("/api/v1/runs/{run_id}")
   async def run_info(run_id: str):
-    run, ps = (
-      required(controller.get_run(run_id), f"no model {run_id}"),
-      SchedulerState(controller, planning=True).procs_of(run_id),
-    )
+    run = required(controller.get_run(run_id), f"no model {run_id}")
+    # An owned trainer already has a unique worker, even before its first heartbeat.
+    ps = [run["owner"][0]] if "owner" in run else controller.state(active=True).procs_of(run_id)
     return {**run, "procs": ps, **({"worker": ps[0]} if ps else {}), **controller.queued_and_in_flight(run_id)}
 
   @api.get("/metrics")
   async def metrics():
-    nodes, state, lines = controller.node_status(), SchedulerState(controller, planning=True), []
+    nodes, state, lines = controller.node_status(), controller.state(active=True), []
     for run, item in state.runs.items():
       if ps := state.procs_of(run):
         info = item.row.counters

@@ -247,14 +247,9 @@ class NodePlan:
   cancel: tuple[tuple[str, str, int], ...] = ()
 
   def actionable(self, status):
-    return (
-      self.sweep is not None
-      or status.draining
-      or self.release
-      or self.grants
-      or self.cancel
-      or set(self.stage).difference(status.staged)
-    )
+    if self.sweep is not None or status.draining:
+      return True
+    return bool(self.release or self.grants or self.cancel or set(self.stage).difference(status.staged))
 
 
 def entry_sort_key(entry_id: str) -> tuple[int, int]:

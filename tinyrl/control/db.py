@@ -158,6 +158,9 @@ class DB(sqlite3.Connection):
   def one(self, query, args=()):
     return self.sql(query, args).fetchone()
 
+  def column(self, query, args=()):
+    return [value for (value,) in self.sql(query, args)]
+
   def __enter__(self):
     if not self.depth:
       self.sql("BEGIN IMMEDIATE")
@@ -210,19 +213,13 @@ class DB(sqlite3.Connection):
     self.sql("UPDATE sessions SET seen=0,finish_reason=? WHERE id=? AND active", (reason or "success", sid))
 
   def session_ids(self, limit, offset):
-    return [
-      sid
-      for (sid,) in self.sql(
-        "SELECT id FROM sessions ORDER BY created DESC,id LIMIT ? OFFSET ?", (max(0, limit), max(0, offset))
-      )
-    ]
+    query = "SELECT id FROM sessions ORDER BY created DESC,id LIMIT ? OFFSET ?"
+    return self.column(query, (max(0, limit), max(0, offset)))
 
   def get_session(self, sid, sampler_ids):
     with read_snapshot(self):
       if row := self.one("SELECT * FROM sessions WHERE id=?", (sid,)):
-        trainers = [
-          run_id for (run_id,) in self.sql("SELECT id FROM training_runs WHERE session_id=? ORDER BY id", (sid,))
-        ]
+        trainers = self.column("SELECT id FROM training_runs WHERE session_id=? ORDER BY id", (sid,))
         samplers = sorted(sampler_ids)
         return {k: row[k] for k in ("created", "seen", "project_id", "display_name", "finish_reason")} | dict(
           active=bool(row.active),
@@ -317,12 +314,8 @@ class DB(sqlite3.Connection):
 
   def _edit_checkpoint(self, uri, operation, values=()):
     parse_uri(uri)
-    return (
-      self.sql(
-        operation + " WHERE uri=? AND (expires_at IS NULL OR expires_at>?)", (*values, uri, time.time())
-      ).rowcount
-      > 0
-    )
+    query = operation + " WHERE uri=? AND (expires_at IS NULL OR expires_at>?)"
+    return self.sql(query, (*values, uri, time.time())).rowcount > 0
 
   def publish_checkpoint(self, uri, public):
     return self._edit_checkpoint(
@@ -385,28 +378,19 @@ class DB(sqlite3.Connection):
 
   def live_versions(self, sampler_versions):
     with self:
-      roots = {v for v in sampler_versions if v}
-      now = time.time()
-
-      def include_versions(query, *params):
-        roots.update(version for (version,) in self.sql(query, params) if version)
-
-      include_versions("SELECT version FROM checkpoints")
-      include_versions("SELECT snapshot FROM training_runs WHERE status='saved'")
-      include_versions("SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>?", now)
-      include_versions(
-        "SELECT version FROM transfers WHERE expires>? OR (json_type(files)='object' AND writing_draft(token))", now
-      )
-
+      # All durable roots are visible in the same transaction as the command payloads.
+      roots = set(sampler_versions)
+      query = """SELECT version FROM checkpoints
+        UNION ALL SELECT snapshot FROM training_runs WHERE status='saved'
+        UNION ALL SELECT ref FROM stability WHERE typeof(ref)='text' AND expires>:now
+        UNION ALL SELECT version FROM transfers WHERE expires>:now OR (json_type(files)='object' AND writing_draft(token))"""
+      roots.update(v for (v,) in self.sql(query, {"now": time.time()}))
       commands = self.sql(
         """SELECT version, snapshot, stab FROM commands
            WHERE version IS NOT NULL OR snapshot IS NOT NULL OR stab IS NOT NULL"""
       )
       for version, snapshot, pins in commands:
-        if version:
-          roots.add(version)
-        if snapshot:
-          roots.add(snapshot)
+        roots.update((version, snapshot))
         if pins is not None:
           roots.update(ref[0] for ref in msgspec.msgpack.decode(pins).values() if not isinstance(ref, bytes))
-      return sorted({v.partition("@")[0] for v in roots})
+      return sorted({v.partition("@")[0] for v in roots if v})

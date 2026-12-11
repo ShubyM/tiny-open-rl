@@ -73,6 +73,13 @@ class TestPhysicalPlacement(unittest.IsolatedAsyncioTestCase):
     self.assertEqual({g.gpus for g in plan.grants}, {(0,), (1,)})
     self.assertCountEqual([{c.request_id for c in g.work} for g in plan.grants], [samples, {trainer}])
 
+  async def test_partially_batched_sessions_keep_their_remaining_work(self):
+    requests = {self.submit(Run(r, "base", 0, role=Role.SAMPLER), Op.SAMPLE) for r in ("a", "b") for _ in range(2)}
+    with patch("tinyrl.types.MAX_SEQS", 2):
+      plan = await self.pull("node", 2)
+    self.assertEqual([len(g.work) for g in plan.grants], [2, 2])
+    self.assertCountEqual([c.request_id for g in plan.grants for c in g.work], requests)
+
   async def test_cold_sampler_sessions_share_one_staging_request(self):
     uri = "tinker://source/sampler_weights/named"
     runs = [Run(f"samp-{i}", "base", 1, model_path=uri, role=Role.SAMPLER) for i in range(48)]

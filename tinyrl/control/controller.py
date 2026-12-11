@@ -18,25 +18,7 @@ from tinyrl.control.queue import CommandQueue
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.control.scheduler import SchedulerState, schedule, service_budget
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
-from tinyrl.types import (
-  Completion,
-  DetachRun,
-  DisplacedError,
-  Ev,
-  Event,
-  FencedError,
-  NodePlan,
-  NodeStatus,
-  Op,
-  Release,
-  Reply,
-  Residency,
-  Role,
-  Run,
-  boot_epoch,
-  entry_sort_key,
-  parse_uri,
-)
+from tinyrl.types import Completion, Ev, NodePlan, NodeStatus, Op, Reply, Role, Run
 
 SESSION_GRACE, GC_S, TICK_MS = getenv("SESSION_GRACE", 60), 10, getenv("TICK_MS", 100)
 REPLY_TTL, READ_REPLY_TTL, SESSION_TTL = getenv("REPLY_TTL", 3600), 60, getenv("SESSION_TTL", 7 * 24 * 3600)
@@ -84,7 +66,7 @@ class Controller:
     self.db.add_trainer(u, created, status)
 
   def create_run(self, run):
-    with self.db:
+    with contextlib.nullcontext() if run.role == Role.SAMPLER else self.db:
       self.insert_model(run)
     self._created(run)
 
@@ -98,7 +80,7 @@ class Controller:
     if r := self.record(rid):
       head = None if r.sample or r.owner else self.queue.head(rid)
       owner = r.owner or (head.owner if head else None)
-      fields = {"created": r.created, "status": r.status} | (r.counters)
+      fields = {"created": r.created, "status": r.status} | r.counters
       if owner:
         fields["owner"] = list(owner)
       if r.snapshot:
@@ -116,9 +98,8 @@ class Controller:
   def end_session(self, sid):
     train = False
     with self.db:
-      for (rid,) in list(
-        self.db.sql("SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id", (sid,))
-      ):
+      query = "SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id"
+      for rid in self.db.column(query, (sid,)):
         train |= bool(self.submit_command(rid, Op.DELETE_MODEL, b"{}"))
       self.db.sql(
         "UPDATE sessions SET seen=CASE WHEN ? THEN ? ELSE seen END,active=? WHERE id=?",
@@ -143,11 +124,8 @@ class Controller:
     return req, loss
 
   def get_custom_loss(self, loss):
-    return (
-      msgspec.msgpack.decode(row[0])
-      if (row := self.db.one("SELECT data FROM custom_losses WHERE id=?", (loss,)))
-      else None
-    )
+    if row := self.db.one("SELECT data FROM custom_losses WHERE id=?", (loss,)):
+      return msgspec.msgpack.decode(row.data)
 
   def put_reply(self, key, reply):
     self.db.sql(
@@ -180,22 +158,22 @@ class Controller:
         self.seq = max(self.seq, self.queue.last_seq())
       self.seq += 1
       entry = f"{time.time_ns() // 1_000_000}-{self.seq}"
-      req, payload = f"{rid}/{entry}", msgspec.json.encode(body) if isinstance(body, dict) else body
+      payload = msgspec.json.encode(body) if isinstance(body, dict) else body
+      cmd = types.Cmd(rid, entry, Op.SAMPLE if volatile else Op(op), payload, cost)
+      req = cmd.request_id
       expires = time.time() + SESSION_TTL
       if volatile:
         session = row or SamplingSession(model, time.time())
-        error = self.queue.add_sample(session, entry, payload, cost, seq_id, expires)
-        if error:
+        if error := self.queue.add_sample(session, cmd, seq_id, expires):
           self.complete_command(req, None, Completion(Reply.error(error)))
       else:
         if not row:
-          self.insert_model(model)
-        self.queue.add_training(self.seq, rid, req, op, cost, uri, payload, stability_refs, seq_id, expires)
+          self.db.add_trainer(model)
+        self.queue.add_training(cmd, self.seq, seq_id, expires, uri, stability_refs)
     if not row:
       self._created(model)
     if sampler:
-      self.insert_model(sampler)
-      self._created(sampler)
+      self.create_run(sampler)
     self.notify()
     return req
 
@@ -223,13 +201,9 @@ class Controller:
     return await self._wait(key, read, timeout) or ([], prev_cursor)
 
   def queue_state(self, req):
-    if (
-      (c := self.queue.get(req))
-      and (r := self.record(c.run))
-      and r.status != "deleted"
-      and max(self.available_gpus().values(), default=0) < r.model.gpus
-    ):
-      return "paused_capacity"
+    if (c := self.queue.get(req)) and (r := self.record(c.run)) and r.status != "deleted":
+      if max(self.available_gpus().values(), default=0) < r.model.gpus:
+        return "paused_capacity"
     return "active"
 
   def queued_and_in_flight(self, rid):
@@ -291,13 +265,13 @@ class Controller:
           if run.row.sample:
             run.row.fair_ms = floor
           else:
-            self.db.sql("UPDATE training_runs SET fair_ms=? WHERE id=? AND fair_ms IS NULL", (floor, run.model.id))
+            self.db.sql("UPDATE training_runs SET fair_ms=? WHERE id=? AND fair_ms IS NULL", (floor, run.id))
 
   def rejection(self, c):
     if c.op == Op.LOAD_WEIGHTS:
       if c.source_version is None or c.source_expires is not None and c.source_expires <= time.time():
         try:
-          parse_uri(c.uri or "")
+          types.parse_uri(c.uri or "")
         except ValueError as err:
           return Reply.error(err)
         return Reply.error(ValueError(f"no checkpoint at {c.uri}"))
@@ -345,7 +319,7 @@ class Controller:
         steps=int(reply.ok and c.op == Op.OPTIM_STEP),
         tokens=c.cost if charge and reply.ok else 0,
         busy_ms=charge.busy_ms if charge else 0,
-        wait_ms=max(0, charge.started_ms - entry_sort_key(c.entry_id)[0]) if charge else 0,
+        wait_ms=max(0, charge.started_ms - types.entry_sort_key(c.entry_id)[0]) if charge else 0,
       )
       if gpu:
         self.db.sql(
@@ -415,15 +389,18 @@ class Controller:
     if ev := self.waiters.pop(req_id, None):
       ev.set()
 
-  def record_event(self, kind: Ev, body: dict) -> Event:
+  def record_event(self, kind: Ev, body: dict) -> types.Event:
     self.seq += 1
-    self.events.append(ev := Event(f"{int((now := time.time()) * 1000)}-{self.seq}", now, str(Ev(kind)), body))
-    self.plan_due = 0.0 if kind in (Ev.RUN_CREATED, Ev.RUN_DELETED, Ev.NODE_UP, Ev.NODE_LOST) else self.plan_due
+    now = time.time()
+    ev = types.Event(f"{int(now * 1000)}-{self.seq}", now, str(Ev(kind)), body)
+    self.events.append(ev)
+    if kind in (Ev.RUN_CREATED, Ev.RUN_DELETED, Ev.NODE_UP, Ev.NODE_LOST):
+      self.plan_due = 0.0
     return ev
 
-  def read_events(self, after: str = "0-0", count: int = 10_000) -> list[Event]:
-    cut = entry_sort_key(after)
-    return [ev for ev in self.events if entry_sort_key(ev.id) > cut][:count]
+  def read_events(self, after: str = "0-0", count: int = 10_000) -> list[types.Event]:
+    cut = types.entry_sort_key(after)
+    return [ev for ev in self.events if types.entry_sort_key(ev.id) > cut][:count]
 
   def _created(self, run):
     info = {k: getattr(run, k) for k in ("role", "base", "rank", "exclusive", "train_run", "gpus")}
@@ -444,8 +421,8 @@ class Controller:
       req_id, lambda: self.queue.read_reply(req_id, sample, min(REPLY_TTL, READ_REPLY_TTL)), timeout
     )
 
-  def state(self):
-    return SchedulerState(self)
+  def state(self, *, active=False):
+    return SchedulerState(self, list(self.queue.ready_heads()) if active else None)
 
   def available_gpus(self):
     return {n: h.status.gpus for n, h in self.nodes.items() if h.status.gpus and not h.status.draining}
@@ -491,32 +468,28 @@ class Controller:
       if (entry := self.queue.get(rid)) is None or (entry.owner, entry.attempt) != ((wid, node, boot), attempt)
     )
     if st.draining:
-      return NodePlan(release={wid: Release.STOP for wid in st.workers}, cancel=cancel)
+      return NodePlan(release=dict.fromkeys(st.workers, types.Release.STOP), cancel=cancel)
     plan = self.schedule(self, node)
     return replace(plan, cancel=cancel) if cancel else plan
 
   def observe(self, node, boot_id, st, previous):
     now = time.monotonic()
+    for wid, rid, result in st.completed:
+      self.complete_command(rid, (wid, node, boot_id), result)
     if st.completed:
-      for wid, rid, result in st.completed:
-        self.complete_command(rid, (wid, node, boot_id), result)
       st = replace(st, completed=())  # Inventory never retains response bodies after acknowledgement.
     commits = {}
     for wid, worker in st.workers.items():
       rid = worker.offering
       if rid and (image := worker.loaded.get(rid)):
         if self.detach(node, boot_id, wid, rid, image.snapshot, revision=image.revision) is not None:
-          commits[wid] = DetachRun(rid, discard=image)
+          commits[wid] = types.DetachRun(rid, discard=image)
     with self.db:
       # A first delivery can be retried without a reported process. A vanished
       # trainer or its last dirty revision cannot be recreated from initial weights.
       expected = set(previous.status.workers) if previous else set()
-      expected.update(
-        w
-        for (w,) in self.db.sql(
-          "SELECT owner_wid FROM training_runs WHERE status='live' AND owner_node=? AND owner_boot=?", (node, boot_id)
-        )
-      )
+      query = "SELECT owner_wid FROM training_runs WHERE status='live' AND owner_node=? AND owner_boot=?"
+      expected.update(self.db.column(query, (node, boot_id)))
       if missing := expected - st.workers.keys():
         self.lose_trainers(node, boot_id, missing)
         for wid in sorted(missing):
@@ -547,7 +520,7 @@ class Controller:
   def finish(self, node, boot, wid, rid, rep, ch=None, *, revision=None, **effects):
     with self.node_command(node, boot):
       return self.complete_command(
-        rid, (wid, node, boot), Completion(rep, ch, residency=Residency(revision=revision), **effects)
+        rid, (wid, node, boot), Completion(rep, ch, residency=types.Residency(revision=revision), **effects)
       )
 
   @contextlib.contextmanager
@@ -570,13 +543,13 @@ class Controller:
       active = registered.boot if registered else None
       denied = self.db.one("SELECT 1 FROM fenced WHERE boot_id IN (?,?)", (boot, msgspec.msgpack.encode((node, boot))))
       # A fresh daemon may take this name. A reset only advances its original process, in restart order.
-      process, generation = boot_epoch(boot)
+      process, generation = types.boot_epoch(boot)
       if active and active != boot and generation:
-        incumbent, current = boot_epoch(active)
+        incumbent, current = types.boot_epoch(active)
         if incumbent != process or current >= generation:
-          raise DisplacedError(f"superseded process {node}/{boot}")
+          raise types.DisplacedError(f"superseded process {node}/{boot}")
       if denied or (active != boot and not register):
-        raise FencedError(f"fenced boot {node}/{boot}")
+        raise types.FencedError(f"fenced boot {node}/{boot}")
       for old in dict.fromkeys((active, local.boot_id if local else None)):
         if old and old != boot:
           self.expire_node(node, old)
@@ -613,13 +586,13 @@ class Controller:
     self.wake_peer_waiters()
     self.expire_nodes()
     now, mono = time.time(), time.monotonic()
-    for (sid,) in list(self.db.sql("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,))):
+    for sid in self.db.column("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,)):
       self.end_session(sid)
     with self.db:
       if self.db.one(
         "SELECT 1 FROM accounts WHERE (lag!=0 OR service!=seen OR weight!=1) AND (service!=seen OR lag>0) LIMIT 1"
       ):
-        service_budget(self, SchedulerState(self, planning=True), ())
+        service_budget(self, self.state(active=True), ())
       self.db.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
       if mono >= self.gc_due:
         self.gc_due = mono + GC_S

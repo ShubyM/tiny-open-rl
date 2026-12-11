@@ -8,7 +8,7 @@ from itertools import chain
 import msgspec
 
 from tinyrl.control import samples
-from tinyrl.types import Cmd, Op, Reply
+from tinyrl.types import Cmd, Op, Reply, StabSlice
 
 COLUMNS = (
   "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,0 AS attempt"
@@ -80,25 +80,27 @@ class CommandQueue:
   def last_seq(self):
     return self.db.one("SELECT coalesce(max(seq),0) FROM sqlite_sequence WHERE name='commands'")[0]
 
-  def add_training(self, seq, rid, req, op, cost, uri, payload, refs, seq_id, expires):
+  def add_training(self, cmd: Cmd, seq, seq_id, expires, uri, refs):
     pins = self.db.read_stability(refs, time.time()) if refs else None
+    stab = msgspec.msgpack.encode(pins) if pins else None
     self.db.sql(
       "INSERT INTO commands(seq,id,run_id,op,cost,uri,body,stab) VALUES(?,?,?,?,?,?,?,?)",
-      (seq, req, rid, Op(op), cost, uri, payload, msgspec.msgpack.encode(pins) if pins else None),
+      (seq, cmd.request_id, cmd.run, cmd.op, cmd.cost, uri, cmd.body, stab),
     )
     if seq_id is not None:
-      self.db.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (rid, seq_id, req, expires))
+      self.db.sql("INSERT OR REPLACE INTO dedup VALUES(?,?,?,?)", (cmd.run, seq_id, cmd.request_id, expires))
 
-  def add_sample(self, session, entry, body, cost, seq_id, expires):
-    if self.queued_bytes + len(body) > samples.SAMPLE_QUEUE_BYTES:
+  def add_sample(self, session, cmd: Cmd, seq_id, expires):
+    if self.queued_bytes + len(cmd.body) > samples.SAMPLE_QUEUE_BYTES:
       raise samples.QueueFullError("sampling queue memory limit reached")
     model = session.model
     path = model.model_path
     ckpt = self.db.get_checkpoint(path) if path else None
-    c = Sample(model.id, entry, body, cost, ckpt.version if ckpt else None, max(0, seq_id or 0) // 1_000_000_000)
+    clone = max(0, seq_id or 0) // 1_000_000_000
+    c = Sample(cmd.run, cmd.entry_id, cmd.body, cmd.cost, ckpt.version if ckpt else None, clone)
     self.sampling_sessions[c.run] = session
     session.calls[c.id] = session.streams[c.version][c.id] = c
-    self.queued_bytes += len(body)
+    self.queued_bytes += len(cmd.body)
     if seq_id is not None:
       session.seen[seq_id] = (c.id, expires)
     if path and not ckpt:
@@ -138,12 +140,12 @@ class CommandQueue:
 
   def remove_sample(self, c):
     self.queued_bytes -= len(c.body)
-    del self.sampling_sessions[c.run].calls[c.id]
+    session = self.sampling_sessions[c.run]
+    del session.calls[c.id]
     self.claimed_samples.pop(c.id, None)
-    streams = self.sampling_sessions[c.run].streams
-    del streams[c.version][c.id]
-    if not streams[c.version]:
-      del streams[c.version]
+    del session.streams[c.version][c.id]
+    if not session.streams[c.version]:
+      del session.streams[c.version]
 
   def finish_sample(self, c, delta, gpu, reply, ttl):
     # Only publish in RAM after the durable accounting transaction commits.
@@ -159,18 +161,9 @@ class CommandQueue:
       return Cmd(c.run, c.entry_id, Op.SAMPLE, c.body, c.cost, version=c.version, attempt=c.attempt)
     if "body" not in c.keys():
       c = self.db.one(f"SELECT {PAYLOAD} FROM commands WHERE id=?", (c.id,))
-    return Cmd(
-      c.run,
-      c.entry_id,
-      Op(c.op),
-      c.body,
-      c.cost,
-      msgspec.msgpack.decode(c.stab, type=dict[str, bytes | tuple[str, int, int]]) if c.stab else None,
-      msgspec.msgpack.decode(c.loss) if c.loss else None,
-      model=run,
-      snapshot=c.snapshot,
-      version=c.version,
-    )
+    pins = msgspec.msgpack.decode(c.stab, type=dict[str, bytes | StabSlice]) if c.stab else None
+    loss = msgspec.msgpack.decode(c.loss) if c.loss else None
+    return Cmd(c.run, c.entry_id, Op(c.op), c.body, c.cost, pins, loss, run, c.snapshot, c.version)
 
   def reclaim(self, node, boot, holding=(), staged=None, drain=False):
     for key, c in list(self.claimed_samples.items()):

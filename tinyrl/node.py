@@ -15,26 +15,10 @@ from dataclasses import dataclass, replace
 
 import msgspec
 
+from tinyrl import types
 from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, span
 from tinyrl.storage.store import Store
-from tinyrl.types import (
-  Charge,
-  Cmd,
-  Completion,
-  DetachRun,
-  DisplacedError,
-  FencedError,
-  LocalWorker,
-  NodePlan,
-  NodeStatus,
-  Release,
-  Reply,
-  Residency,
-  Role,
-  WorkerSpec,
-  blocks,
-  boot_epoch,
-)
+from tinyrl.types import Charge, Cmd, Completion, NodePlan, NodeStatus, Release, Reply, Role, WorkerSpec
 from tinyrl.workers.accounting import GpuTimer
 from tinyrl.workers.process import Process
 from tinyrl.workers.sampler import Sampler
@@ -75,7 +59,7 @@ class Worker:
     self.block, self.bound = tuple(resident), tuple(bound)
     self.resumed_at = time.monotonic() if resident else None
     self.idle_since = self.switch_s = self.gpu_ms = 0.0
-    self.loaded: dict[str, Residency] = {}
+    self.loaded: dict[str, types.Residency] = {}
     self.offering: str | None = None
     self.tasks: dict[tuple[str, int], asyncio.Task] = {}  # retained through acknowledgement
     self.maintenance: asyncio.Task | None = None
@@ -92,9 +76,9 @@ class Worker:
   def unavailable(self):
     return self.broken or self.exited() or self.maintenance is not None
 
-  def observe(self, now: float, reported=()) -> LocalWorker:
+  def observe(self, now: float, reported=()) -> types.LocalWorker:
     holding = {rid: attempt for rid, attempt in self.tasks if rid not in reported}
-    return LocalWorker(
+    return types.LocalWorker(
       current=self.block,
       bound=self.bound,
       holding=holding if self.spec.role == Role.SAMPLER else tuple(holding),
@@ -238,7 +222,7 @@ class NodeDaemon:
       if w.maintenance:
         active.append(w.maintenance)
       for key, task in tuple(w.tasks.items()):
-        if task.cancelled():
+        if task.done() and (task.cancelled() or task.result() is None):
           del w.tasks[key]
         else:
           active.append(task)
@@ -268,7 +252,7 @@ class NodeDaemon:
     """Copy one run per turn. The original remains until the broker has accepted that exact image."""
     rid = None
     try:
-      if isinstance(action, DetachRun) and action.discard is not None:
+      if isinstance(action, types.DetachRun) and action.discard is not None:
         rid = action.run
         if worker.offering == rid and worker.loaded.get(rid) == action.discard:
           await worker.model.call("drop_run", rid)
@@ -276,8 +260,8 @@ class NodeDaemon:
           worker.offering = None
       elif action == Release.PARK:
         await worker.place(())
-      elif isinstance(action, DetachRun) or (action == Release.STOP and worker.loaded):
-        rid = action.run if isinstance(action, DetachRun) else next(iter(worker.loaded))
+      elif isinstance(action, types.DetachRun) or (action == Release.STOP and worker.loaded):
+        rid = action.run if isinstance(action, types.DetachRun) else next(iter(worker.loaded))
         if worker.offering is None and (state := worker.loaded.get(rid)):
           if state.revision and not state.snapshot:
             version = await worker.model.call("save_run", rid, uuid.uuid4().hex)
@@ -321,7 +305,7 @@ class NodeDaemon:
           task.cancel()
     for w in self.workers.values():
       action = "close" if w.broken or w.exited() else plan.release.get(w.id)
-      if w.offering and (action == Release.STOP or isinstance(action, DetachRun) and action.discard is None):
+      if w.offering and (action == Release.STOP or isinstance(action, types.DetachRun) and action.discard is None):
         continue  # The prepared image is already waiting for the controller.
       if action == Release.PARK and (not w.block or w.spec.exclusive):
         continue
@@ -330,7 +314,7 @@ class NodeDaemon:
     occupied = {g: w.id for w in self.workers.values() for g in w.block}
     for grant in plan.grants:
       wid, spec, block = grant.worker, grant.spec, grant.gpus
-      if block not in blocks(self.gpus, spec.gpus):
+      if block not in types.blocks(self.gpus, spec.gpus):
         continue
       if any(occupied.get(g, wid) != wid for g in block):
         continue
@@ -380,11 +364,11 @@ class NodeDaemon:
       async with asyncio.timeout_at(deadline):
         plan = await self.control.take(self.id, self.boot_id, status, wait_ms=idle)
       if time.monotonic() >= deadline:
-        raise FencedError("late control response")
+        raise types.FencedError("late control response")
     except Exception as exc:
-      if isinstance(exc, DisplacedError):
+      if isinstance(exc, types.DisplacedError):
         self.begin_drain()
-      if isinstance(exc, FencedError) or time.monotonic() >= deadline:
+      if isinstance(exc, types.FencedError) or time.monotonic() >= deadline:
         await self.reset()
       return False
     self.last_ok, self.lag = start, max(0, time.monotonic() - start - idle / 1000)
@@ -430,7 +414,7 @@ class NodeDaemon:
     self.wanted.clear()
     await self.clear()
     if not self.draining:
-      process, generation = boot_epoch(self.boot_id)
+      process, generation = types.boot_epoch(self.boot_id)
       self.boot_id = f"{process}/{generation + 1}"
       self.last_ok = time.monotonic()
 
@@ -459,9 +443,9 @@ class ControlClient:
     body = msgspec.msgpack.encode((node, boot, status, wait_ms))
     async with self.session.post(f"{self.url}/internal/take", data=body) as response:
       if response.status == 410:
-        raise DisplacedError(await response.text())
+        raise types.DisplacedError(await response.text())
       if response.status == 409:
-        raise FencedError(await response.text())
+        raise types.FencedError(await response.text())
       response.raise_for_status()
       return msgspec.msgpack.decode(await response.read(), type=NodePlan)
 
