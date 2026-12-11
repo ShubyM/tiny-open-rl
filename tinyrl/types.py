@@ -15,6 +15,11 @@ Ev = StrEnum("Ev", "RUN_CREATED ASSIGNED RUN_DELETED NODE_UP NODE_LOST PLACED UN
 RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")  # fresh -> live <-> saved, live -> lost, * -> deleted
 OPS = "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE"
 Op = StrEnum("Op", OPS)
+SAVE_KINDS = {
+  Op.SAVE_WEIGHTS: "weights",
+  Op.SAVE_WEIGHTS_FOR_SAMPLER: "sampler_weights",
+  Op.SAVE_WEIGHTS_EXTERNAL: "external_weights",
+}
 
 StabSlice = tuple[str, int, int]
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
@@ -56,8 +61,12 @@ class WorkerSpec:
   gpus: int = 1
 
   @property
+  def sampler(self) -> bool:
+    return self.role == Role.SAMPLER
+
+  @property
   def shareable(self) -> bool:
-    return self.role == Role.SAMPLER or (self.lora and not self.exclusive)
+    return self.sampler or (self.lora and not self.exclusive)
 
   @property
   def movable(self) -> bool:
@@ -65,7 +74,7 @@ class WorkerSpec:
 
   @property
   def elastic(self) -> bool:
-    return self.role == Role.SAMPLER and not self.exclusive
+    return self.sampler and not self.exclusive
 
 
 LORA_TARGETS = {
@@ -124,6 +133,10 @@ class Reply:
   content_type: str
   body: bytes
   stability: dict[str, StabSlice | bytes] | None = None
+
+  @classmethod
+  def json(cls, **fields) -> Reply:
+    return cls(True, "application/json", json.dumps(fields).encode())
 
   @classmethod
   def error(cls, exc: Exception) -> Reply:
@@ -258,9 +271,9 @@ def entry_sort_key(entry_id: str) -> tuple[int, int]:
 
 
 def parse_uri(uri: str) -> tuple[str, str]:
-  run, sep, cid = uri.removeprefix("tinker://").partition("/") if uri.startswith("tinker://") else ("", "", "")
-  parts = f"{run}/{cid}".split("/")
-  if not sep or "" in parts or ".." in parts:
+  scheme, _, path = uri.partition("://")
+  run, sep, cid = path.partition("/")
+  if scheme != "tinker" or not sep or {"", ".."}.intersection(path.split("/")):
     raise ValueError(f"bad checkpoint URI {uri}")
   return run, cid
 

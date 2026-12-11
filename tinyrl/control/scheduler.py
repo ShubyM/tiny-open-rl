@@ -1,21 +1,20 @@
 """Place queued work using observed GPU blocks, accepted claims, and measured account service."""
 
-from __future__ import annotations
-
 import json
 import uuid
 from collections import Counter, defaultdict, deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import chain
 from math import ceil
 from operator import itemgetter
 
 from tinyrl import types
-from tinyrl.control.db import Record
+from tinyrl.control.db import UNSETTLED, Record
 from tinyrl.control.fairness import Budget, account_turns, admit_samples, entitlements, rank_runs
 from tinyrl.control.samples import SamplingSession
 from tinyrl.helpers import getenv
-from tinyrl.types import MAX_SEQS, Ev, LocalWorker, Op, Release, Role
+from tinyrl.types import MAX_SEQS, Ev, LocalWorker, Op, Release
 from tinyrl.types import WorkerSpec as Spec
 
 REBALANCE_MS = getenv("REBALANCE_MS", 20_000)
@@ -41,6 +40,12 @@ class WorkerSlot:
     if self.observed.busy or any(call.id not in self.observed.holding for call in self.claims):
       return False
     return not self.claims or (self.spec.elastic and len(self.claims) < types.MAX_SEQS)
+
+  def reservation(self, account, extra=()):
+    """One physical quantum, split equally among the calls sharing this worker."""
+    counts = Counter(account(c.run) for c in chain(self.claims, extra))
+    size = counts.total()
+    return {a: QUANTUM_MS * self.spec.gpus * n / size for a, n in counts.items()}
 
   def describe(self):
     out = {"spec": asdict(self.spec), "node": self.node}
@@ -75,11 +80,12 @@ class SchedulerState:
     # Without heads the diagnostics endpoint needs exact depths, including idle trainers.
     # Scheduling only needs nonempty trainer queues and must never scan their tails.
     self.nodes = controller.available_gpus()
-    records = {rid: s for rid, s in controller.queue.sampling_sessions.items() if not s.deleted_at}
+    inventory = {(wid, n): w for n, node in controller.nodes.items() for wid, w in node.status.workers.items()}
+    records = {rid: s for rid, s in controller.samplers.items() if not s.deleted_at}
     claims = list(controller.queue.owned())
     if heads is not None:
-      queued = {cmd.run for cmd in chain(heads, claims)}
-      loaded = {rid for n in controller.nodes.values() for worker in n.status.workers.values() for rid in worker.loaded}
+      queued = {cmd.run for cmd in chain(heads, claims) if not cmd.sample}
+      loaded = {rid for w in inventory.values() for rid in w.loaded}
       parents = {s.model.train_run for s in records.values() if s.model.train_run}
       rows = controller.db.sql(
         """SELECT r.*,0 AS sample FROM training_runs r WHERE status!='deleted' AND id IN (
@@ -90,37 +96,36 @@ class SchedulerState:
       rows = controller.db.sql("SELECT * FROM trainers WHERE status!='deleted' ORDER BY id")
     records.update((r.id, r) for r in rows)
 
-    models = {rid: row.model for rid, row in records.items()}
+    def lookup(rid):
+      return records[rid].model if rid in records else None
+
     self.runs = {}
-    for rid, model in models.items():
-      if model.spec.train_run and model.spec.train_run not in models:
+    for rid, row in records.items():
+      spec = row.model.spec
+      if spec.train_run and spec.train_run not in records:
         continue
-      row = records[rid]
       depth = row.depth if row.sample or heads is None else int(rid in queued)
-      self.runs[rid] = ScheduledRun(rid, model.spec, row, model.billing_account(models.get), depth, row.fair_ms)
+      self.runs[rid] = ScheduledRun(rid, spec, row, row.model.billing_account(lookup), depth, row.fair_ms)
     for head in heads or ():
       if run := self.runs.get(head.run):
         run.heads.append(head)
     self.procs = {}
-    account_filter = " WHERE lag!=0 OR service!=seen OR weight!=1" if heads is not None else ""
+    account_filter = " WHERE " + UNSETTLED if heads is not None else ""
     self.accounts = list(controller.db.sql("SELECT id,service,lag,seen,weight FROM accounts" + account_filter))
 
     def slot(wid, node, spec):
       if wid not in self.procs:
-        source = controller.nodes.get(node)
-        obs = source.status.workers.get(wid) if source else None
-        self.procs[wid] = WorkerSlot(node, wid, spec, obs or LocalWorker())
+        self.procs[wid] = WorkerSlot(node, wid, spec, inventory.get((wid, node)) or LocalWorker())
       return self.procs[wid]
 
     # Observations identify warm copies. Durable ownership and pending deliveries take precedence.
-    for n, node in controller.nodes.items():
-      for wid, obs in node.status.workers.items():
-        if obs.spec:
-          self.procs[wid] = WorkerSlot(n, wid, obs.spec, obs)
-        for rid, receipt in obs.loaded.items():
-          run = self.runs.get(rid)
-          if run and (not run.row.snapshot or run.row.snapshot == receipt.snapshot):
-            run.worker = slot(wid, n, run.spec)
+    for (wid, node), obs in inventory.items():
+      if obs.spec:
+        slot(wid, node, obs.spec)
+      for rid, receipt in obs.loaded.items():
+        run = self.runs.get(rid)
+        if run and (not run.row.snapshot or run.row.snapshot == receipt.snapshot):
+          run.worker = slot(wid, node, run.spec)
     for run in self.runs.values():
       if run.row.owner:
         run.worker = slot(*run.row.owner[:2], run.spec)
@@ -146,19 +151,14 @@ class SchedulerState:
 
   def describe(self, nodes):
     procs = {wid: w.describe() for wid, w in self.procs.items() if w.node in nodes}
-    return dict(
-      procs=procs,
-      home={r: w for r, w in self.home.items() if w in procs},
-      jobs={rid: {"spec": asdict(run.spec), "backlog": run.depth} for rid, run in self.runs.items()},
-      lag=self.account_column("lag"),
-      seen=self.account_column("seen"),
-      service=self.account_column("service"),
-      weights=self.account_column("weight", 1),
-    )
+    jobs = {rid: {"spec": asdict(run.spec), "backlog": run.depth} for rid, run in self.runs.items()}
+    home = {r: w for r, w in self.home.items() if w in procs}
+    accounts = {key: self.account_column(key) for key in ("lag", "seen", "service")}
+    return dict(procs=procs, home=home, jobs=jobs, weights=self.account_column("weight", 1), **accounts)
 
   def procs_of(self, run_id):
     run = self.runs.get(run_id)
-    if run and run.spec.role == Role.SAMPLER:
+    if run and run.spec.sampler:
       return sorted(wid for wid, worker in self.procs.items() if worker.spec == run.spec)
     return [run.worker.id] if run and run.worker else []
 
@@ -187,32 +187,19 @@ def service_budget(controller, state, workers):
   )
   reserved = Counter()
   for worker in workers:
-    held = Counter(state.account(c.run) for c in worker.claims)
-    for a, count in held.items():
-      reserved[a] += QUANTUM_MS * worker.spec.gpus * count / len(worker.claims)
+    reserved.update(worker.reservation(state.account))
   return measured.credit, measured.after(reserved, weights)
 
 
 @dataclass
-class Placement:
+class Turn:
   node: str
   block: tuple[int, ...]
   worker: WorkerSlot | None
-  source: WorkerSlot | None  # A live trainer must publish the run before this worker can resume it.
-  blockers: set[WorkerSlot]  # Processes that must park before this block is free.
+  source: WorkerSlot | None
+  blockers: set[WorkerSlot]
   waiting: bool
   needs_weights: bool
-
-  def preparation(self):
-    """Prefer a ready block, then the placement that needs the least physical work."""
-    return (
-      self.needs_weights,
-      self.waiting,
-      self.source is not None,
-      bool(self.blockers),
-      self.worker is None,
-      bool(self.worker and not self.worker.gpus),
-    )
 
 
 class WorkerPool:
@@ -237,7 +224,7 @@ class Allocator:
   def __init__(self, controller, node):
     self.controller, self.requesting_node = controller, node
     self.state = controller.state(active=True)
-    self.release, self.stage = {}, set()
+    self.release, self.stage, self.planned = {}, set(), set()
     workers = [w for w in self.state.procs.values() if w.node in self.state.nodes]
     controller.start_demand(self.state.runs.values())
 
@@ -248,31 +235,30 @@ class Allocator:
     self.occupants = {(w.node, g): w for w in workers for g in w.gpus}
     self.gang_devices = {(w.node, g) for w in workers if w.spec.gpus > 1 for g in w.observed.bound}
     for job in self.state.runs.values():
-      if job.spec.role == Role.SAMPLER:
+      if job.spec.sampler:
         samplers[job.spec].append(job)
     self.pools = defaultdict(WorkerPool, {spec: WorkerPool(runs) for spec, runs in samplers.items()})
     for w in sorted(workers, key=lambda w: (w.node, w.id)):
       self.pools[w.spec].workers.append(w)
       w.protected = self.lease(w)
-    trainers = [run for run in self.state.runs.values() if run.spec.role == Role.TRAINER and run.depth]
-    peers = Counter(run.account for run in trainers)
-    for run in trainers:
-      run.share = self.budget.rates.get(run.account, 0) / peers[run.account]
+    widest = max(self.state.nodes.values(), default=0)
+    active = [r for r in self.state.runs.values() if r.depth]
+    self.pending = {r.id: r for r in active if r.heads and r.spec.gpus <= widest}
+    peers = Counter(r.account for r in active if not r.spec.sampler)
     self.load, self.floor = Counter(), defaultdict(lambda: float("inf"))
-    for run in self.state.runs.values():
-      if run.depth and (worker := run.worker):
+    for run in active:
+      if worker := run.worker:
+        if not run.spec.sampler:
+          run.share = self.budget.rates.get(run.account, 0) / peers[run.account]
         self.load[worker.node] += run.share
         self.floor[worker.node] = min(self.floor[worker.node], self.measured_credit.get(run.account, 0))
 
   def lease(self, w):
     v = w.observed
-    if w.claims or v.busy or w.spec.exclusive:
+    if w.claims or v.busy or w.spec.exclusive or not v.current:
       return bool(w.gpus)
-    if not v.current:
-      return False
     loaded = (self.state.runs[r] for r in v.loaded if r in self.state.runs)
-    pool = self.pools[w.spec]
-    ready = pool.ready if pool.samplers else {run.id: run.heads[0].op for run in loaded if run.heads}
+    ready = self.pools[w.spec].ready if w.spec.sampler else {r.id: r.heads[0].op for r in loaded if r.heads}
     grace = CYCLE_GRACE - v.idle_s if v.idle_s is not None and v.loaded else 0
     if grace > 0:
       self.wake_delays.append(grace)
@@ -281,8 +267,7 @@ class Allocator:
       if v.resident_s is not None and quantum > v.resident_s:
         self.wake_delays.append(quantum - v.resident_s)
         return True
-      if any(rc.open_grad and (not ready or ready.get(r) == Op.OPTIM_STEP) for r, rc in v.loaded.items()):
-        return True
+      return any(rc.open_grad and (not ready or ready.get(r) == Op.OPTIM_STEP) for r, rc in v.loaded.items())
     return False
 
   def open_slot(self, node, run):
@@ -291,18 +276,13 @@ class Allocator:
   def workers_for(self, run):
     spec, pool = run.spec, self.pools[run.spec]
     workers = [w for w in pool.workers if spec.shareable or w is run.worker or run.id in w.observed.loaded]
-    can_start = (
-      spec.role == Role.TRAINER
-      or len(pool.workers) < pool.replicas
-      or not spec.exclusive
-      and not any(run.staged_head(self.cache[w.node]) for w in pool.workers)
-    )
-    return workers, can_start
+    full = spec.sampler and len(pool.workers) >= pool.replicas
+    return workers, not full or (spec.elastic and not any(run.staged_head(self.cache[w.node]) for w in workers))
 
   def placements(self, run):
     spec, home = run.spec, run.worker
     owner = home if run.row.owner else None
-    parent = self.state.runs.get(run.row.model.train_run) if run.row.sample else None
+    parent = self.state.runs.get(run.row.model.train_run) if run.spec.sampler else None
     workers, can_open = self.workers_for(run)
 
     def occupants(node, block):
@@ -321,7 +301,7 @@ class Allocator:
           continue
       needs_weights = run.staged_head(self.cache[node]) is None
       away_from_parent = bool(parent and parent.worker and node != parent.worker.node)
-      small_host = spec.role == Role.TRAINER and not spec.lora and not home and capacity < 2 * spec.gpus
+      small_host = not spec.sampler and not spec.lora and not home and capacity < 2 * spec.gpus
       for block in types.blocks(capacity, spec.gpus):
         if any((node, gpu) in self.reserved_gpus for gpu in block):
           continue
@@ -344,109 +324,115 @@ class Allocator:
           if node == source.node and overlap and not rebind:
             continue
         waiting = any(w.protected for w in blockers) or (worker is not None and not worker.can_accept())
-        placement = Placement(node, block, worker, source, blockers, waiting, needs_weights)
+        # Prefer a prepared block, then the least physical work, then locality.
+        setup = source is not None, bool(blockers), worker is None, bool(worker and not worker.gpus)
         breaks_gang = spec.exclusive and any((node, gpu) in self.gang_devices for gpu in block)
-        preference = placement.preparation(), away_from_parent, small_host, breaks_gang, node, block
-        yield preference, placement
+        rank = needs_weights, waiting, setup, away_from_parent, small_host, breaks_gang, node, block
+        yield rank, Turn(node, block, worker, source, blockers, waiting, needs_weights)
 
-  def claim_turn(self, run, placement):
-    node, block = placement.node, placement.block
-    worker = placement.worker or self.open_slot(node, run)
-    if placement.worker is None and worker.id in self.state.procs:
-      return  # The previous process must retire before this name can receive a new block.
-    spec = worker.spec
+  def grant(self, run, turn, charged):
+    """Project the same batch on every node. Only the polling node can acquire its commands."""
+    node, state, spec = turn.node, self.state, run.spec
+    local = node == self.requesting_node
+    worker = turn.worker or self.open_slot(node, run)
+    if not turn.worker and worker.id in state.procs:
+      return  # A named worker must retire before it can be rebound.
     requests = run.heads
-    if spec.role == Role.SAMPLER:
+    if spec.sampler:
+      queued = partial(self.controller.queue.queued, planned=self.planned)
       heads = (head for job in self.pools[spec].samplers if (head := job.staged_head(self.cache[node])))
-      requests = admit_samples(
-        heads,
-        self.controller.queue.queued,
-        self.state.account,
-        self.budget,
-        self.state.run_service,
-        spec,
-        worker.claims,
-        QUANTUM_MS * spec.gpus,
-      )
-    owner = worker.id, node, self.controller.nodes[node].boot_id
-    batch = [claim for req in requests if (claim := self.controller.reserve(req, owner, block))]
-    if not batch:
+      cost = QUANTUM_MS * spec.gpus
+      budget = self.budget.after(charged, {})
+      requests = admit_samples(heads, queued, state.account, budget, state.run_service, spec, worker.claims, cost)
+    if local:
+      owner = worker.id, node, self.controller.nodes[node].boot_id
+      requests = [c for req in requests if (c := self.controller.reserve(req, owner, turn.block))]
+    if not requests:
       return
-    # A wave can consume several other runs' turns, or just part of a version stream.
-    if spec.role == Role.SAMPLER:
-      for rid in {c.run for c in batch}:
-        job = self.state.runs[rid]
-        job.heads = list(job.row.heads())
-    if not worker.observed.spec and not worker.claims:
-      self.controller.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
-    if spec.role == Role.TRAINER and run.worker is not worker:
-      self.controller.record_event(Ev.ASSIGNED, {"run": run.id, "proc": worker.id})
-    worker.claims.extend(batch)
-    if placement.worker is None:
-      self.state.procs[worker.id] = worker
+    if not turn.worker:
       self.pools[spec].workers.append(worker)
+    if not local and not worker.gpus:
+      worker.observed = replace(worker.observed, current=turn.block)
+    # Replace the old reservation when topping up an engine. Charge each account for its slots.
+    charged.subtract(worker.reservation(state.account))
+    charged.update(worker.reservation(state.account, requests))
+    if spec.sampler:
+      if not local:
+        self.planned.update(c.id for c in requests)
+      for rid in {run.id} | {c.run for c in requests}:
+        job = state.runs[rid]
+        job.heads = list(job.row.heads(self.planned))
+        if job.heads:
+          self.pending[rid] = job
+        else:
+          self.pending.pop(rid, None)
+    if local:
+      if not worker.observed.spec and not worker.claims:
+        self.controller.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
+      if not spec.sampler and run.worker is not worker:
+        self.controller.record_event(Ev.ASSIGNED, {"run": run.id, "proc": worker.id})
+      worker.claims.extend(requests)
+      state.procs[worker.id] = worker
 
   def turns(self, charged):
-    """Each account's requests stay in run order. Only the account just served needs a new priority."""
-    widest = max(self.state.nodes.values(), default=0)
-    heads = [job.heads[0] for job in self.state.runs.values() if job.heads and job.spec.gpus <= widest]
+    """Reprice one account per turn, rebuilding the order only when a batch changes several queues."""
     exclusive, shared = defaultdict(deque), defaultdict(deque)
-    for position, head in enumerate(rank_runs(heads, self.state.run_service)):
-      run = self.state.runs[head.run]
-      accounts = exclusive if run.spec.exclusive else shared
-      accounts[run.account].append((position, run))
+    heads = (job.heads[0] for job in self.pending.values())
+    for i, head in enumerate(rank_runs(heads, self.state.run_service)):
+      run = self.pending[head.run]
+      group = exclusive if run.spec.exclusive else shared
+      group[run.account].append((i, run.id))
+    for group in (exclusive, shared):
+      for account in account_turns(group, self.budget, charged):
+        _, rid = group[account].popleft()
+        yield self.pending.pop(rid)
 
-    for accounts in (exclusive, shared):
-      for account in account_turns(accounts, self.budget, charged):
-        _, run = accounts[account].popleft()
-        if run.heads:
-          yield run
+  def prepare(self, run, turn):
+    """Reserve a feasible block and issue just its next physical operation."""
+    local = turn.node == self.requesting_node
+    if local and run.spec.sampler:
+      self.stage.add(run.spec)
+    if turn.needs_weights:
+      return False
+    cards = {(turn.node, gpu) for gpu in turn.block}
+    if turn.waiting:
+      # A resident in its grace period may still use its own cards.
+      self.reserved_gpus.update(c for c in cards if not ((w := self.occupants.get(c)) and w.protected and not w.claims))
+      return False
+    self.reserved_gpus.update(cards)
+    if source := turn.source:
+      if source.node == self.requesting_node:
+        rebind = local and source.observed.bound and source.observed.bound != turn.block
+        self.release[source.id] = Release.STOP if rebind else types.DetachRun(run.id)
+      return False
+    if local:
+      for other in sorted(turn.blockers, key=lambda w: w.id):
+        self.release.setdefault(other.id, Release.PARK)
+    return not turn.blockers
 
   def allocate(self):
     charged, capacity = Counter(), sum(self.state.nodes.values())
-    for run in self.turns(charged):
-      if len(self.reserved_gpus) == capacity:
-        break
+    order = self.turns(charged)
+    while len(self.reserved_gpus) < capacity and (run := next(order, None)):
       _, turn = min(self.placements(run), key=itemgetter(0), default=(None, None))
-      if turn is None:
-        continue
-      spec = run.spec
-      if turn.node == self.requesting_node and spec.role == Role.SAMPLER:
-        self.stage.add(spec)
-      if turn.needs_weights:
-        continue
-
-      cards = {(turn.node, gpu) for gpu in turn.block}
-      if turn.waiting:
-        cards = {card for card in cards if not ((w := self.occupants.get(card)) and w.protected and not w.claims)}
-      self.reserved_gpus.update(cards)
-      charged[run.account] += QUANTUM_MS * len(turn.block)
-      if turn.waiting:
-        continue
-      if source := turn.source:
-        if source.node == self.requesting_node:
-          rebind = source.node == turn.node and source.observed.bound and source.observed.bound != turn.block
-          self.release[source.id] = Release.STOP if rebind else types.DetachRun(run.id)
-      elif turn.node == self.requesting_node:
-        if turn.blockers:
-          for other in sorted(turn.blockers, key=lambda w: w.id):
-            self.release.setdefault(other.id, Release.PARK)
-        else:
-          self.claim_turn(run, turn)
+      if turn and self.prepare(run, turn):
+        self.grant(run, turn, charged)
+        if run.spec.sampler:
+          order = self.turns(charged)  # A wave can empty other queues, or leave another wave in this one.
+      elif turn and not turn.needs_weights:
+        charged[run.account] += QUANTUM_MS * len(turn.block)
 
   def plan(self):
     self.allocate()
     grants = []
-    queue = self.controller.queue
+    queue, runs = self.controller.queue, self.state.runs
     for w in self.state.procs.values():
       if w.node != self.requesting_node:
         continue
-      if w.claims:
-        owed = [c for c in w.claims if c.id not in w.observed.holding]
-        if owed:
-          work = tuple(queue.work(c, self.state.runs[c.run].row.model) for c in owed)
-          grants.append(types.Grant(w.id, w.spec, w.gpus, work))
-      elif invalid := w.observed.loaded.keys() - self.state.runs.keys():
+      owed = (c for c in w.claims if c.id not in w.observed.holding)
+      if work := tuple(queue.work(c, runs[c.run].row.model) for c in owed):
+        grants.append(types.Grant(w.id, w.spec, w.gpus, work))
+      elif not w.claims and (invalid := w.observed.loaded.keys() - runs.keys()):
         self.release[w.id] = types.DetachRun(min(invalid))
     for pool in self.pools.values():
       for w in pool.workers[pool.replicas :]:

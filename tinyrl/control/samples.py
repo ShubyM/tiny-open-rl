@@ -1,13 +1,13 @@
 """Sampling result cache and per-client cursors for the Tinker batch retrieval API."""
 
-from __future__ import annotations
-
 import time
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
 
+from tinyrl.control.db import COUNTERS
 from tinyrl.helpers import getenv
 from tinyrl.types import Reply, Run
 
@@ -24,7 +24,7 @@ class QueueFullError(RuntimeError):
   """Raised when in-memory sampling queues hit SAMPLE_QUEUE_BYTES (maps to HTTP 429)."""
 
 
-def flight_status(total: int, active: list[tuple[str, str, float]], now: float) -> dict:
+def flight_status(total: int, active: Iterable[tuple[str, str, float]], now: float) -> dict:
   fly = [{"request_id": k, "trainer": w, "deliveries": 1, "seconds": max(0.0, now - t)} for k, w, t in active]
   return {"live": True, "queued": total - len(fly), "in_flight": fly}
 
@@ -40,9 +40,7 @@ class SamplingSession:
   seen: dict = field(default_factory=dict)
   receipts: dict = field(default_factory=lambda: defaultdict(list))
   streams: dict = field(default_factory=lambda: defaultdict(dict))
-  counters: dict = field(
-    default_factory=lambda: dict.fromkeys(("steps", "failed", "cmds", "tokens", "busy_ms", "wait_ms"), 0)
-  )
+  counters: Counter = field(default_factory=lambda: Counter(dict.fromkeys(COUNTERS, 0)))
   sample = True
   owner = snapshot = None
 
@@ -54,9 +52,12 @@ class SamplingSession:
   def depth(self):
     return len(self.calls)
 
-  def heads(self):
-    for stream in self.streams.values():
-      if head := next((c for c in stream.values() if not c.owner), None):
+  def queued(self, version, planned=()):
+    return (c for k, c in self.streams[version].items() if not c.owner and k not in planned)
+
+  def heads(self, planned=()):
+    for version in self.streams:
+      if head := next(self.queued(version, planned), None):
         yield head
 
   def completions(self, clone, after):

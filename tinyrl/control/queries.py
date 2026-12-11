@@ -26,14 +26,14 @@ def stored_metadata(user, tags):
 def checkpoint_doc(row, now):
   return {
     "tinker_path": row.uri,
-    "checkpoint_id": row.uri[len(row.run_id) + len("tinker:///") :],
+    "checkpoint_id": row.uri.removeprefix(f"tinker://{row.run_id}/"),
     "checkpoint_type": row.kind,
     "size_bytes": row.size,
     "time": iso(row.time or now),
     "expires_at": iso(row.expires_at),
     "public": bool(row.public),
     "base_model": row.base_model,
-    "user_metadata": msgspec.json.decode(row.meta).get("user_metadata"),
+    "user_metadata": row.metadata.get("user_metadata"),
   }
 
 
@@ -95,7 +95,7 @@ def read_snapshot(db):
 @contextmanager
 def page(db, fields, source, order, params, limit, offset):
   with read_snapshot(db):
-    n = db.execute("SELECT count(*) " + source, params).fetchone()[0]
+    n = db.scalar("SELECT count(*) " + source, params)
     lo, hi, _ = slice(offset, offset + max(0, limit)).indices(n)
     rows = db.execute(
       f"SELECT {fields} {source} ORDER BY {order} LIMIT :n OFFSET :skip", params | {"n": max(0, hi - lo), "skip": lo}
@@ -178,10 +178,8 @@ def search_page(db, sql, params, filters, request, cursor_key):
     return rows, None
   rows.pop()
   last = rows[-1]
-  return rows, {
-    "last_created_at": datetime.datetime.fromtimestamp(last.page_time, datetime.UTC).isoformat(),
-    cursor_key: last.page_id,
-  }
+  created = datetime.datetime.fromtimestamp(last.page_time, datetime.UTC).isoformat()
+  return rows, {"last_created_at": created, cursor_key: last.page_id}
 
 
 def search_sessions(db, request):

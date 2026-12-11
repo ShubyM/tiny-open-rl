@@ -84,9 +84,9 @@ def read_checkpoint(paths: list[Path]) -> tuple[dict[str, torch.Tensor], dict]:
 
 def file_manifest(folder: Path) -> bytes:
   """The outbox and the completed sidecar contain the same list. Older caches have only a directory."""
-  for marker in (folder.with_suffix(".upload"), folder.with_suffix(".manifest")):
+  for suffix in (".upload", ".manifest"):
     with contextlib.suppress(FileNotFoundError):
-      if data := marker.read_bytes():
+      if data := folder.with_suffix(suffix).read_bytes():
         return data
   return json.dumps(sorted(os.listdir(folder))).encode()
 
@@ -164,8 +164,9 @@ class Store:
         if not shape:
           raise ValueError(f"packed dtype {disk_type} requires a final dimension")
         shape[-1] *= packing
-      head[name] = {"dtype": disk_type, "shape": shape, "data_offsets": [at, at + nbytes(value, dtype)]}
-      at += nbytes(value, dtype)
+      end = at + nbytes(value, dtype)
+      head[name] = {"dtype": disk_type, "shape": shape, "data_offsets": [at, end]}
+      at = end
     h = json.dumps(head).encode()
     h += b" " * (-len(h) % 8)
     from torch.distributed.tensor import DTensor
@@ -230,7 +231,7 @@ class Store:
         raise FileExistsError(f"version {version} already exists")
       yield folder, f"{version}@{self.peer}" if self.remote and self.peer else version
       if self.remote:
-        (self.objects / f"{version}.upload").write_bytes(json.dumps(sorted(os.listdir(folder))).encode())
+        dest.with_suffix(".upload").write_bytes(json.dumps(sorted(os.listdir(folder))).encode())
 
   def publish_draft(self, version: str, source: Path, names) -> None:
     """Draft writes replace files atomically. An immutable snapshot can share their inodes and retry its upload."""
@@ -294,9 +295,9 @@ class Store:
   def upload_version(self, version: str) -> None:
     if not self.remote:
       return
-    with directory_lock(self.objects / version):
-      job = Path(self.cache, f"{version}.upload")
-      folder = Path(self.cache, version)
+    folder = self.objects / version
+    with directory_lock(folder):
+      job = folder.with_suffix(".upload")
       if not job.exists() or not folder.is_dir():
         return
       dest = f"{self.base}/objects/{version}"
@@ -309,7 +310,7 @@ class Store:
     """An independent, retryable upload per immutable version. Publish its manifest after its files."""
     if not self.remote:
       return
-    for job in list(Path(self.cache).glob("*.upload")):
+    for job in list(self.objects.glob("*.upload")):
       version = job.stem
       try:
         self.upload_version(version)
@@ -410,15 +411,15 @@ class Store:
     now = time.monotonic()
     self.unreferenced = {v: self.unreferenced.get(v, now) for v in unused}
     for version in [v for v, since in self.unreferenced.items() if now - since >= grace]:
-      with contextlib.suppress(Timeout), directory_lock(self.objects / version).acquire(timeout=0):
+      folder = self.objects / version
+      with contextlib.suppress(Timeout), directory_lock(folder).acquire(timeout=0):
         if self.remote:
           with contextlib.suppress(FileNotFoundError):
             self.fs.rm(f"{self.base}/objects/{version}", recursive=True)
-          (self.objects / f"{version}.upload").unlink(missing_ok=True)
+          for suffix in (".upload", ".manifest"):
+            folder.with_suffix(suffix).unlink(missing_ok=True)
         for suffix in ("", ".writing", ".building"):
-          shutil.rmtree(self.objects / (version + suffix), ignore_errors=True)
-        if self.remote:
-          (self.objects / f"{version}.manifest").unlink(missing_ok=True)
+          shutil.rmtree(folder.with_suffix(suffix), ignore_errors=True)
     self.trim_cache()
 
   def trim_cache(self) -> None:

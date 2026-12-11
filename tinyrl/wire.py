@@ -22,11 +22,8 @@ PROTO = "application/x-protobuf"
 JSON = "application/json"
 MASK_LOGPROB = -99999.0  # the SDK's logprob for a top-k slot that wasn't scored
 
-NUMPY_DTYPES = {
-  pb.DTYPE_FLOAT32: np.float32,
-  pb.DTYPE_INT64: np.int64,
-  pb.DTYPE_INT32: np.int32,
-}
+NUMPY_DTYPES = {pb.DTYPE_FLOAT32: np.float32, pb.DTYPE_INT64: np.int64, pb.DTYPE_INT32: np.int32}
+PROTO_DTYPES = {np.dtype(dtype): tag for tag, dtype in NUMPY_DTYPES.items()}
 
 
 SampledSpan = pb.SampledProvenanceSpan
@@ -42,12 +39,13 @@ class Datum:
   sampled_heads: tuple[tuple[int, np.ndarray, np.ndarray], ...] = ()  # start, token IDs and logprobs from the sampler
 
 
+def array_bytes(values, dtype):
+  return np.asarray(values, dtype).tobytes()
+
+
 def pack_stability(ids: np.ndarray, lps: np.ndarray) -> bytes:
-  return (
-    struct.pack("<II", *ids.shape)
-    + ids.astype(np.int32, copy=False).tobytes()
-    + lps.astype(np.float32, copy=False).tobytes()
-  )
+  shape = struct.pack("<II", *ids.shape)
+  return shape + array_bytes(ids, np.int32) + array_bytes(lps, np.float32)
 
 
 def unpack_stability(raw: bytes | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -62,12 +60,8 @@ def parse_spans(spans) -> tuple[Span, ...]:
 
 
 def referenced_sequences(req: pb.ForwardBackwardRequest) -> set[str]:
-  return {
-    s.sampled_tokens.sequence_id
-    for d in req.data
-    for s in d.loss_fn_input_spans
-    if s.WhichOneof("span") == "sampled_tokens"
-  }
+  spans = (s for d in req.data for s in parse_spans(d.loss_fn_input_spans))
+  return {s.sequence_id for s in spans if isinstance(s, SampledSpan)}
 
 
 # ***** requests *****
@@ -88,16 +82,9 @@ def cost(req: pb.ForwardBackwardRequest) -> int:
 def datums(req: pb.ForwardBackwardRequest) -> list[Datum]:
   out = []
   for d in req.data:
-    chunks = [chunk_tokens(chunk) for chunk in d.model_input]
+    tokens = np.frombuffer(b"".join(map(chunk_tokens, d.model_input)), np.int32)
     inputs = {name: loss_input(tensor) for name, tensor in d.loss_fn_inputs.items()}
-    out.append(
-      Datum(
-        np.frombuffer(b"".join(chunks), np.int32),
-        inputs,
-        parse_spans(d.model_input_spans),
-        parse_spans(d.loss_fn_input_spans),
-      )
-    )
+    out.append(Datum(tokens, inputs, parse_spans(d.model_input_spans), parse_spans(d.loss_fn_input_spans)))
   return out
 
 
@@ -142,7 +129,7 @@ def output(logprobs: list[np.ndarray], metrics: dict[str, float]) -> bytes:
     field = out.loss_fn_outputs.add(num_datums=len(chunk)).fields["logprobs"]
     field.dtype = pb.DTYPE_FLOAT32
     field.trailing_shape.extend(trailing)
-    field.data = np.concatenate([x.reshape(-1) for x in chunk], dtype=np.float32).tobytes()
+    field.data = np.concatenate(chunk, axis=None, dtype=np.float32).tobytes()
     field.offsets = np.cumsum([0] + [4 * x.size for x in chunk], dtype=np.int64).tobytes()
   return out.SerializeToString()
 
@@ -206,8 +193,8 @@ class TargetTokens(msgspec.Struct):
       return tensor(values.reshape(self.shape))
     csr = pb.SparseCsr(
       values=values.tobytes(),
-      crow_indices=np.asarray(self.sparse_crow_indices, np.int64).tobytes(),
-      col_indices=np.asarray(self.sparse_col_indices, np.int64).tobytes(),
+      crow_indices=array_bytes(self.sparse_crow_indices, np.int64),
+      col_indices=array_bytes(self.sparse_col_indices, np.int64),
     )
     return pb.Tensor(dtype=pb.DTYPE_FLOAT32, shape=self.shape, sparse_csr=csr)
 
@@ -230,11 +217,8 @@ def encode_prompt_alt(
 def pack_topk(dst, topk: tuple[np.ndarray, np.ndarray]) -> None:
   ids, lps = topk
   dst.length, dst.k = ids.shape
-  dst.token_ids = np.asarray(ids, np.int32).tobytes()
-  dst.logprobs = np.asarray(lps, np.float32).tobytes()
-
-
-PROTO_DTYPES = {np.dtype(dtype): tag for tag, dtype in NUMPY_DTYPES.items()}
+  dst.token_ids = array_bytes(ids, np.int32)
+  dst.logprobs = array_bytes(lps, np.float32)
 
 
 def tensor(array):
@@ -280,17 +264,15 @@ def sample_options(body: dict) -> SampleJob:
   if any(chunk.get("type", "encoded_text") != "encoded_text" for chunk in chunks):
     raise ValueError("only encoded_text prompt chunks are supported")
   prompt = [int(token) for chunk in chunks for token in chunk.get("tokens", ())]
-  params = (body.get("sampling_params") or {}).copy()
-  if not params.get("max_tokens"):
-    params.pop("max_tokens", None)
+  params = body.get("sampling_params") or {}
   options = {k: v for k, v in body.items() if k not in SamplingParams.__struct_fields__}
-  options.update({k: v for k, v in params.items() if k in SamplingParams.__struct_fields__})
-  options.update(
-    prompt=prompt,
-    topk_prompt=body.get("topk_prompt_logprobs", 0),
-    topk_sample=body.get("topk_sample_logprobs", 0),
-    prompt_alt_tokens_k=body.get("prompt_alt_tokens_k") or 0,
-  )
+  options.update((key, params[key]) for key in SamplingParams.__struct_fields__ if key in params)
+  if not options.get("max_tokens"):
+    options.pop("max_tokens", None)
+  options["prompt"] = prompt
+  options["prompt_alt_tokens_k"] = body.get("prompt_alt_tokens_k") or 0
+  for key in ("topk_prompt", "topk_sample"):
+    options[key] = body.get(key + "_logprobs", 0)
   return msgspec.convert(options, type=SampleJob, strict=False)
 
 
@@ -302,7 +284,7 @@ def sample_output(job: SampleJob | dict, out: Out, stability: list[bytes] | None
   recorded = max((len(row) for seq in out.seqs for row in seq.top if row), default=1) if stability is not None else 0
   for s in out.seqs:
     seq = response.sequences.add(stop_reason=pb.STOP_REASON_STOP if s.stop else pb.STOP_REASON_LENGTH)
-    seq.tokens, seq.logprobs = np.asarray(s.tokens, np.int32).tobytes(), np.asarray(s.logprobs, np.float32).tobytes()
+    seq.tokens, seq.logprobs = array_bytes(s.tokens, np.int32), array_bytes(s.logprobs, np.float32)
     if width := max(k, recorded):
       ids, lps = topk(s.top, width)
       if k:
