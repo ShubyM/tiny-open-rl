@@ -1,14 +1,11 @@
 """Session and checkpoint routes, including external weight uploads and downloads."""
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import json
 import time
 import uuid
 from pathlib import Path
-from typing import Any
 from urllib.parse import quote
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -19,6 +16,12 @@ from tinyrl.control import queries
 
 URL_TTL = 3600
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
+
+
+def required(value, detail):
+  if value is None or value is False:
+    raise HTTPException(404, detail)
+  return value
 
 
 def check_ttl(seconds: int | None):
@@ -34,9 +37,7 @@ def links(request, verb, uid, files, expires):
 
 class WeightTransfers:
   def __init__(self, store, db):
-    self.store = store
-    self.db = db
-    self.finishers = set()
+    self.store, self.db, self.finishers = store, db, set()
 
   def get_store(self):
     if self.store is None:
@@ -58,16 +59,13 @@ class WeightTransfers:
   async def upload(self, token):
     folder = self.db.drafts / token
     query = "SELECT token,version,files->>'request' AS request,files->>'receipt' AS receipt FROM transfers WHERE token=? AND json_type(files)='object'"
-    row = self.db.one(query + " AND expires>?", (token, time.time()))
-    if not row:
-      raise HTTPException(404, "expired or unknown transfer")
+    missing = "expired or unknown transfer"
+    row = required(self.db.one(query + " AND expires>?", (token, time.time())), missing)
     if row.receipt:
       yield folder, row
     else:
       async with AsyncFileLock(folder / "lock"):
-        if not (row := self.db.one(query, (token,))):
-          raise HTTPException(404, "expired or unknown transfer")
-        yield folder, row
+        yield folder, required(self.db.one(query, (token,)), missing)
 
   async def write(self, token, name, stream):
     if name not in ADAPTER_FILES:
@@ -104,21 +102,17 @@ def install_resources(api: FastAPI, controller, *, store=None):
   transfers = WeightTransfers(store, db)
 
   @api.post("/api/v1/create_session")
-  async def create_session(req: dict[str, Any] | None = Body(None)):
+  async def create_session(req: dict | None = None):
     body, sid = req or {}, f"sess-{uuid.uuid4().hex[:12]}"
     tags = dict(tag.partition("=")[::2] for tag in body.get("tags") or ())
     user = body.get("user_metadata") or {}
-    db.heartbeat_session(
-      sid,
-      tags | user,
-      user_metadata=user,
-      project_id=body.get("project_id") or "default",
-      display_name=body.get("display_name"),
-    )
+    project = body.get("project_id") or "default"
+    name = body.get("display_name")
+    db.heartbeat_session(sid, tags | user, user_metadata=user, project_id=project, display_name=name)
     return {"type": "create_session", "session_id": sid}
 
   @api.post("/api/v1/sessions/{session_id}/finish")
-  async def finish_session(session_id: str, req: dict[str, Any] | None = Body(None)):
+  async def finish_session(session_id: str, req: dict | None = None):
     reason = (req or {}).get("reason")
     db.finish_session(session_id, reason.get("type") if isinstance(reason, dict) else reason)
     controller.notify()
@@ -130,35 +124,25 @@ def install_resources(api: FastAPI, controller, *, store=None):
 
   @api.get("/api/v1/sessions/{session_id}")
   async def session(session_id: str, access_scope: str = "owned"):
-    if (s := controller.get_session(session_id)) is None:
-      raise HTTPException(404, f"no session {session_id}")
+    s = required(controller.get_session(session_id), f"no session {session_id}")
     return s | {"user_metadata": queries.user_metadata(s["user_metadata"], s["metadata"])}
 
   @api.put("/api/v1/sessions/{session_id}/project")
   async def project(session_id: str, project_id: str = Body(embed=True)):
     if not project_id:
       raise ValueError("project_id is required")
-    if not db.assign_project(session_id, project_id):
-      raise HTTPException(404, f"no session {session_id}")
+    required(db.assign_project(session_id, project_id), f"no session {session_id}")
 
   @api.get("/api/v1/sessions/{session_id}/trace_export/download")
   async def download_session_trace(session_id: str):
     runs = set((await session(session_id))["runs"])
-    return {
-      "traceEvents": [
-        {
-          "name": e.kind,
-          "cat": "tinyrl",
-          "ph": "i",
-          "ts": int(e.t * 1e6),
-          "pid": session_id,
-          "tid": e.body.get("run", "session"),
-          "args": e.body,
-        }
-        for e in controller.events
-        if e.body.get("run") in runs or e.body.get("session") == session_id
-      ]
-    }
+    instant = dict(cat="tinyrl", ph="i", pid=session_id)
+    events = [
+      dict(instant, name=e.kind, ts=int(e.t * 1e6), tid=e.body.get("run", "session"), args=e.body)
+      for e in controller.events
+      if e.body.get("run") in runs or e.body.get("session") == session_id
+    ]
+    return {"traceEvents": events}
 
   @api.get("/api/v1/sessions/{session_id}/trace_export")
   async def export_trace(session_id: str, request: Request):
@@ -172,9 +156,7 @@ def install_resources(api: FastAPI, controller, *, store=None):
   @api.get("/api/v1/training_runs/{run}")
   async def training_run(run: str, access_scope: str = "owned"):
     rows = queries.training_runs(db, run_id=run)["training_runs"]
-    if not rows:
-      raise HTTPException(404, f"no training run {run}")
-    return rows[0]
+    return required(rows[0] if rows else None, f"no training run {run}")
 
   @api.get("/api/v1/training_runs/{run}/checkpoints")
   async def list_checkpoints(run: str):
@@ -185,40 +167,38 @@ def install_resources(api: FastAPI, controller, *, store=None):
     return queries.checkpoints(db, limit=limit, offset=offset)
 
   @api.post("/api/v1/checkpoints/search", name="search")
-  async def search_checkpoints(req: dict[str, Any] = Body({})):
+  async def search_checkpoints(req: dict = Body({})):
     return queries.search_checkpoints(db, req)
 
   @api.post("/api/v1/sessions/search", name="search")
-  async def search_sessions(req: dict[str, Any] = Body({})):
+  async def search_sessions(req: dict = Body({})):
     return queries.search_sessions(db, req)
 
   @api.post("/api/v1/copy_weights")
-  async def copy_weights(req: dict[str, Any] = Body()):
+  async def copy_weights(req: dict):
     return {"tinker_path": db.copy_weights(req, check_ttl(req.get("ttl_seconds")))}
 
-  @api.post("/api/v1/training_runs/{run}/checkpoints/{cid:path}/publish")
-  @api.delete("/api/v1/training_runs/{run}/checkpoints/{cid:path}/publish")
+  checkpoint_path = "/api/v1/training_runs/{run}/checkpoints/{cid:path}"
+
+  @api.post(checkpoint_path + "/publish")
+  @api.delete(checkpoint_path + "/publish")
   async def publish_checkpoint(run: str, cid: str, request: Request):
-    if not db.publish_checkpoint(f"tinker://{run}/{cid}", request.method == "POST"):
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+    required(db.publish_checkpoint(f"tinker://{run}/{cid}", request.method == "POST"), f"no checkpoint {cid} in {run}")
 
-  @api.put("/api/v1/training_runs/{run}/checkpoints/{cid:path}/ttl")
+  @api.put(checkpoint_path + "/ttl")
   async def checkpoint_ttl(run: str, cid: str, ttl_seconds: int | None = Body(None, embed=True)):
-    if not db.set_checkpoint_ttl(f"tinker://{run}/{cid}", check_ttl(ttl_seconds)):
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+    required(db.set_checkpoint_ttl(f"tinker://{run}/{cid}", check_ttl(ttl_seconds)), f"no checkpoint {cid} in {run}")
 
-  @api.delete("/api/v1/training_runs/{run}/checkpoints/{cid:path}")
+  @api.delete(checkpoint_path)
   async def delete_checkpoint(run: str, cid: str):
-    if not db.delete_checkpoint(f"tinker://{run}/{cid}"):
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+    required(db.delete_checkpoint(f"tinker://{run}/{cid}"), f"no checkpoint {cid} in {run}")
 
-  @api.get("/api/v1/training_runs/{run}/checkpoints/{cid:path}/external_weights_urls")
+  @api.get(checkpoint_path + "/external_weights_urls")
   async def download_start(run: str, cid: str, request: Request):
     if not cid.startswith("external_weights/"):
       raise ValueError("get_external_weights_urls only accepts external_weights checkpoints")
     uri = f"tinker://{run}/{cid}"
-    if (checkpoint := db.get_checkpoint(uri)) is None:
-      raise HTTPException(404, f"no checkpoint {cid} in {run}")
+    checkpoint = required(db.get_checkpoint(uri), f"no checkpoint {cid} in {run}")
     files = await asyncio.to_thread(transfers.get_store().filenames, checkpoint.version)
     uid, expires = uuid.uuid4().hex, time.time() + URL_TTL
     with db:
@@ -233,8 +213,7 @@ def install_resources(api: FastAPI, controller, *, store=None):
       "SELECT version FROM transfers WHERE token=? AND expires>? AND json_type(files)='array' AND ? IN (SELECT value FROM json_each(files))",
       (token, time.time(), filename),
     )
-    if not grant:
-      raise HTTPException(404, "expired or unknown download")
+    required(grant, "expired or unknown download")
     folder, _ = await asyncio.to_thread(transfers.get_store().local_folder, grant.version)
     target = (Path(folder) / filename).resolve()
     if Path(folder).resolve() not in target.parents or not target.is_file():
@@ -242,11 +221,14 @@ def install_resources(api: FastAPI, controller, *, store=None):
     return FileResponse(target, media_type="application/octet-stream")
 
   @api.post("/api/v1/external_weights_upload_start")
-  async def upload_start(request: Request, req: dict[str, Any] = Body()):
+  async def upload_start(request: Request, req: dict):
     if not req.get("base_model"):
       raise ValueError("base_model is required")
     uid, expires = transfers.create_upload(req)
-    return links(request, "upload", uid, ADAPTER_FILES, expires) | {"upload_id": uid}
+    result = links(request, "upload", uid, ADAPTER_FILES, expires)
+    if req.get("supports_urls_v2"):
+      result["urls_v2"] = {name: {"url": url, "headers": {}} for name, url in result["urls"].items()}
+    return result | {"upload_id": uid}
 
   @api.put("/api/v1/external_weights/upload/{upload_id}/{filename:path}")
   async def upload_file(upload_id: str, filename: str, request: Request):

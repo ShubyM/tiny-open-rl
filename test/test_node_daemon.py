@@ -317,7 +317,7 @@ class TestNodeDaemon(ControllerTest):
       request = self.controller.submit_command(
         b, Op.CREATE_MODEL, json.dumps({"base_model": base, "rank": 0, "lora": {}}).encode()
       )
-      await self.until(lambda: node.workers[pa].tasks.get(None) is not None, node)
+      await self.until(lambda: node.workers[pa].maintenance is not None, node)
       self.assertEqual(holder.resident, (0,))
       self.assertEqual(set(node.workers), {pa})  # A new worker waits for the holder to finish parking.
       before = self.controller.nodes[node.id].until

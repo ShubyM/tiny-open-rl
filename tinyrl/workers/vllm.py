@@ -8,7 +8,6 @@ import glob
 import json
 import os
 import shlex
-import subprocess
 import sys
 import tempfile
 import traceback
@@ -52,39 +51,26 @@ def score_rows(raw, *, prompt=False):
   rows = []
   for value in msgspec.json.decode(raw, type=list[msgspec.Raw] | None) or ():
     data = msgspec.json.decode(value)
-    if data:
-      rows.append(
-        {int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in data.items()}
-      )
-    else:
-      rows.append(None if prompt else {})
+    scores = {
+      int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in (data or {}).items()
+    }
+    rows.append(scores or (None if prompt else {}))
   return rows
 
 
 def parse(body: bytes, job: dict) -> Out:
   keep_top = job["topk_sample"] or job.get("record_stability_info")
   choices = sorted(msgspec.json.decode(body, type=Completions).choices, key=lambda c: c.index)
-  seqs = [
-    Seq(
-      c.token_ids,
-      msgspec.json.decode(c.logprobs["token_logprobs"]),
-      score_rows(c.logprobs["top_logprobs"]) if keep_top else [],
-      c.finish_reason == "stop",
-    )
-    for c in choices
-  ]
+  seqs = []
+  for c in choices:
+    top = score_rows(c.logprobs["top_logprobs"]) if keep_top else []
+    scores = msgspec.json.decode(c.logprobs["token_logprobs"])
+    seqs.append(Seq(c.token_ids, scores, top, c.finish_reason == "stop"))
   return Out(seqs, score_rows(choices[0].prompt_logprobs, prompt=True))
 
 
 class VLLM:
-  def __init__(
-    self,
-    url: str,
-    base: str,
-    lora: bool,
-    server: subprocess.Popen | None = None,
-    client: aiohttp.ClientSession | None = None,
-  ):
+  def __init__(self, url: str, base: str, lora: bool, server=None, client=None):
     # vLLM closes an idle connection after 5 s, so reuse one for less than that
     self.socket = url.removeprefix("unix://") if url.startswith("unix://") else None
     if client is None:
@@ -103,16 +89,16 @@ class VLLM:
     flags = ["--enable-sleep-mode", "--language-model-only"]
     if STABILITY_TOPK > 20:
       flags += ["--max-logprobs", str(STABILITY_TOPK)]
-    flags += (
-      ["--enable-lora", "--max-lora-rank", "64", "--max-loras", str(MAX_LORAS), "--max-cpu-loras", "64"] if lora else []
-    )
+    if lora:
+      flags += ["--enable-lora", "--max-lora-rank", "64", "--max-loras", str(MAX_LORAS), "--max-cpu-loras", "64"]
     visible = options.get("CUDA_VISIBLE_DEVICES", "0")
     if (tp := len(visible.split(","))) > 1:
       flags += ["--tensor-parallel-size", str(tp)]
+    kv_bytes = options.pop("TINYRL_KV_BYTES", None)
     env = {
       "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "1",  # its FlashAttention 4 kernels compile at each start unless cached
       "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": os.path.expanduser("~/.cache/flash-attention-cute"),
-      **{k: v for k, v in options.items() if k != "TINYRL_KV_BYTES"},
+      **options,
       "VLLM_SERVER_DEV_MODE": "1",
       "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
     }
@@ -120,7 +106,7 @@ class VLLM:
     defaults = {
       "--compilation-config": CUDAGRAPH_CONFIG,
       "--kernel-config": KERNEL_CONFIG,
-      "--kv-cache-memory-bytes": options.get("TINYRL_KV_BYTES"),
+      "--kv-cache-memory-bytes": kv_bytes,
     }
     supplied = {arg.split("=", 1)[0] for arg in extra}
     if any(arg.startswith("-O") for arg in extra):
@@ -128,9 +114,7 @@ class VLLM:
     for flag, value in defaults.items():
       if value and flag not in supplied:
         extra.extend((flag, value))
-    flags += extra
-
-    command = ["vllm", "serve", path, "--served-model-name", base, *flags]
+    command = ["vllm", "serve", path, "--served-model-name", base, *flags, *extra]
 
     if (cache := options.get("TINYRL_SNAPSHOTS")) and tp == 1:
       try:

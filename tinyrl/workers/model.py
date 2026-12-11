@@ -1,7 +1,5 @@
 """The model a trainer serves: the losses, token budget batching, and one base model with its LoRA adapters or full fine-tune, which park in host memory between turns."""
 
-from __future__ import annotations
-
 import contextlib
 import copy
 import logging
@@ -75,11 +73,8 @@ def batches(lengths: list[int], budget: int, workers: int = 1, target_shapes=Non
   for i in sorted(range(len(lengths)), key=lambda i: (shapes[i], lengths[i])):
     count = len(passes[-1]) + 1 if passes else 1
     n = lengths[i]
-    if (
-      not passes
-      or shapes[i] != shapes[passes[-1][-1]]
-      or (count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count))
-    ):
+    too_big = count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count)
+    if not passes or shapes[i] != shapes[passes[-1][-1]] or too_big:
       passes.append([])
       real = 0
     passes[-1].append(i)
@@ -114,13 +109,12 @@ def bind_stability(data, lengths, stability):
       if isinstance(span, wire.SampledSpan):
         if span.offset:
           raise ValueError(f"SampledProvenanceSpan in loss_fn_input_spans must have offset=0, got {span.offset}")
-        if (head := heads.get(span.sequence_id)) is None:
+        sid = span.sequence_id
+        if (head := heads.get(sid)) is None:
+          raise ValueError(f"no stability info for sequence_id {sid!r}; sample with record_stability_info=True")
+        if span.length != (length := len(head[0])):
           raise ValueError(
-            f"no stability info for sequence_id {span.sequence_id!r}; sample with record_stability_info=True"
-          )
-        if span.length != len(head[0]):
-          raise ValueError(
-            f"SampledProvenanceSpan length {span.length} does not match sequence {span.sequence_id!r} length {len(head[0])}"
+            f"SampledProvenanceSpan length {span.length} does not match sequence {sid!r} length {length}"
           )
         spans.append((pos, *head))
         sampled[pos:end] = True
@@ -156,10 +150,8 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
     rows = [d.inputs.get(name) for d in data]
     return pad(rows, lengths, dtype, device, default=default)
 
-  args = {
-    "ids": pad([d.tokens for d in data], lengths, np.int64, device),
-    "targets": column("target_tokens", dtype=np.int64),
-  }
+  ids = pad([d.tokens for d in data], lengths, np.int64, device)
+  args = {"ids": ids, "targets": column("target_tokens", dtype=np.int64)}
   if loss_fn == "custom":
     return args
   args["weights"] = column("weights", 1)
@@ -169,7 +161,7 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
     masks = [d.inputs.get("sequence_ratio_mask", d.inputs.get("weights")) for d in data]
     args["sequence_ratio_mask"] = pad(masks, lengths, np.float32, device, default=1)
   if loss_fn == "stable_reinforce":
-    args.update(stability_batch(data, lengths, args["ids"].shape, device))
+    args.update(stability_batch(data, lengths, ids.shape, device))
   return args
 
 
@@ -203,15 +195,10 @@ def target_logprobs(
   head = lm.get_output_embeddings()
   softcap = getattr(lm.config.get_text_config(), "final_logit_softcapping", None)  # gemma caps its logits
 
-  if (
-    topk_ids is None
-    and targets.ndim == 2
-    and lm.device.type == "cuda"
-    and type(head) is torch.nn.Linear
-    and LigerFusedLinearCrossEntropyLoss
-  ):
+  fused = lm.device.type == "cuda" and type(head) is torch.nn.Linear and LigerFusedLinearCrossEntropyLoss
+  if fused and topk_ids is None and targets.ndim == 2:
     w, b = head.weight.to(hidden.dtype), head.bias.to(hidden.dtype) if head.bias is not None else None
-    loss = LigerFusedLinearCrossEntropyLoss(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
+    loss = fused(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
     return -loss.view(targets.shape)
 
   def chunk_lp(h: torch.Tensor, t: torch.Tensor):
@@ -258,10 +245,9 @@ def load(name: str) -> PreTrainedModel:
   arch = (AutoConfig.from_pretrained(name).architectures or [""])[0]
   cls = getattr(transformers, arch, AutoModelForCausalLM)
   # bf16 on the gpu, where a LoRA run's frozen base model stays. A full fine-tune upcasts to fp32 in Model.create_run
-  if torch.cuda.is_available() and not dist.is_initialized():
-    lm = cls.from_pretrained(name, dtype=torch.bfloat16, device_map={"": torch.cuda.current_device()})
-  else:
-    lm = cls.from_pretrained(name, dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32)
+  cuda = torch.cuda.is_available()
+  placement = {"device_map": {"": torch.cuda.current_device()}} if cuda and not dist.is_initialized() else {}
+  lm = cls.from_pretrained(name, dtype=torch.bfloat16 if cuda else torch.float32, **placement)
   # FlashAttention 4 where transformers finds it installed, on a GPU it has kernels for, for a model that takes it: otherwise
   # this raises and the model keeps PyTorch's attention. It takes a sliding layer's window, as Gemma has, where PyTorch's
   # gets an [n, n] mask and computes every pair of a long row
@@ -332,48 +318,50 @@ class Model:
     self.cuda_model = False
 
   def create_run(self, run: str, base: str, rank: int, config: dict) -> None:
-    if self.lm is None:  # the first run loads the base model
-      self.lm, self.base, self.lora = self.load(base), base, rank > 0
-      if hasattr(inner := getattr(self.lm, "model", None), "language_model"):
+    lm = self.lm
+    if lm is None:  # the first run loads the base model
+      self.lm = lm = self.load(base)
+      self.base, self.lora = base, rank > 0
+      if hasattr(inner := getattr(lm, "model", None), "language_model"):
         for child in [c for c, _ in inner.named_children() if c != "language_model"]:
           setattr(inner, child, None)
-      self.dtype = self.lm.dtype
+      self.dtype = lm.dtype
       if not self.lora:
-        self.lm.float()  # a full fine-tune updates fp32 master weights. Its forward pass runs in bf16, under autocast
-      if should_checkpoint_layers(self.lm, self.lora):
-        self.lm.gradient_checkpointing_enable()
+        lm.float()  # a full fine-tune updates fp32 master weights. Its forward pass runs in bf16, under autocast
+      if should_checkpoint_layers(lm, self.lora):
+        lm.gradient_checkpointing_enable()
         if self.lora:
-          self.lm.enable_input_require_grads()  # with the embeddings frozen, checkpointed layers need a gradient path
+          lm.enable_input_require_grads()  # with the embeddings frozen, checkpointed layers need a gradient path
       if dist.is_initialized() and self.lora:
         # a LoRA run's base model is frozen, so each rank keeps a whole copy: sharded, every pass would gather every layer's
         # weights again, and the ranks would wait on each other layer by layer. Only the adapters' gradients cross ranks
         if torch.cuda.is_available():
-          self.lm.to(torch.cuda.current_device())
+          lm.to(torch.cuda.current_device())
       elif dist.is_initialized():  # FSDP2 over its default unnamed mesh
         mp = MixedPrecisionPolicy(reduce_dtype=torch.float32)
-        for layer in [m for m in self.lm.modules() if type(m).__name__ in (self.lm._no_split_modules or ())]:
+        for layer in [m for m in lm.modules() if type(m).__name__ in (lm._no_split_modules or ())]:
           fully_shard(layer, mp_policy=mp)
-        fully_shard(self.lm, mp_policy=mp)
-      self.cuda_model = self.lm.device.type == "cuda"
+        fully_shard(lm, mp_policy=mp)
+      self.cuda_model = lm.device.type == "cuda"
       if self.cuda_model and apply_liger:  # after FSDP, which moves a host-loaded model to the GPU
-        apply_liger(model=self.lm, cross_entropy=False, fused_linear_cross_entropy=False)
+        apply_liger(model=lm, cross_entropy=False, fused_linear_cross_entropy=False)
 
     if base != self.base or (rank > 0) != self.lora:
       raise ValueError(f"this trainer does {'lora' if self.lora else 'full'} fine-tuning of {self.base}")
-    if config.get("seed") is not None:
-      torch.manual_seed(config["seed"])
+    if (seed := config.get("seed")) is not None:
+      torch.manual_seed(seed)
 
     if not self.lora:
       if self.runs:
         raise ValueError(f"a full fine-tune has its trainer to itself, and {next(iter(self.runs))} is on this one")
-      params = {name: p.requires_grad_() for name, p in self.lm.named_parameters()}
+      params = {name: p.requires_grad_() for name, p in lm.named_parameters()}
     else:
       alpha, drop = config.get("lora_alpha", 16), config.get("lora_dropout", 0.05)
-      adapter = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=drop, target_modules=lora_targets(self.lm, config))
-      with torch.device(self.lm.device):
-        self.lm.add_adapter(adapter, adapter_name=adapter_name(run))
+      adapter = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=drop, target_modules=lora_targets(lm, config))
+      with torch.device(lm.device):
+        lm.add_adapter(adapter, adapter_name=adapter_name(run))
       params = get_peft_model_state_dict(
-        self.lm, dict(self.lm.named_parameters()), adapter_name(run), save_embedding_layers=False
+        lm, dict(lm.named_parameters()), adapter_name(run), save_embedding_layers=False
       )
       for p in params.values():
         p.data = p.data.float()  # PEFT gives an adapter its base model's dtype, but master weights are fp32
@@ -427,8 +415,8 @@ class Model:
     if loss_fn == "stable_reinforce":
       data = bind_stability(data, lengths, stability)
     lm = self.activate_run(run).train(not forward_only)
-    logprobs = {}
-    total, custom_metrics, backward_started = 0.0, Counter(), False
+    state, logprobs, total, metrics = self.runs[run], {}, 0.0, Counter()
+    backward_started = False
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
     budget = token_budget(lm)
     if world > 1:
@@ -453,16 +441,16 @@ class Model:
             with agree_on_result():
               values = []
               for row, i in enumerate(batch):
-                value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
+                value, extra = objective(lp[row, : lengths[i]], data[i].inputs)
                 values.append(value)
-                custom_metrics.update(metrics)
+                metrics.update(extra)
               loss = sum(values) if values else lp.flatten()[:0].sum()
           else:
             loss = LOSSES[loss_fn](lp, config=config, **args)
             loss = loss.sum() if batch else loss.flatten()[:0].sum()
           if not forward_only:
             backward_started = True
-            self.runs[run].receipt = None
+            state.receipt = None
             (loss * world).backward()  # FSDP averages gradients over ranks, and the loss is a sum
           total += loss.item()
 
@@ -473,26 +461,25 @@ class Model:
               logprobs[i] = values[row, : lengths[i]].copy()
 
       if world > 1:
-        for p in self.runs[run].params.values() if self.lora and not forward_only else ():
+        for p in state.params.values() if self.lora and not forward_only else ():
           if p.grad is not None:  # FSDP doesn't manage adapters added after it wrapped the model
             dist.all_reduce(p.grad.div_(world))
         gathered = [None] * world if rank == 0 else None
-        dist.gather_object((total, custom_metrics, logprobs), gathered)
+        dist.gather_object((total, metrics, logprobs), gathered)
         if rank:
           return [], {}
-        total, custom_metrics, logprobs = 0.0, Counter(), {}
-        for loss_sum, metrics, values in gathered:
-          total += loss_sum
-          custom_metrics.update(metrics)
-          logprobs.update(values)
-      metrics = {"loss:sum": total, "loss:mean": total / max(1, len(data))}
-      metrics.update({k: v / max(1, len(data)) if k.endswith(":mean") else v for k, v in custom_metrics.items()})
-      return [logprobs[i] for i in range(len(data))], metrics
+        total, metrics, logprobs = 0.0, Counter(), {}
+        for contribution, partial, rows in gathered:
+          total += contribution
+          metrics.update(partial)
+          logprobs.update(rows)
+      totals = {"loss:sum": total, "loss:mean": total, **metrics}
+      means = {k: v / max(1, len(data)) if k.endswith(":mean") else v for k, v in totals.items()}
+      return [logprobs[i] for i in range(len(data))], means
     except Exception:
       if backward_started:
-        self.runs[run].needs_recovery = True
-        for p in self.runs[run].params.values():
-          p.grad = None
+        state.needs_recovery = True
+        state.optimizer.zero_grad(set_to_none=True)
       raise
 
   def optim_step(self, run: str, adam: dict) -> dict[str, float]:
@@ -512,12 +499,13 @@ class Model:
     state.receipt = None  # clipping writes gradients in place, even if the subsequent Adam step fails
     grad_norm = torch.nn.utils.clip_grad_norm_(state.params.values(), max_norm).item()
     # moments on the host come back to the GPU, after freeing torch's cache to make room
-    if not self.lora and self.cuda_model and any(not t.is_cuda for t in self.adam_moments()):
+    offload = not self.lora and self.cuda_model
+    if offload and any(not t.is_cuda for t in self.adam_moments()):
       torch.cuda.empty_cache()
       self.move_optimizer("cuda")
     optimizer.step()
     optimizer.zero_grad()
-    if not self.lora and self.cuda_model and sum(nbytes(t) for t in self.adam_moments() if t.is_cuda) > free_memory():
+    if offload and sum(nbytes(t) for t in self.adam_moments() if t.is_cuda) > free_memory():
       self.move_optimizer("cpu")
     state.updated = True
     return {"grad_norm:mean": grad_norm}
@@ -630,12 +618,8 @@ class Model:
     """Move module parameters, buffers and gradients together. Full-model Adam can stay on the host until its step."""
     parking = device == "cpu"
     if self.lm is not None and self.cuda_model:
-      uneven = (
-        parking
-        and not self.lora
-        and dist.is_initialized()
-        and any(p.ndim and p.shape[0] % dist.get_world_size() for p in self.lm.parameters())
-      )
+      sharded = not self.lora and dist.is_initialized()
+      uneven = parking and sharded and any(p.ndim and p.shape[0] % dist.get_world_size() for p in self.lm.parameters())
       self.lm.to(device, non_blocking=not uneven)  # on CPU, FSDP may immediately re-pad an uneven shard
       if parking or self.lora:
         self.move_optimizer(device)

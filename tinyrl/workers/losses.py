@@ -1,7 +1,5 @@
 """Built-in RL loss functions and validated Tinker FX custom-loss graph executor."""
 
-from __future__ import annotations
-
 import math
 import operator
 
@@ -17,6 +15,10 @@ from tinyrl.types import CUSTOM_NAMESPACES, CUSTOM_OPERATORS, validate_custom_lo
 #   advantages        per-token advantages, for the RL losses
 
 
+def finite(value):
+  return torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def options(config, **defaults):
   if unknown := config.keys() - defaults.keys():
     raise ValueError(f"unknown config keys: {unknown}")
@@ -29,7 +31,11 @@ def cross_entropy(logprobs, weights, sampler_logprobs=None, advantages=None, con
 
 def importance_sampling(logprobs, weights, sampler_logprobs, advantages, config, **_):
   ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp()
-  return torch.nan_to_num(-ratio * advantages * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  return finite(-ratio * advantages * weights)
+
+
+def clipped_objective(ratio, advantages, low, high):
+  return torch.min(ratio * advantages, ratio.clamp(low, high) * advantages)
 
 
 def ppo(logprobs, weights, sampler_logprobs, advantages, config, **_):
@@ -37,14 +43,14 @@ def ppo(logprobs, weights, sampler_logprobs, advantages, config, **_):
   _, kl, low, high = options(config, clip_range=c, kl_coeff=0.0, clip_low_threshold=1 - c, clip_high_threshold=1 + c)
   log_ratio = (logprobs - sampler_logprobs).clamp(-20, 20)
   ratio = log_ratio.exp()
-  objective = torch.min(ratio * advantages, ratio.clamp(low, high) * advantages)
+  objective = clipped_objective(ratio, advantages, low, high)
   return -(objective - kl * ((ratio - 1) - log_ratio)) * weights
 
 
 def cispo(logprobs, weights, sampler_logprobs, advantages, config, **_):
   low, high = map(float, options(config, clip_low_threshold=0.0, clip_high_threshold=4.0))
   ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp().clamp(low, high).detach()
-  return torch.nan_to_num(-ratio * advantages * logprobs * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  return finite(-ratio * advantages * logprobs * weights)
 
 
 def dro(logprobs, weights, sampler_logprobs, advantages, config, **_):
@@ -59,8 +65,7 @@ def gspo(logprobs, weights, sampler_logprobs, advantages, config, *, sequence_ra
   mask = (weights != 0).float() if sequence_ratio_mask is None else (sequence_ratio_mask != 0).float()
   mean_log_ratio = (diff * mask).sum(-1, keepdim=True) / mask.sum(-1, keepdim=True).clamp(min=1.0)
   seq_ratio = (mean_log_ratio.detach() + (logprobs - logprobs.detach())).clamp(-20, 20).exp()
-  objective = torch.min(seq_ratio * advantages, seq_ratio.clamp(low, high) * advantages)
-  return torch.nan_to_num(-objective * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  return finite(-clipped_objective(seq_ratio, advantages, low, high) * weights)
 
 
 def stable_reinforce(
@@ -105,7 +110,7 @@ def stable_reinforce(
     correction = 0.0
   pg = -advantages * (w_tok * logprobs - correction)
   kl = (-log_ratio if kl_est == "k1" else (ratio - 1.0) - log_ratio) * mask
-  return torch.nan_to_num((pg + kl_coeff * kl) * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  return finite((pg + kl_coeff * kl) * weights)
 
 
 LOSSES = {f.__name__: f for f in (cross_entropy, importance_sampling, ppo, cispo, dro, gspo, stable_reinforce)}

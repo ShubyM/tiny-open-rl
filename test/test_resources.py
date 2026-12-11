@@ -420,6 +420,11 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
   def put_expiry(self, token, expires):
     self.controller.db.sql("UPDATE transfers SET expires=? WHERE token=?", (expires, token))
 
+  async def test_upload_urls_support_both_sdk_formats(self):
+    body = {"base_model": "base", "supports_urls_v2": True}
+    links = (await self.http.post("external_weights_upload_start", json=body)).json()
+    self.assertEqual(links["urls_v2"], {name: {"url": url, "headers": {}} for name, url in links["urls"].items()})
+
   async def test_another_gateway_cannot_collect_external_weights_during_publication(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()
     for name, url in links["urls"].items():

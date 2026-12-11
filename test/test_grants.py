@@ -59,6 +59,35 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     self.controller = Controller(":memory:")
     self.addAsyncCleanup(self.controller.aclose)
 
+  async def test_one_session_fills_two_gpus_on_the_first_pull_and_replays_both_waves(self):
+    run = Run("large", "base", 4, role=Role.SAMPLER)
+    requests = [self.controller.submit_command(run, Op.SAMPLE, {}) for _ in range(2 * MAX_SEQS)]
+    first = await self.controller.take("node", "boot", NodeStatus(2))
+    self.assertEqual([g.gpus for g in first.grants], [(0,), (1,)])
+    self.assertEqual([len(g.work) for g in first.grants], [MAX_SEQS, MAX_SEQS])
+    self.assertEqual([cmd.request_id for g in first.grants for cmd in g.work], requests)
+    retry = await self.controller.take("node", "boot", NodeStatus(2))
+    self.assertEqual(retry.grants, first.grants)
+
+  async def test_another_nodes_projected_batch_does_not_claim_its_requests(self):
+    for node in ("east", "west"):
+      await self.controller.take(node, "boot", NodeStatus(1))
+    run = Run("large", "base", 4, role=Role.SAMPLER)
+    requests = [self.controller.submit_command(run, Op.SAMPLE, {}) for _ in range(2 * MAX_SEQS)]
+    [west] = (await self.controller.take("west", "boot", NodeStatus(1))).grants
+    self.assertEqual(len(list(self.controller.queue.owned())), MAX_SEQS)
+    [east] = (await self.controller.take("east", "boot", NodeStatus(1))).grants
+    self.assertCountEqual([cmd.request_id for g in (west, east) for cmd in g.work], requests)
+
+  async def test_a_shared_batch_counts_toward_both_accounts_on_the_same_pull(self):
+    for account in ("A", "B"):
+      session = Run("s" + account, "base", 4, role=Role.SAMPLER, account=account)
+      self.controller.submit_command(session, Op.SAMPLE, {})
+    for account in ("A", "B", "C"):
+      self.controller.submit_command(Run(account, "train", 0, account=account), Op.CREATE_MODEL, {})
+    plan = await self.controller.take("node", "boot", NodeStatus(2))
+    self.assertCountEqual([{cmd.run for cmd in g.work} for g in plan.grants], [{"sA", "sB"}, {"C"}])
+
   async def test_second_node_sees_the_first_sample_wave_before_any_finish(self):
     status = NodeStatus(1)
     for node in ("east", "west"):

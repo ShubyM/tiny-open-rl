@@ -5,6 +5,23 @@ from tinyrl.types import MAX_SEQS, Checkpoint, LocalWorker, NodeStatus, Op, Repl
 
 
 class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
+  async def test_old_attempt_cannot_pin_a_new_delivery_on_a_draining_node(self):
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    run = Run("s", "base", 4, role=Role.SAMPLER)
+    req = controller.submit_command(run, Op.SAMPLE, {})
+    [first] = (await controller.take("east", "boot", NodeStatus(1))).grants
+    stale = LocalWorker(current=first.gpus, spec=first.spec, holding={req: 0})
+    await controller.take("east", "boot", NodeStatus(1, draining=True))
+    idle = LocalWorker(current=first.gpus, spec=first.spec)
+    [retry] = (await controller.take("east", "boot", NodeStatus(1, workers={first.worker: idle}))).grants
+    self.assertEqual((retry.worker, retry.work[0].attempt), (first.worker, 1))
+
+    plan = await controller.take("east", "boot", NodeStatus(1, draining=True, workers={first.worker: stale}))
+    self.assertEqual(plan.cancel, ((first.worker, req, 0),))
+    [moved] = (await controller.take("west", "boot", NodeStatus(1))).grants
+    self.assertEqual((moved.work[0].request_id, moved.work[0].attempt), (req, 2))
+
   async def test_unstarted_claim_can_move_on_cache_loss_and_fences_all_earlier_attempts(self):
     controller = Controller(":memory:")
     self.addAsyncCleanup(controller.aclose)
