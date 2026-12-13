@@ -107,6 +107,17 @@ class TestSampler(ControllerTest):
     )
     await sampler.close()
 
+  async def test_only_an_explicit_empty_stop_list_disables_eos(self):
+    engine = VLLM("http://unused", "base", False, client=mock.AsyncMock())
+    engine.post = mock.AsyncMock()
+    for stop, ignore, strings, ids in ((None, False, [], []), ([], True, [], []), (["end", 7], False, ["end"], [7])):
+      with self.subTest(stop=stop):
+        await engine.request_sample(JOB | {"stop": stop}, None)
+        request = engine.post.await_args.kwargs["json"]
+        self.assertEqual(
+          (request.get("ignore_eos", False), request["stop"], request["stop_token_ids"]), (ignore, strings, ids)
+        )
+
   async def test_vllm_subclass_can_override_sample(self):
     class CustomVLLM(VLLM):
       async def sample(self, job, name):

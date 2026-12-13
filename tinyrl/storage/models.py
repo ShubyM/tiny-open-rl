@@ -1,21 +1,15 @@
-"""Where base models come from. A model reference is what a client passes as base_model:
+"""Resolve hub IDs, local paths and immutable fsspec model directories.
 
-  Qwen/Qwen3-0.6B or hf://Qwen/Qwen3-0.6B   the Hugging Face hub, through HF_HOME as before
-  gs://bucket/models/qwen3, s3://..., any fsspec URL   a folder holding config.json and *.safetensors
-  /mnt/models/qwen3 or file:///mnt/models/qwen3   a folder on every node
-
-local(ref) turns one into something transformers and vLLM can load, fetching a URL once per node into MODEL_CACHE. A reference names fixed weights: publish new weights under a new path. With MODEL_MIRROR set, a hub model is read from MODEL_MIRROR/<org>/<name> when it's there, so nodes need no internet. `python -m tinyrl.storage.models mirror <id>` puts it there.
+MODEL_MIRROR checks a shared copy before fetching from the hub. Populate it with
+`python -m tinyrl.storage.models mirror <id>`.
 """
 
-from __future__ import annotations
-
-import hashlib
 import os
 import sys
 
 import fsspec
 
-from tinyrl.helpers import atomic_dir, getenv
+from tinyrl.helpers import atomic_dir, cache_key, getenv
 
 MODEL_CACHE = getenv("MODEL_CACHE", "/tmp/tinyrl-models")
 MODEL_MIRROR = getenv("MODEL_MIRROR", "")
@@ -27,14 +21,13 @@ def exists(url: str) -> bool:
 
 
 def local(ref: str) -> str:
-  """A model id or local folder for a model reference, fetched into MODEL_CACHE if it's a URL."""
   ref = ref.removeprefix("hf://")
   if ref.startswith("file://"):
     return ref.removeprefix("file://")
   if "://" not in ref:
     mirrored = f"{MODEL_MIRROR.rstrip('/')}/{ref}"
     if not MODEL_MIRROR or os.path.isabs(ref) or not exists(f"{mirrored}/config.json"):
-      return ref  # a hub id or a local folder, which transformers and vLLM load themselves
+      return ref
     ref = mirrored
 
   def fetch(tmp: str) -> None:
@@ -43,7 +36,7 @@ def local(ref: str) -> str:
     if not os.path.exists(f"{tmp}/config.json"):
       raise ValueError(f"no model at {ref}: it has no config.json")
 
-  return atomic_dir(f"{MODEL_CACHE}/{hashlib.sha256(ref.encode()).hexdigest()[:16]}", fetch)
+  return atomic_dir(f"{MODEL_CACHE}/{cache_key(ref)}", fetch)
 
 
 def mirror(model_id: str) -> str:

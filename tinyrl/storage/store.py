@@ -1,15 +1,9 @@
-"""Immutable safetensors checkpoints. The Controller binds each logical name to a version after the trainer commits.
-
-Local saves rename a completed directory into objects/<id>. Bucket saves stage the same files in the node cache,
-serve them to peers, and upload a per-version manifest last so readers see only complete versions.
+"""Immutable checkpoints. A rename publishes local files. Peers can read them while the bucket upload
+is in progress. Publishing the manifest last makes the entire version visible to bucket readers.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
-import contextlib
-import functools
-import hashlib
 import http.server
 import io
 import json
@@ -17,10 +11,12 @@ import math
 import os
 import shutil
 import socket
-import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,8 +26,9 @@ from filelock import Timeout
 
 if TYPE_CHECKING:
   import torch
+  from torch import Tensor
 
-from tinyrl.helpers import cached_directory, directory_lock, getenv, publish_directory, span
+from tinyrl.helpers import cache_key, cached_directory, directory_lock, getenv, logger, publish_directory, span
 
 CKPT = getenv("CKPT", "/tmp/tinyrl")
 CKPT_CACHE = getenv("CKPT_CACHE", "/tmp/tinyrl-cache")
@@ -45,11 +42,11 @@ def object_id(name: str) -> bool:
   return len(name) == 32 and all(c in "0123456789abcdef" for c in name)
 
 
-def nbytes(t: torch.Tensor, dtype: torch.dtype | None = None) -> int:
+def nbytes(t: Tensor, dtype: torch.dtype | None = None) -> int:
   return t.numel() * (dtype or t.dtype).itemsize
 
 
-@functools.cache
+@cache
 def tensor_layout(dtype: torch.dtype) -> tuple[str, int]:
   """Ask the installed safetensors encoder for its dtype name and packing factor, with a zero-byte tensor."""
   import torch
@@ -72,11 +69,11 @@ def read_header(f) -> dict:
 def parallel(fn, *xs):
   if len(xs[0]) <= 1:
     return [fn(*x) for x in zip(*xs)]
-  with concurrent.futures.ThreadPoolExecutor(max_workers=len(xs[0])) as pool:
+  with ThreadPoolExecutor(max_workers=len(xs[0])) as pool:
     return list(pool.map(fn, *xs))
 
 
-def read_checkpoint(paths: list[Path]) -> tuple[dict[str, torch.Tensor], dict]:
+def read_checkpoint(paths: list[Path]) -> tuple[dict[str, Tensor], dict]:
   from safetensors.torch import load_file
 
   return {k: v for shard in parallel(load_file, paths) for k, v in shard.items()}, header(paths[0])
@@ -85,14 +82,14 @@ def read_checkpoint(paths: list[Path]) -> tuple[dict[str, torch.Tensor], dict]:
 def file_manifest(folder: Path) -> bytes:
   """The outbox and the completed sidecar contain the same list. Older caches have only a directory."""
   for suffix in (".upload", ".manifest"):
-    with contextlib.suppress(FileNotFoundError):
+    with suppress(FileNotFoundError):
       if data := folder.with_suffix(suffix).read_bytes():
         return data
   return json.dumps(sorted(os.listdir(folder))).encode()
 
 
 class CacheFiles(http.server.SimpleHTTPRequestHandler):
-  """Serves a node's cache to other nodes: a version's files, and a version folder as the JSON list of its files."""
+  """Serve a cached object or its file manifest to a peer."""
 
   def list_directory(self, path: str) -> None:
     self.send_response(200)
@@ -104,14 +101,16 @@ class Store:
   def __init__(self, root: str | None = None, cache: str | None = None):
     self.root = (CKPT if root is None else root).rstrip("/")
     self.remote = "://" in self.root
-    # a file:// URL makes folders as it writes. No listings cache: other nodes write the bucket, so exists() and glob() must look
+    # Other nodes publish to the same bucket. Always read a fresh listing.
     self.fs, self.base = fsspec.core.url_to_fs(self.root, auto_mkdir=True, use_listings_cache=False)
     if not self.remote:
       self.base = os.path.realpath(self.base)
+    self.bucket = f"{self.base}/objects"
     self.cache_root = CKPT_CACHE if cache is None else cache
-    namespace = hashlib.sha256(self.root.encode()).hexdigest()[:16]
-    self.cache = os.path.join(self.cache_root, namespace) if self.remote else self.cache_root
-    self.objects = Path(self.cache) if self.remote else Path(self.base, "objects")
+    self.cache = Path(self.cache_root)
+    if self.remote:
+      self.cache /= cache_key(self.root)
+    self.objects = self.cache if self.remote else Path(self.bucket)
     self.unreferenced: dict[str, float] = {}
     self.stopping, self.uploader, self.server = threading.Event(), None, None
     self.peer = os.environ.get("CKPT_PEER", "")  # host:port of this node's cache server, set by start()
@@ -121,11 +120,11 @@ class Store:
     return {"CKPT": self.root, "CKPT_CACHE": self.cache_root, "CKPT_PEER": self.peer}
 
   def start(self) -> None:
-    """Make this node's folders, serve its cache to other nodes, and upload its saves behind from now on. The node daemon calls it once."""
-    # a sampler restored from a snapshot sees only the folders under /tmp and /dev/shm that exist when it restores
-    for folder in [self.cache] + ([] if self.remote else [self.base]):
-      os.makedirs(folder, exist_ok=True)
-    if self.remote:  # other nodes copy a new save from here, rather than wait for its upload
+    # Restored samplers see only the directories that exist at restore time.
+    self.cache.mkdir(parents=True, exist_ok=True)
+    if not self.remote:
+      Path(self.base).mkdir(parents=True, exist_ok=True)
+    else:
       self.server = http.server.ThreadingHTTPServer(("", 0), lambda *a: CacheFiles(*a, directory=self.cache))
       threading.Thread(target=self.server.serve_forever, daemon=True).start()
       self.peer = f"{socket.gethostbyname(socket.gethostname())}:{self.server.server_port}"
@@ -133,8 +132,8 @@ class Store:
       self.uploader.start()
 
   def keep_uploading(self) -> None:
-    while not self.stopping.wait(0.25):  # seconds between looks for new saves
-      with contextlib.suppress(Exception):  # it logs a failed upload. On any failure the next pass retries
+    while not self.stopping.wait(0.25):
+      with suppress(Exception):  # Retry even if listing the outbox failed.
         self.upload_pending_saves()
 
   def close(self) -> None:
@@ -147,14 +146,13 @@ class Store:
       self.server.shutdown()
       self.server.server_close()
 
-  # ***** put *****
-
   @staticmethod
   def write_safetensors(
-    path: str | Path, tensors: dict[str, torch.Tensor], meta: dict, dtype: torch.dtype | None = None, rank=0
+    path: str | Path, tensors: dict[str, Tensor], meta: dict, dtype: torch.dtype | None = None, rank=0
   ) -> None:
     """Stream a shard in bounded pieces. Each writer holds at most one host copy of one piece."""
     import torch
+    from torch.distributed.tensor import DTensor
 
     head, at = {"__metadata__": meta}, 0
     for name, value in tensors.items():
@@ -167,15 +165,15 @@ class Store:
       end = at + nbytes(value, dtype)
       head[name] = {"dtype": disk_type, "shape": shape, "data_offsets": [at, end]}
       at = end
-    h = json.dumps(head).encode()
-    h += b" " * (-len(h) % 8)
-    from torch.distributed.tensor import DTensor
+    encoded = json.dumps(head).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    data_start = 8 + len(encoded)
 
-    # Each rank owns its own descriptor. Creating a file must never truncate another rank's finished interval.
+    # Open without O_TRUNC. Other ranks may already have written their intervals.
     with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o666), "r+b") as f:
-      f.truncate(8 + len(h) + at)
+      f.truncate(data_start + at)
       if rank == 0:
-        f.write(len(h).to_bytes(8, "little") + h)
+        f.write(len(encoded).to_bytes(8, "little") + encoded)
       for name, value in tensors.items():
         start = head[name]["data_offsets"][0]
         if isinstance(value, DTensor):
@@ -186,24 +184,27 @@ class Store:
           value = value._local_tensor
         elif rank:
           continue  # replicated adapters and Adam step counters are written once
-        f.seek(8 + len(h) + start)
+        f.seek(data_start + start)
         flat = value.detach().contiguous().reshape(-1)
         for chunk in flat.split(64 * 1024**2 // flat.element_size()):
           f.write(chunk.to(dtype or flat.dtype).cpu().view(torch.uint8).numpy())
 
   @classmethod
-  def write_checkpoint_files(cls, folder: Path, tensors: dict[str, torch.Tensor], info: dict, rank=0) -> int:
-    """Write a checkpoint into folder."""
+  def write_checkpoint_files(cls, folder: Path, tensors: dict[str, Tensor], info: dict, rank=0) -> int:
     import torch
 
     dtype = getattr(torch, info["export_dtype"]) if "export_dtype" in info else None
-    lora, cfg, total = info.get("lora"), info.get("config"), sum(nbytes(t, dtype) for t in tensors.values())
-    n = max(1, min(MAX_SHARDS, len(tensors))) if not lora and total >= SHARD_BYTES else 1
+    lora, cfg = info.get("lora"), info.get("config")
+    sizes = {k: nbytes(t, dtype) for k, t in tensors.items()}
+    total = sum(sizes.values())
+    n = min(MAX_SHARDS, len(tensors)) if not lora and total >= SHARD_BYTES else 1
     stem = ("adapter_model" if lora else "model") if cfg else "state"
-    shards, sizes = [{} for _ in range(n)], [0] * n
-    for k, v in sorted(tensors.items(), key=lambda kv: nbytes(kv[1], dtype), reverse=True):
-      i = sizes.index(min(sizes))
-      shards[i][k], sizes[i] = v, sizes[i] + nbytes(v, dtype)
+    # Balance shards by assigning each remaining tensor to the smallest file.
+    shards, loads = [{} for _ in range(n)], [0] * n
+    for name in sorted(sizes, key=sizes.get, reverse=True):
+      i = loads.index(min(loads))
+      shards[i][name] = tensors[name]
+      loads[i] += sizes[name]
     shards = [s for s in shards if s] or [{}]
     n = len(shards)
     weights = [f"{stem}.safetensors"] if n == 1 else [f"{stem}-{i + 1:05d}-of-{n:05d}.safetensors" for i in range(n)]
@@ -217,12 +218,15 @@ class Store:
     parallel(lambda name, shard: cls.write_safetensors(folder / name, shard, meta, dtype, rank), weights, shards)
     return total
 
-  @contextlib.contextmanager
-  def writing(self, version: str | None):
-    version = version or uuid.uuid4().hex
+  def object_path(self, version: str) -> Path:
     if not object_id(version):
       raise ValueError(f"invalid checkpoint version {version!r}")
-    dest = self.objects / version
+    return self.objects / version
+
+  @contextmanager
+  def writing(self, version: str | None):
+    version = version or uuid.uuid4().hex
+    dest = self.object_path(version)
     scratch = dest.with_suffix(".writing")
     if scratch.exists():
       raise FileExistsError(f"version {version} is being written")
@@ -234,19 +238,17 @@ class Store:
         dest.with_suffix(".upload").write_bytes(json.dumps(sorted(os.listdir(folder))).encode())
 
   def publish_draft(self, version: str, source: Path, names) -> None:
-    """Draft writes replace files atomically. An immutable snapshot can share their inodes and retry its upload."""
-
-    if not object_id(version):
-      raise ValueError(f"invalid checkpoint version {version!r}")
+    """Draft edits replace whole files, so a published version can safely share their inodes."""
+    local = self.object_path(version)
     self.objects.mkdir(parents=True, exist_ok=True)
     if self.remote:
-      dest = f"{self.base}/objects/{version}"
+      dest = f"{self.bucket}/{version}"
       if self.fs.exists(f"{dest}/manifest.json"):
-        return  # Another gateway may have committed the files before its database transaction failed.
+        return  # A previous upload may have outlived a failed DB transaction.
       if source.stat().st_dev != self.objects.stat().st_dev:
         self.write_bucket(dest, source, json.dumps(sorted(names)).encode())
         return
-    if self.cached_folder(version) is None:
+    if not local.is_dir():
       with self.writing(version) as (folder, _):
         for name in names:
           try:
@@ -256,7 +258,7 @@ class Store:
     self.upload_version(version)
 
   @span("store.put")
-  def put(self, tensors: dict[str, torch.Tensor], meta: dict | None = None, *, version: str | None = None) -> str:
+  def put(self, tensors: dict[str, Tensor], meta: dict | None = None, *, version: str | None = None) -> str:
     with self.writing(version) as (folder, ref):
       self.write_checkpoint_files(folder, tensors, meta or {})
     return ref
@@ -275,7 +277,7 @@ class Store:
     """Map each object once per rank. Each sequence keeps its slice alive through cache eviction."""
     import numpy as np
 
-    @functools.cache
+    @cache
     def blob(version):
       return self.read_cached(version, lambda folder: np.memmap(folder / "blob.bin", mode="r", dtype=np.uint8))
 
@@ -295,15 +297,15 @@ class Store:
   def upload_version(self, version: str) -> None:
     if not self.remote:
       return
-    folder = self.objects / version
+    folder = self.object_path(version)
     with directory_lock(folder):
       job = folder.with_suffix(".upload")
       if not job.exists() or not folder.is_dir():
         return
-      dest = f"{self.base}/objects/{version}"
+      dest = f"{self.bucket}/{version}"
       data = file_manifest(folder)
       self.write_bucket(dest, folder, data)
-      folder.with_suffix(".manifest").write_bytes(data)  # retain the peer's file list after its outbox is consumed
+      folder.with_suffix(".manifest").write_bytes(data)  # Peers still need the list after upload.
       job.unlink(missing_ok=True)
 
   def upload_pending_saves(self) -> None:
@@ -311,11 +313,10 @@ class Store:
     if not self.remote:
       return
     for job in list(self.objects.glob("*.upload")):
-      version = job.stem
       try:
-        self.upload_version(version)
+        self.upload_version(job.stem)
       except Exception as exc:
-        print(f"upload failed for {version}, trying again: {exc!r}", file=sys.stderr, flush=True)
+        logger.warning(f"upload failed for {job.stem}, trying again: {exc!r}")
 
   def cached_folder(self, reference: str) -> str | None:
     """Inspect local availability without fetching or extending the cache entry's life."""
@@ -348,12 +349,12 @@ class Store:
       return remote(folder, fs, prefix, names)
 
     if peer:
-      with contextlib.suppress(Exception):
+      with suppress(Exception):
         http = fsspec.filesystem(
           "http", client_kwargs={"timeout": aiohttp.ClientTimeout(sock_connect=10, sock_read=10)}
         )
         return read(http, f"http://{peer}/{version}", "")
-    dest = f"{self.base}/objects/{version}"
+    dest = f"{self.bucket}/{version}"
     if not self.fs.exists(f"{dest}/manifest.json"):
       raise ValueError(f"version {version} has not landed" + (f", and {peer} failed to copy" if peer else ""))
     return read(self.fs, dest, "manifest.json")
@@ -383,13 +384,12 @@ class Store:
     )
 
   def weight_files(self, version: str) -> list[Path]:
-    folder, _ = self.local_folder(version)
-    return sorted(Path(folder).glob("*.safetensors"))
+    return self.read_cached(version, lambda folder: sorted(folder.glob("*.safetensors")))
 
   def read_meta(self, reference: str) -> dict:
     def read(folder, fs, prefix, names):
       first = sorted(n for n in names if n.endswith(".safetensors"))[0]
-      # The node HTTP server streams files. Read its header in one stream even when it exceeds a range block.
+      # Peers stream over HTTP without range support.
       block_size = 0 if prefix.startswith(("http://", "https://")) else 8192
       with io.BufferedReader(fs.open(f"{prefix}/{first}", "rb", block_size=block_size)) as f:
         return read_header(f)
@@ -397,13 +397,13 @@ class Store:
     return self.read_files(reference, lambda folder: header(sorted(folder.glob("*.safetensors"))[0]), read)
 
   @span("store.get")
-  def get(self, version: str) -> tuple[dict[str, torch.Tensor], dict]:
+  def get(self, version: str) -> tuple[dict[str, Tensor], dict]:
     return read_checkpoint(self.weight_files(version))
 
   def versions(self) -> set[str]:
-    found = {os.path.basename(p).removesuffix(".writing") for p in self.fs.glob(f"{self.base}/objects/*")}
-    if self.remote and os.path.isdir(self.cache):
-      found.update(entry.name.split(".", 1)[0] for entry in os.scandir(self.cache))
+    found = {os.path.basename(p).removesuffix(".writing") for p in self.fs.glob(f"{self.bucket}/*")}
+    if self.remote and self.cache.is_dir():
+      found.update(entry.name.partition(".")[0] for entry in self.cache.iterdir())
     return {name for name in found if object_id(name)}
 
   def sweep(self, unused: set[str], grace: float) -> None:
@@ -412,10 +412,10 @@ class Store:
     self.unreferenced = {v: self.unreferenced.get(v, now) for v in unused}
     for version in [v for v, since in self.unreferenced.items() if now - since >= grace]:
       folder = self.objects / version
-      with contextlib.suppress(Timeout), directory_lock(folder).acquire(timeout=0):
+      with suppress(Timeout), directory_lock(folder).acquire(timeout=0):
         if self.remote:
-          with contextlib.suppress(FileNotFoundError):
-            self.fs.rm(f"{self.base}/objects/{version}", recursive=True)
+          with suppress(FileNotFoundError):
+            self.fs.rm(f"{self.bucket}/{version}", recursive=True)
           for suffix in (".upload", ".manifest"):
             folder.with_suffix(suffix).unlink(missing_ok=True)
         for suffix in ("", ".writing", ".building"):
@@ -424,21 +424,21 @@ class Store:
 
   def trim_cache(self) -> None:
     """Remove oldest uploaded checkpoints in CKPT_CACHE until under CKPT_CACHE_BYTES."""
-    if not os.path.isdir(self.cache):
+    if not self.cache.is_dir():
       return
     limit = CACHE_BYTES or shutil.disk_usage(self.cache).total // 2
     entries = []
-    for folder in Path(self.cache).iterdir():
+    for folder in self.cache.iterdir():
       if object_id(folder.name) and folder.is_dir() and not folder.with_suffix(".upload").exists():
         # Another process may evict this version during the size survey.
-        with contextlib.suppress(FileNotFoundError):
+        with suppress(FileNotFoundError):
           size = sum(member.stat().st_size for member in folder.iterdir())
           entries.append((folder.stat().st_mtime, size, folder))
     total = sum(size for _, size, _ in entries)
     for _, size, folder in sorted(entries):
       if total <= limit:
         break
-      with contextlib.suppress(Timeout), directory_lock(folder).acquire(timeout=0):
+      with suppress(Timeout), directory_lock(folder).acquire(timeout=0):
         if not folder.with_suffix(".upload").exists():
           shutil.rmtree(folder, ignore_errors=True)
           folder.with_suffix(".manifest").unlink(missing_ok=True)

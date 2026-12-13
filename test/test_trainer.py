@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import uuid
 from dataclasses import replace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -233,6 +234,18 @@ class TestForwardPass(unittest.TestCase):
 
 
 class TestModel(unittest.TestCase):
+  def test_retry_after_failed_base_setup_loads_a_fresh_model(self):
+    broken, fresh = tiny(), tiny()
+    model = Model(Mock(side_effect=[broken, fresh]))
+    with (
+      patch.object(tinyrl.workers.model, "GRAD_CKPT", 1),
+      patch.object(broken, "gradient_checkpointing_enable", side_effect=ValueError("setup failed")),
+    ):
+      with self.assertRaisesRegex(ValueError, "setup failed"):
+        model.create_run("run", "tiny", 0, {})
+      model.create_run("run", "tiny", 0, {})
+    self.assertIs(model.lm, fresh)
+
   def test_a_corrupt_checkpoint_cannot_partially_overwrite_the_model(self):
     model, run_id = Model(tiny), new_id()
     model.create_run(run_id, "tiny", 0, {})

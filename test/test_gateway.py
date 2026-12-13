@@ -13,6 +13,35 @@ from tinyrl.api import gateway
 from tinyrl.control import estimator
 
 
+class TestInferenceGateway(ControllerTest):
+  async def test_training_is_rejected_before_admission_but_sampling_works(self):
+    app = gateway.app(self.controller, inference_only=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://tinyrl/api/v1/") as client:
+      session = (await client.post("create_session", json={})).json()["session_id"]
+      body = {"session_id": session, "model_seq_id": 1, "base_model": "tiny"}
+      for path in (
+        "create_model",
+        "load_weights",
+        "create_custom_loss",
+        "forward_backward",
+        "optim_step",
+        "save_weights",
+        "save_weights_for_sampler",
+        "delete_model",
+      ):
+        with self.subTest(path=path):
+          response = await client.post(path, json=body | {"model_id": "trainer", "path": "weights"})
+          self.assertEqual(response.status_code, 403)
+          self.assertIn("batch gateway", response.json()["detail"])
+      status = (await client.get("scheduling")).json()
+      self.assertTrue(status["inference_only"])
+      self.assertFalse(status["state"]["jobs"])
+      self.assertFalse((await client.post("client/config")).json()["custom_loss_server_side"])
+      sampler = (await client.post("create_sampling_session", json=body)).json()["sampling_session_id"]
+      self.assertIn(sampler, self.controller.samplers)
+      self.assertEqual((await client.post(f"sessions/{session}/finish")).status_code, 200)
+
+
 class TestGatewayDedupe(ControllerTest):
   async def asyncSetUp(self):
     await super().asyncSetUp()

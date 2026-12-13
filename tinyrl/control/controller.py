@@ -5,7 +5,7 @@ import contextlib
 import json
 import time
 import weakref
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 from time import monotonic
 
@@ -61,16 +61,12 @@ class Controller:
   def model(self, rid):
     return r.model if (r := self.record(rid)) else None
 
-  def is_sampler(self, rid, req_id=""):
-    # An expired sampler leaves only its prefix. Trainers can share that prefix.
-    return rid in self.samplers or (req_id.startswith("samp-") and not self.db.trainer(rid))
-
-  def insert_model(self, u, created=None, status="fresh"):
-    if u.role == Role.SAMPLER:
-      self.samplers.setdefault(u.id, SamplingSession(u, created or time.time()))
-      return
-    with self.db:
-      self.db.add_trainer(u, created, status)
+  def insert_model(self, run, created=None, status="fresh"):
+    if run.role == Role.SAMPLER:
+      self.samplers.setdefault(run.id, SamplingSession(run, created or time.time()))
+    else:
+      with self.db:
+        self.db.add_trainer(run, created, status)
 
   def create_run(self, run):
     self.insert_model(run)
@@ -83,15 +79,17 @@ class Controller:
     return 1
 
   def get_run(self, rid):
-    if r := self.record(rid):
-      head = None if r.sample or r.owner else self.queue.head(rid)
-      owner = r.owner or (head.owner if head else None)
-      fields = {"created": r.created, "status": r.status} | r.counters
-      if owner:
-        fields["owner"] = list(owner)
-      if r.snapshot:
-        fields["snapshot"] = r.snapshot
-      return asdict(r.model) | fields
+    if not (row := self.record(rid)):
+      return None
+    info = asdict(row.model) | dict(created=row.created, status=row.status) | row.counters
+    owner = row.owner
+    if not owner and not row.sample and (head := self.queue.head(rid)):
+      owner = head.owner
+    if owner:
+      info["owner"] = list(owner)
+    if row.snapshot:
+      info["snapshot"] = row.snapshot
+    return info
 
   def session_samplers(self, sid):
     return (rid for rid, s in self.samplers.items() if s.model.session == sid)
@@ -100,21 +98,16 @@ class Controller:
     return self.db.get_session(sid, self.session_samplers(sid))
 
   def live_versions(self):
-    sampler_versions = (version for s in self.samplers.values() for version in s.streams if version)
-    return self.db.live_versions(sampler_versions)
+    return self.db.live_versions(v for s in self.samplers.values() for v in s.streams if v)
 
   def end_session(self, sid):
-    with self.db:
-      trainers = self.db.column(
-        "SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id", (sid,)
-      )
+    with self.db as db:
+      trainers = db.column("SELECT id FROM training_runs WHERE session_id=? AND status!='deleted' ORDER BY id", (sid,))
       for rid in trainers:
         self.submit_command(rid, Op.DELETE_MODEL, b"{}")
       # Retry expiry until deletion reaches the front of every trainer FIFO.
-      self.db.sql(
-        "UPDATE sessions SET active=?,seen=coalesce(?,seen) WHERE id=?",
-        (bool(trainers), time.time() if trainers else None, sid),
-      )
+      # Replace the immediate-expiry marker (seen=0) so a finished session survives until its normal TTL.
+      db.sql("UPDATE sessions SET active=?,seen=? WHERE id=?", (bool(trainers), time.time(), sid))
     for rid in self.session_samplers(sid):
       if not self.samplers[rid].deleted_at:
         self.delete_run(rid)
@@ -199,12 +192,11 @@ class Controller:
 
   async def retrieve_futures(self, sid, clone=0, prev_cursor=0, timeout=30, retrieved_request_ids=()):
     self.queue.sample_replies.discard(retrieved_request_ids)
-    key = (sid, clone)
 
     def read():
       return s.completions(clone, prev_cursor) if (s := self.samplers.get(sid)) else None
 
-    return await self._wait(key, read, timeout) or ([], prev_cursor)
+    return await self._wait((sid, clone), read, timeout) or ([], prev_cursor)
 
   def queue_state(self, req):
     if (c := self.queue.get(req)) and (r := self.record(c.run)) and r.status != "deleted":
@@ -225,20 +217,20 @@ class Controller:
     return flight_status(row.depth, held, time.time())
 
   def delete_run(self, rid, owned=False):
-    with self.db:
+    with self.db as db:
       if not (r := self.record(rid)):
         return
       if owned:
-        self.db.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
+        db.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
       if not r.sample:
         self.set_source("deleted", "id=?", (rid,))
         error = msgpack.encode(Reply.error(RuntimeError(f"run {rid} was deleted")))
-        self.db.sql(
+        db.sql(
           """INSERT INTO replies SELECT id,?,? FROM commands WHERE run_id=?
           ON CONFLICT(id) DO UPDATE SET expires=excluded.expires""",
           (time.time() + REPLY_TTL, error, rid),
         )
-        for (req,) in self.db.sql("DELETE FROM commands WHERE run_id=? RETURNING id", (rid,)):
+        for (req,) in db.sql("DELETE FROM commands WHERE run_id=? RETURNING id", (rid,)):
           self.notify(req)
     if r.sample:
       r.deleted_at = time.time()
@@ -256,34 +248,20 @@ class Controller:
   def service(self):
     return dict(self.db.sql("SELECT id,service FROM accounts"))
 
-  def start_demand(self, runs):
-    """A newly backlogged run starts at its least-served peer's clock."""
-    cohorts = defaultdict(list)
-    for run in runs:
-      if run.depth:
-        cohorts[run.account, run.spec].append(run)
-    for peers in cohorts.values():
-      floor = min((run.fair_ms for run in peers if run.fair_ms is not None), default=0)
-      for run in peers:
-        if run.fair_ms is None:
-          run.fair_ms = floor
-          if run.row.sample:
-            run.row.fair_ms = floor
-          else:
-            self.db.sql("UPDATE training_runs SET fair_ms=? WHERE id=? AND fair_ms IS NULL", (floor, run.id))
-
-  def rejection(self, c):
+  @staticmethod
+  def rejection(c):
     if c.op == Op.LOAD_WEIGHTS:
-      if c.source_version is None or (c.source_expires is not None and c.source_expires <= time.time()):
-        try:
-          types.parse_uri(c.uri or "")
-        except ValueError as err:
-          return Reply.error(err)
-        return Reply.error(ValueError(f"no checkpoint at {c.uri}"))
-    elif c.run_status == "lost" and c.op != Op.CREATE_MODEL:
+      if c.source_version is not None and (c.source_expires is None or c.source_expires > time.time()):
+        return None
+      try:
+        types.parse_uri(c.uri or "")
+      except ValueError as err:
+        return Reply.error(err)
+      return Reply.error(ValueError(f"no checkpoint at {c.uri}"))
+    if c.run_status == "lost" and c.op != Op.CREATE_MODEL:
       if c.op == Op.DELETE_MODEL:
         return Reply.json(type=c.op, model_id=c.run)
-      return Reply.error(KeyError(f"model {c.run} lost its unsaved steps when its trainer stopped; call load_state"))
+      return Reply.error(types.lost_model(c.run))
 
   def reconcile(self):
     """Resolve invalid FIFO heads even on a fleet with no available GPUs."""
@@ -313,7 +291,7 @@ class Controller:
     return self.queue.work(claimed, None if c.sample else self.model(c.run)) if claimed else None
 
   def complete_command(self, key, owner, result):
-    with self.db:
+    with self.db as db:
       c = self.queue.take_claim(key, owner, result.attempt)
       if c is None:
         return False
@@ -328,14 +306,14 @@ class Controller:
         wait_ms=max(0, charge.started_ms - types.entry_sort_key(c.entry_id)[0]) if charge else 0,
       )
       if gpu:
-        self.db.sql(BILL, (self.account(c.run), gpu))
+        db.sql(BILL, (self.account(c.run), gpu))
       if c.sample and reply.stability:
-        self.db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
+        db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
       if not c.sample:
         self.put_reply(c.id, reply)
-        self.db.sql(SETTLE, delta | dict(gpu=gpu, run=c.run))
+        db.sql(SETTLE, delta | dict(gpu=gpu, run=c.run))
         if result.checkpoint and reply.ok:
-          self.db.put_checkpoint(result.checkpoint, self.model(c.run))
+          db.put_checkpoint(result.checkpoint, self.model(c.run))
         if c.op == Op.DELETE_MODEL and reply.ok:
           self.delete_run(c.run, True)
         elif result.residency and result.residency.revision == key and owner:
@@ -423,12 +401,14 @@ class Controller:
     return value
 
   async def wait_for_reply(self, req_id: str, timeout: float) -> Reply | None:
-    sample = self.is_sampler(req_id.partition("/")[0], req_id)
+    # Only the prefix survives sampler expiry. A trainer can also have a samp- prefix.
+    rid = req_id.partition("/")[0]
+    sample = rid in self.samplers or (rid.startswith("samp-") and not self.db.trainer(rid))
     ttl = min(REPLY_TTL, READ_REPLY_TTL)
     return await self._wait(req_id, lambda: self.queue.read_reply(req_id, sample, ttl), timeout)
 
   def state(self, *, active=False):
-    return SchedulerState(self, list(self.queue.ready_heads()) if active else None)
+    return SchedulerState(self, active=active)
 
   def available_gpus(self):
     return {n: h.status.gpus for n, h in self.nodes.items() if h.status.gpus and not h.status.draining}
@@ -440,10 +420,13 @@ class Controller:
     self.expire_nodes()
     return {nid: n.status for nid, n in self.nodes.items() if n.status.gpus}
 
+  def deny_boot(self, node, boot):
+    self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgpack.encode((node, boot)),))
+
   def revoke(self, node, boot):
     """Revoke durable ownership in the caller's transaction."""
     self.db.sql("DELETE FROM live_nodes WHERE id=? AND boot=?", (node, boot))
-    self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgpack.encode((node, boot)),))
+    self.deny_boot(node, boot)
     self.lose_trainers(node, boot)
 
   def forget(self, node, boot):
@@ -462,9 +445,9 @@ class Controller:
 
   def expire_nodes(self) -> None:
     now = monotonic()
-    for n, state in list(self.nodes.items()):
-      if state.until <= now:
-        self.expire_node(n, state.boot_id)
+    for name, lease in list(self.nodes.items()):
+      if lease.until <= now:
+        self.expire_node(name, lease.boot_id)
 
   def dispatch(self, node: str, boot: str, st: NodeStatus) -> NodePlan:
     if monotonic() >= self.plan_due:
@@ -537,8 +520,8 @@ class Controller:
   def fence(self, node, boot, *, register=False):
     self.expire_nodes()
     local = self.nodes.get(node)
-    with self.db:
-      active, denied = self.db.one(
+    with self.db as db:
+      active, denied = db.one(
         "SELECT (SELECT boot FROM live_nodes WHERE id=?), EXISTS(SELECT 1 FROM fenced WHERE boot_id IN (?,?))",
         (node, boot, msgpack.encode((node, boot))),
       )
@@ -556,8 +539,8 @@ class Controller:
       if active != boot:
         if generation:
           # The original startup packet may still be in transit after a disconnected first boot.
-          self.db.sql("INSERT OR IGNORE INTO fenced(boot_id) VALUES(?)", (msgpack.encode((node, process)),))
-        self.db.sql("INSERT INTO live_nodes VALUES(?,?)", (node, boot))
+          self.deny_boot(node, process)
+        db.sql("INSERT INTO live_nodes VALUES(?,?)", (node, boot))
     for old in retired:
       self.forget(node, old)
     # A registered boot has no capacity until its first inventory is accepted.
@@ -584,25 +567,25 @@ class Controller:
     now, mono = time.time(), monotonic()
     for sid in self.db.column("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,)):
       self.end_session(sid)
-    with self.db:
-      if self.db.one(f"SELECT 1 FROM accounts WHERE ({UNSETTLED}) AND (service!=seen OR lag>0) LIMIT 1"):
+    with self.db as db:
+      if db.one(f"SELECT 1 FROM accounts WHERE ({UNSETTLED}) AND (service!=seen OR lag>0) LIMIT 1"):
         service_budget(self, self.state(active=True), ())
-      self.db.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
+      db.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
       if mono >= self.gc_due:
         self.gc_due = mono + GC_S
-        self.db.sql(f"DELETE FROM replies WHERE NOT {LIVE_REPLY}", (now,))
+        db.sql(f"DELETE FROM replies WHERE NOT {LIVE_REPLY}", (now,))
         for table in ("dedup", "stability"):
-          self.db.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
-        self.db.expire_transfers(now)
+          db.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
+        db.expire_transfers(now)
         cutoff = now - SESSION_TTL
-        self.db.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
-        self.db.sql(
+        db.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
+        db.sql(
           "DELETE FROM training_runs WHERE 0<deleted_at AND deleted_at<=? AND session_id NOT IN (SELECT id FROM sessions)",
           (cutoff,),
         )
         self.queue.sample_replies.gc(now)
         for rid, s in list(self.samplers.items()):
           s.seen = {k: v for k, v in s.seen.items() if v[1] > now}
-          if 0 < s.deleted_at <= cutoff and not self.db.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
+          if 0 < s.deleted_at <= cutoff and not db.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
             del self.samplers[rid]
     return self.reconcile()

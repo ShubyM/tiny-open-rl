@@ -10,7 +10,7 @@ from msgspec import msgpack
 
 from tinyrl.control import samples
 from tinyrl.control.db import OWNER
-from tinyrl.types import SAVE_KINDS, Cmd, Op, Reply, StabSlice
+from tinyrl.types import SAVE_KINDS, Cmd, Op, Owner, Reply, StabSlice
 
 LIVE_REPLY = "(expires>? OR EXISTS(SELECT 1 FROM commands WHERE commands.id=replies.id))"
 COLUMNS = "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,0 AS attempt,0 AS sample"
@@ -26,7 +26,7 @@ class Sample:
   cost: int
   version: str | None
   clone: int
-  owner: tuple | None = None
+  owner: Owner | None = None
   block: tuple = ()
   claimed_at: float = 0
   attempt: int = 0
@@ -135,9 +135,6 @@ class CommandQueue:
     for session in self.sampling_sessions.values():
       yield from session.heads()
 
-  def queued(self, head, planned=()):
-    return self.sampling_sessions[head.run].queued(head.version, planned)
-
   def remove_sample(self, c):
     self.queued_bytes -= len(c.body)
     session = self.sampling_sessions[c.run]
@@ -171,23 +168,22 @@ class CommandQueue:
 
   def reclaim(self, node, boot, status=None):
     """Return unheld deliveries to the queue when a node can no longer start them."""
-    held, cancel = set(), []
-    if status:
-      for wid, worker in status.workers.items():
-        if not isinstance(worker.holding, dict):
-          held.update(worker.holding)  # Older nodes only report IDs.
-          continue
-        for req, attempt in worker.holding.items():
-          if self.claimed_sample(self.claimed_samples.get(req), (wid, node, boot), attempt):
-            held.add(req)
-          else:
-            cancel.append((wid, req, attempt))
+    workers = status.workers if status else {}
     staged = set(status.staged) | {None} if status and not status.draining else set()
     for req, c in list(self.claimed_samples.items()):
-      if c.owner[1:] == (node, boot) and req not in held and c.version not in staged:
+      if c.owner[1:] != (node, boot) or c.version in staged:
+        continue
+      worker = workers.get(c.owner[0])
+      if not worker or not worker.holds(c):
         del self.claimed_samples[req]
         c.owner, c.block, c.claimed_at, c.attempt = None, (), 0, c.attempt + 1
-    return tuple(cancel)
+    return tuple(
+      (wid, req, attempt)
+      for wid, worker in workers.items()
+      if isinstance(worker.holding, dict)
+      for req, attempt in worker.holding.items()
+      if not self.claimed_sample(self.claimed_samples.get(req), (wid, node, boot), attempt)
+    )
 
   def take_claim(self, req, owner, attempt):
     if session := self.sampling_sessions.get(req.partition("/")[0]):

@@ -69,6 +69,10 @@ CREATE TEMP VIEW trainers AS SELECT r.*,0 AS sample,
 """
 
 
+class SessionFinishedError(LookupError):
+  """An SDK session was explicitly closed by its client."""
+
+
 class Record(sqlite3.Row):
   """A query result exposes its named columns and the physical owner shared by runs and commands."""
 
@@ -197,16 +201,26 @@ class DB(sqlite3.Connection):
     tags = json.dumps(metadata) if metadata else None
     user = json.dumps(user_metadata) if user_metadata is not None else None
     fields = dict(sid=sid, seen=now, created=round(now, 6), project=project_id, name=display_name, tags=tags, user=user)
-    self.sql(
+    updated = self.sql(
       """INSERT INTO sessions(id,active,seen,created,project_id,display_name,meta,user_meta)
       VALUES(:sid,1,:seen,:created,coalesce(:project,'default'),:name,coalesce(:tags,'{}'),coalesce(:user,'{}'))
-      ON CONFLICT(id) DO UPDATE SET active=1,seen=:seen,finish_reason=NULL,project_id=coalesce(:project,project_id),
-      display_name=coalesce(:name,display_name),meta=coalesce(:tags,meta),user_meta=coalesce(:user,user_meta)""",
+      ON CONFLICT(id) DO UPDATE SET active=1,seen=:seen,project_id=coalesce(:project,project_id),
+      display_name=coalesce(:name,display_name),meta=coalesce(:tags,meta),user_meta=coalesce(:user,user_meta)
+      WHERE finish_reason IS NULL""",
       fields,
     )
+    if not updated.rowcount:
+      raise SessionFinishedError(sid)
+
+  def require_open_session(self, sid):
+    if sid and self.scalar("SELECT finish_reason FROM sessions WHERE id=?", (sid,)) is not None:
+      raise SessionFinishedError(sid)
 
   def finish_session(self, sid, reason):
-    self.sql("UPDATE sessions SET seen=0,finish_reason=? WHERE id=? AND active", (reason or "success", sid))
+    self.sql(
+      "UPDATE sessions SET seen=0,finish_reason=? WHERE id=? AND active AND finish_reason IS NULL",
+      (reason or "success", sid),
+    )
 
   def session_ids(self, limit, offset):
     query = "SELECT id FROM sessions ORDER BY created DESC,id LIMIT ? OFFSET ?"
@@ -222,7 +236,7 @@ class DB(sqlite3.Connection):
           session_id=sid,
           metadata=json.loads(row.meta),
           user_metadata=json.loads(row.user_meta),
-          live=time.time() - row.seen < 30,
+          live=bool(row.active) and row.finish_reason is None and time.time() - row.seen < 30,
           runs=sorted(trainers + samplers),
           training_run_ids=trainers,
           sampler_ids=samplers,
@@ -232,7 +246,7 @@ class DB(sqlite3.Connection):
     return json.loads(self.scalar("SELECT meta FROM sessions WHERE id=?", (sid,)) or "{}")
 
   def assign_project(self, sid, project):
-    return bool(self.sql("UPDATE sessions SET seen=?,project_id=? WHERE id=?", (time.time(), project, sid)).rowcount)
+    return bool(self.sql("UPDATE sessions SET project_id=? WHERE id=?", (project, sid)).rowcount)
 
   def put_checkpoint(self, checkpoint, run=None):
     if run is not None:

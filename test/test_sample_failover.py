@@ -5,19 +5,38 @@ from tinyrl.types import MAX_SEQS, Checkpoint, LocalWorker, NodeStatus, Op, Repl
 
 
 class TestSampleFailover(unittest.IsolatedAsyncioTestCase):
-  async def test_old_attempt_cannot_pin_a_new_delivery_on_a_draining_node(self):
+  async def test_legacy_report_from_another_worker_cannot_pin_a_delivery(self):
+    controller = Controller(":memory:")
+    self.addAsyncCleanup(controller.aclose)
+    req = controller.submit_command(Run("s", "base", 4, role=Role.SAMPLER), Op.SAMPLE, {})
+    [grant] = (await controller.take("east", "boot", NodeStatus(1))).grants
+
+    other = LocalWorker(current=grant.gpus, spec=grant.spec, holding=(req,))
+    await controller.take("east", "boot", NodeStatus(1, draining=True, workers={"other": other}))
+    [moved] = (await controller.take("west", "boot", NodeStatus(1))).grants
+    self.assertEqual((moved.work[0].request_id, moved.work[0].attempt), (req, 1))
+
+  async def test_old_attempt_cannot_suppress_replay_or_pin_a_delivery_during_drain(self):
     controller = Controller(":memory:")
     self.addAsyncCleanup(controller.aclose)
     run = Run("s", "base", 4, role=Role.SAMPLER)
     req = controller.submit_command(run, Op.SAMPLE, {})
     [first] = (await controller.take("east", "boot", NodeStatus(1))).grants
-    stale = LocalWorker(current=first.gpus, spec=first.spec, holding={req: 0})
     await controller.take("east", "boot", NodeStatus(1, draining=True))
-    idle = LocalWorker(current=first.gpus, spec=first.spec)
-    [retry] = (await controller.take("east", "boot", NodeStatus(1, workers={first.worker: idle}))).grants
-    self.assertEqual((retry.worker, retry.work[0].attempt), (first.worker, 1))
 
-    plan = await controller.take("east", "boot", NodeStatus(1, draining=True, workers={first.worker: stale}))
+    async def report(holding, *, draining=False):
+      worker = LocalWorker(current=first.gpus, spec=first.spec, holding=holding)
+      status = NodeStatus(1, draining=draining, workers={first.worker: worker})
+      return await controller.take("east", "boot", status)
+
+    [retry] = (await report({})).grants
+    self.assertEqual((retry.worker, retry.work[0].attempt), (first.worker, 1))
+    stale = await report({req: 0})
+    self.assertEqual(stale.cancel, ((first.worker, req, 0),))
+    self.assertEqual(stale.grants, [retry])
+    self.assertEqual((await report({req: 1})).grants, [])
+
+    plan = await report({req: 0}, draining=True)
     self.assertEqual(plan.cancel, ((first.worker, req, 0),))
     [moved] = (await controller.take("west", "boot", NodeStatus(1))).grants
     self.assertEqual((moved.work[0].request_id, moved.work[0].attempt), (req, 2))

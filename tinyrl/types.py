@@ -33,6 +33,10 @@ class DisplacedError(FencedError):
   """A different process took this node name; this daemon must exit."""
 
 
+def lost_model(run: str) -> KeyError:
+  return KeyError(f"model {run} lost its unsaved steps when its trainer stopped. Restore from a saved checkpoint.")
+
+
 def boot_epoch(boot: str) -> tuple[str, int]:
   """A normal process starts at zero; lease resets advance that same process's counter."""
   process, slash, counter = boot.rpartition("/")
@@ -206,6 +210,12 @@ class LocalWorker:
   pid: int | None = None
   spec: WorkerSpec | None = None
   offering: str | None = None  # The loaded run whose snapshot is ready for the controller to take.
+
+  def holds(self, call):
+    """Trainers and older samplers report IDs. Current samplers also identify the delivery."""
+    if isinstance(self.holding, dict):
+      return self.holding.get(call.id) == call.attempt
+    return call.id in self.holding
 
 
 @dataclass(frozen=True)

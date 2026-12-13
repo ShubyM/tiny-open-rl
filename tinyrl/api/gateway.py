@@ -1,15 +1,14 @@
-"""The Tinker HTTP API and the controller's typed `/internal/{method}` node RPC."""
+"""Tinker HTTP routes and the node daemon's msgpack RPC."""
 
 import asyncio
 import contextlib
-import sys
 import time
 import uuid
 from functools import partial
 
 import msgspec
 import uvicorn
-from fastapi import Body, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
@@ -17,9 +16,9 @@ from tinyrl import wire
 from tinyrl.api.resources import check_ttl, install_resources, required
 from tinyrl.control import estimator
 from tinyrl.control.controller import TICK_MS, Controller
-from tinyrl.control.db import COUNTERS
+from tinyrl.control.db import COUNTERS, SessionFinishedError
 from tinyrl.control.samples import QueueFullError, RequestGoneError
-from tinyrl.helpers import getenv
+from tinyrl.helpers import getenv, logger
 from tinyrl.types import SAVE_KINDS, DisplacedError, FencedError, NodeStatus, Op, Role, Run, parse_uri
 
 WAIT = getenv("WAIT", 30.0)  # how long retrieve_future waits for a reply; the SDK gives up after 45s
@@ -31,6 +30,7 @@ ERRORS = {
   FencedError: 409,
   DisplacedError: 410,
   RequestGoneError: 410,
+  SessionFinishedError: 410,
   QueueFullError: 429,
 }
 
@@ -73,15 +73,20 @@ class SamplingReq(BaseModel):
 
 
 def ckpt_uri(run: str, kind: str, name: str) -> str:
-  owner, cid = parse_uri(name if name.startswith("tinker://") else f"tinker://{run}/{kind}/{name}")
+  uri = name if name.startswith("tinker://") else f"tinker://{run}/{kind}/{name}"
+  _, cid = parse_uri(uri)
   if not cid.partition("/")[2]:
     raise ValueError(f"bad checkpoint name {name}")
-  return f"tinker://{owner}/{cid}"
+  return uri
 
 
-def install_methods(api: FastAPI, controller: Controller):
-
+def install_methods(api: APIRouter, controller: Controller, *, inference_only: bool):
   db = controller.db
+
+  async def reject_training():
+    raise HTTPException(403, "This gateway is reserved for inference. Send training requests to the batch gateway.")
+
+  training = APIRouter(dependencies=[Depends(reject_training)] if inference_only else [])
 
   def require_run(run_id):
     return required(controller.model(run_id) if run_id else None, f"no model {run_id}")
@@ -106,6 +111,7 @@ def install_methods(api: FastAPI, controller: Controller):
     session_meta = db.session_metadata(session_id) if session_id else {}
     account = str((source.account if source else "") or session_meta.get("openrl.account") or "")
     gpus = await asyncio.to_thread(estimator.gpus, base, "vllm")
+    db.require_open_session(session_id)
     sid = f"samp-{uuid.uuid4().hex[:12]}"
     exclusive = bool(source and source.exclusive)
     placement = dict(exclusive=exclusive, train_run=train_run_id, gpus=gpus, account=account)
@@ -124,36 +130,36 @@ def install_methods(api: FastAPI, controller: Controller):
     gpus = int(width)
     if gpus < 1:
       raise ValueError(f"openrl.gpus must be at least 1, got {gpus}")
+    db.require_open_session(session)
     exclusive, account = str(meta.get("openrl.exclusive")).lower() == "true", str(meta.get("openrl.account") or "")
     return Run(run_id, base_model, rank, session, None, lora, exclusive, gpus=gpus, account=account)
 
-  @api.post("/api/v1/create_custom_loss")
+  @training.post("/create_custom_loss")
   async def create_custom_loss(req: dict):
     req_id, _ = controller.create_custom_loss(req["session_id"], int(req["custom_loss_seq_id"]), req)
     return {"request_id": req_id}
 
-  @api.post("/api/v1/session_heartbeat")
+  @api.post("/session_heartbeat")
   async def session_heartbeat(session_id: str = Body(embed=True)):
     db.heartbeat_session(session_id)
     return {"type": "session_heartbeat"}
 
-  @api.post("/api/v1/create_model")
+  @training.post("/create_model")
   async def create_model(req: CreateModelReq):
     numbered = req.session_id and req.model_seq_id is not None
     run_id = f"{req.session_id}-{req.model_seq_id}" if numbered else str(uuid.uuid4())
     run = await make_trainer(run_id, req, req.base_model, req.lora_config or {})
     return submit(run, Op.CREATE_MODEL, {}, -1 if numbered else None)
 
-  @api.post("/api/v1/get_info")
+  @api.post("/get_info")
   async def get_info(req: ModelReq):
     rec = require_run(req.model_id)
-    base = rec.base
-    model = dict(model_name=base, tokenizer_id=base)
+    model = dict(model_name=rec.base, tokenizer_id=rec.base)
     return dict(
-      type="get_info", model_id=rec.id, model_name=base, is_lora=True, lora_rank=rec.rank or 16, model_data=model
+      type="get_info", model_id=rec.id, model_name=rec.base, is_lora=True, lora_rank=rec.rank or 16, model_data=model
     )
 
-  @api.post("/api/v1/forward_backward")
+  @training.post("/forward_backward")
   async def forward_backward(request: Request):
     body = await request.body()
     req = wire.parse(body)
@@ -170,7 +176,7 @@ def install_methods(api: FastAPI, controller: Controller):
       req.model_id, Op.FORWARD_BACKWARD, body, req.seq_id or None, wire.cost(req), uri=loss_id, stability_refs=refs
     )
 
-  @api.post("/api/v1/optim_step")
+  @training.post("/optim_step")
   async def optim_step(model_id: str = Body(), seq_id: int | None = Body(None), adam_params: dict = Body({})):
     return submit(model_id, Op.OPTIM_STEP, {"adam_params": adam_params}, seq_id)
 
@@ -182,7 +188,8 @@ def install_methods(api: FastAPI, controller: Controller):
     step = req.sampling_session_seq_id if req.sampling_session_seq_id is not None else req.seq_id
     name = req.path or f"step-{step if step is not None else time.time_ns()}"
     ttl = req.ttl_seconds if req.ttl_seconds is not None or owned else CKPT_TTL or None
-    args, sampler = {"uri": ckpt_uri(req.model_id, SAVE_KINDS[op], name), "ttl_seconds": check_ttl(ttl)}, None
+    args = {"uri": ckpt_uri(req.model_id, SAVE_KINDS[op], name), "ttl_seconds": check_ttl(ttl)}
+    sampler = None
     if owned:
       source = require_run(req.model_id)
       sampler = await make_sampler(source.base, args["uri"], source.session, producer=source)
@@ -190,9 +197,9 @@ def install_methods(api: FastAPI, controller: Controller):
     return submit(req.model_id, op, args, req.seq_id, sampler=sampler)
 
   for op in SAVE_KINDS:
-    api.post(f"/api/v1/{op}", name=op)(partial(save_weights, op))
+    training.post(f"/{op}", name=op)(partial(save_weights, op))
 
-  @api.post("/api/v1/load_weights")
+  @training.post("/load_weights")
   async def load_weights(req: LoadWeightsReq):
     model_id, seq_id = req.model_id, req.seq_id
     target = model_id
@@ -212,7 +219,7 @@ def install_methods(api: FastAPI, controller: Controller):
     uri = ckpt_uri(model_id, "weights", req.path)
     return submit(target, Op.LOAD_WEIGHTS, {"uri": uri, "optimizer": req.optimizer}, seq_id, uri=uri)
 
-  @api.post("/api/v1/weights_info")
+  @api.post("/weights_info")
   async def weights_info(tinker_path: str = Body(embed=True)):
     meta = ckpt.meta if (ckpt := db.get_checkpoint(tinker_path)) else {}
     if "base" not in meta:
@@ -222,23 +229,25 @@ def install_methods(api: FastAPI, controller: Controller):
       meta.get("flags", {}) if rank else {}
     )
 
-  @api.post("/api/v1/delete_model")
+  @training.post("/delete_model")
   async def delete_model(req: ModelReq):
     submit(req.model_id, Op.DELETE_MODEL, {}, req.seq_id)
     return {"status": "ok"}
 
-  @api.post("/api/v1/retrieve_future")
+  api.include_router(training)
+
+  @api.post("/retrieve_future")
   async def retrieve_future(request_id: str = Body(embed=True)):
     if (reply := await controller.wait_for_reply(request_id, WAIT)) is None:
       return {"type": "try_again", "request_id": request_id, "queue_state": controller.queue_state(request_id)}
     return Response(reply.body, media_type=reply.content_type)
 
-  @api.post("/api/v1/cancel_future")
+  @api.post("/cancel_future")
   async def cancel_future(request_id: str = Body(embed=True)):
     controller.cancel_request(request_id)
     return {"status": "ok"}
 
-  @api.post("/api/v1/retrieve_futures")
+  @api.post("/retrieve_futures")
   async def retrieve_futures(req: dict):
     target = req.get("target") or {}
     if not (sid := target.get("sampling_session_id")):
@@ -249,7 +258,7 @@ def install_methods(api: FastAPI, controller: Controller):
     items, cursor = await controller.retrieve_futures(sid, clone, after, timeout, retrieved)
     return {"completions": items, "cursor": cursor}
 
-  @api.post("/api/v1/create_sampling_session")
+  @api.post("/create_sampling_session")
   async def create_sampling_session(req: SamplingReq):
     run = req.sampling_session_id and controller.model(req.sampling_session_id)
     if not run:
@@ -257,12 +266,12 @@ def install_methods(api: FastAPI, controller: Controller):
       controller.create_run(run)
     return {"type": "create_sampling_session", "sampling_session_id": run.id}
 
-  @api.post("/api/v1/join_sampling_session")
+  @api.post("/join_sampling_session")
   async def join_sampling_session(req: SamplingReq):
     require_run(req.sampling_session_id)
     return dict(type="join_sampling_session", client_counter=controller.join_sampling_session(req.sampling_session_id))
 
-  @api.post("/api/v1/asample")
+  @api.post("/asample")
   async def asample(request: Request):
     body = msgspec.json.decode(await request.body())
     job = wire.sample_options(body)
@@ -272,7 +281,9 @@ def install_methods(api: FastAPI, controller: Controller):
     return {"request_id": req_id, "sample_sequence_ids": [f"{req_id}:{i}" for i in range(job.num_samples)]}
 
 
-def app(controller: Controller | None = None, *, control: bool = False, store=None) -> FastAPI:
+def app(
+  controller: Controller | None = None, *, control: bool = False, store=None, inference_only: bool = False
+) -> FastAPI:
   if controller is None:
     controller = Controller()
 
@@ -283,7 +294,7 @@ def app(controller: Controller | None = None, *, control: bool = False, store=No
         try:
           controller.maintain()
         except Exception as exc:
-          print(f"controller maintain failed: {exc!r}", file=sys.stderr, flush=True)
+          logger.warning(f"controller maintain failed: {exc!r}")
         await asyncio.sleep(TICK_MS / 1000)
 
     maint = asyncio.create_task(maintain_loop())
@@ -297,8 +308,10 @@ def app(controller: Controller | None = None, *, control: bool = False, store=No
       await controller.aclose()
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
-  transfers = api.state.transfers = install_resources(api, controller, store=store)
-  install_methods(api, controller)
+  sdk = APIRouter(prefix="/api/v1")
+  transfers = api.state.transfers = install_resources(sdk, controller, store=store)
+  install_methods(sdk, controller, inference_only=inference_only)
+  api.include_router(sdk)
   for exc, code in ERRORS.items():
     api.add_exception_handler(exc, lambda _, err, c=code: JSONResponse({"error": f"{type(err).__name__}: {err}"}, c))
 
@@ -311,11 +324,11 @@ def app(controller: Controller | None = None, *, control: bool = False, store=No
   @api.get("/api/v1/scheduling")
   async def scheduling():
     nodes = controller.live_nodes()
-    return {"nodes": nodes, "state": controller.state().describe(nodes)}
+    return {"nodes": nodes, "state": controller.state().describe(nodes), "inference_only": inference_only}
 
   api.get("/api/v1/healthz")(lambda: {"status": "ok"})
   api.post("/api/v1/telemetry")(lambda: {"status": "accepted"})
-  training = dict(parallel_fwdbwd_chunks=False, custom_loss_server_side=True)
+  training = dict(parallel_fwdbwd_chunks=False, custom_loss_server_side=not inference_only)
   sampling = dict(sample_use_retrieve_futures=True, sample_join_sampling_session=True)
   api.post("/api/v1/client/config")(lambda: training | sampling)
   api.post("/api/v1/client/dynamic_config")(lambda: {"sample_cancel_enabled": True})
@@ -352,7 +365,8 @@ def app(controller: Controller | None = None, *, control: bool = False, store=No
 
 
 def main():
-  uvicorn.run(app(control=True), host="0.0.0.0", port=getenv("PORT", 8000))
+  gateway = app(control=True, inference_only=bool(getenv("INFERENCE_ONLY", 0)))
+  uvicorn.run(gateway, host="0.0.0.0", port=getenv("PORT", 8000))
 
 
 if __name__ == "__main__":

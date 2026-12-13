@@ -1,7 +1,4 @@
-"""A synchronous model process. The node sends commands and publishes the returned replies and checkpoint metadata.
-
-Model tensors, optimizer state and checkpoint I/O stay here. Only request bytes, reply bytes and checkpoint references cross the local socket.
-"""
+"""Trainer command loop. Tensors stay on the worker, and only replies and checkpoint references go to the node."""
 
 import contextlib
 import json
@@ -15,7 +12,7 @@ import torch.distributed as dist
 from tinyrl import wire
 from tinyrl.helpers import span
 from tinyrl.storage.store import Store
-from tinyrl.types import SAVE_KINDS, Checkpoint, Cmd, Completion, Op, Reply, Run
+from tinyrl.types import SAVE_KINDS, Checkpoint, Cmd, Completion, Op, Reply, Run, lost_model
 from tinyrl.workers.model import CheckpointWriteError, GradientRecoveryError, Model
 
 RECOVERABLE_ERRORS = (ValueError, KeyError, GradientRecoveryError, CheckpointWriteError)
@@ -60,25 +57,30 @@ class Trainer:
   def load_run(self, run: Run | str, version: str | None, optimizer: bool, gradients: bool) -> None:
     self.call_model("restore_checkpoint", run, self.store.weight_files(version), optimizer, gradients)
 
+  def prepare_run(self, cmd: Cmd):
+    """Discard stale weights before restoring the controller's snapshot."""
+    rid, run, snapshot = cmd.run, cmd.model, cmd.snapshot
+    if run and run.id != rid:
+      raise ValueError(f"run {run.id} does not match command for {rid}")
+    # Keep only the receipt here so drop_run can free the previous tensors before restore.
+    receipt = getattr(self.model.runs.get(rid), "receipt", None)
+    if snapshot and (not receipt or receipt.snapshot != snapshot):
+      self.drop_run(rid)
+    if rid in self.model.runs or cmd.op in (Op.CREATE_MODEL, Op.LOAD_WEIGHTS, Op.DELETE_MODEL):
+      return
+    if not snapshot:
+      raise lost_model(rid)
+    self.load_run(run or rid, snapshot, optimizer=True, gradients=True)
+    self.model.runs[rid].observe(snapshot=snapshot)
+
   @span("trainer.execute")
   def execute(self, cmd: Cmd) -> Completion:
-    op, rid, run, snapshot = cmd.op, cmd.run, cmd.model, cmd.snapshot
+    op, rid, run = cmd.op, cmd.run, cmd.model
     reply, checkpoint = None, None
     try:
-      if run and run.id != rid:
-        raise ValueError(f"run {run.id} does not match command for {rid}")
-      # Holding only the receipt releases a stale run's tensors before its replacement allocates weights.
-      receipt = getattr(self.model.runs.get(rid), "receipt", None)
-      if snapshot and (receipt is None or receipt.snapshot != snapshot):
-        self.drop_run(rid)
-      if rid not in self.model.runs and op not in (Op.CREATE_MODEL, Op.LOAD_WEIGHTS):
-        if op == Op.DELETE_MODEL:
-          return Completion(Reply.json(type=op, model_id=rid))
-        if not snapshot:
-          raise KeyError(f"model {rid} lost its unsaved steps when its trainer stopped; call load_state")
-        self.load_run(run or rid, snapshot, optimizer=True, gradients=True)
-        self.model.runs[rid].observe(snapshot=snapshot)
-
+      self.prepare_run(cmd)
+      if op == Op.DELETE_MODEL and rid not in self.model.runs:
+        return Completion(Reply.json(type=op, model_id=rid))
       if op == Op.FORWARD_BACKWARD:
         logprobs, metrics = self.call_model("forward_request", cmd, self.store.root, self.store.cache_root)
         reply = Reply(True, wire.PROTO, wire.output(logprobs, metrics))

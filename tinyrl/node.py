@@ -16,7 +16,7 @@ from time import monotonic
 import msgspec
 
 from tinyrl import types
-from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, span
+from tinyrl.helpers import DEBUG, LEASE_MS, SWEEP_S, getenv, logger, span
 from tinyrl.storage.store import Store
 from tinyrl.types import Charge, Cmd, Completion, DetachRun, NodePlan, NodeStatus, Release, Reply, WorkerSpec
 from tinyrl.workers.accounting import GpuTimer
@@ -28,7 +28,7 @@ GPUS, DRAIN_S, TICK, SWEEP_GRACE_S = getenv("GPUS", 1), getenv("DRAIN_S", 20.0),
 
 def gpu_memory_mib() -> int:
   if override := getenv("GPU_MEMORY_MIB", 0):
-    return int(override)
+    return override
   with suppress(OSError, subprocess.SubprocessError, ValueError):
     cmd = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits", "-i", "0"]
     return int(subprocess.check_output(cmd, timeout=2, stderr=subprocess.DEVNULL))
@@ -73,9 +73,13 @@ class Worker:
   def failed(self):
     return self.broken or ((proc := getattr(self.model, "proc", None)) is not None and proc.poll() is not None)
 
-  def observe(self, now: float, reported=(), *, holding=None) -> types.LocalWorker:
+  def active(self):
+    # Maintenance starts only on idle workers.
+    return (self.maintenance,) if self.maintenance else self.tasks.values()
+
+  def observe(self, now: float, holding=None) -> types.LocalWorker:
     if holding is None:
-      holding = {rid: attempt for rid, attempt in self.tasks if rid not in reported}
+      holding = dict(self.tasks.keys())
     return types.LocalWorker(
       current=self.block,
       bound=self.bound,
@@ -123,7 +127,7 @@ class Worker:
         self.block, self.resumed_at = (), None
         return
       except Exception as exc:
-        print(f"{self.id} could not close, retrying: {exc!r}", file=sys.stderr, flush=True)
+        logger.warning(f"{self.id} could not close, retrying: {exc!r}")
         await asyncio.sleep(min(0.05, TICK))
 
   async def share(self, key, start, charge: Charge | None = None) -> None:
@@ -155,11 +159,12 @@ class Worker:
         charge.gpu_ms += call.charge.gpu_ms / call.users
 
   async def sample(self, cmd: Cmd, store: Store, folder: str | None, charge: Charge) -> Reply:
-    name = cmd.version.partition("@")[0] if cmd.version else None
+    version = cmd.version
+    name = version.partition("@")[0] if version else None
     if name or not self.spec.lora:
       try:
-        if cmd.version and (not folder or not os.path.isdir(folder)):
-          folder, _ = await to_thread(store.local_folder, cmd.version)
+        if version and (not folder or not os.path.isdir(folder)):
+          folder, _ = await to_thread(store.local_folder, version)
         checkpoint = folder or self.spec.base, name
         await self.share(checkpoint, lambda: self.model.load(checkpoint), charge)
       except Exception as exc:
@@ -199,21 +204,21 @@ class NodeDaemon:
     self.gpu_mib = gpu_memory_mib() if gpu_mib is None else gpu_mib
     self.workers, self.staging, self.wanted = {}, {}, set()
     self.draining = False
-    self.last_ok, self.lag, self.swept, self.sweeping, self.next_wake = monotonic(), 0.0, 0.0, None, None
+    self.last_ok, self.lag = monotonic(), 0.0
+    self.swept, self.sweeping, self.next_wake = 0.0, None, None
 
   def begin_drain(self):
     self.draining = True
 
   def active(self):
     """Keep completed calls active until acknowledged."""
-    active = list(self.staging.values())
-    for w in self.workers.values():
-      # Maintenance starts only on idle workers.
-      active.extend((w.maintenance,) if w.maintenance else w.tasks.values())
-    return active
+    tasks = list(self.staging.values())
+    for worker in self.workers.values():
+      tasks.extend(worker.active())
+    return tasks
 
   def busy(self):
-    return bool(self.active())
+    return bool(self.staging) or any(w.active() for w in self.workers.values())
 
   def open_trainer(self, worker_id: str, width: int, env: dict[str, str]) -> Process:
     dist = ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={width}"] if width > 1 else []
@@ -254,7 +259,7 @@ class NodeDaemon:
     except Exception as exc:
       if rid in w.loaded and not w.failed and not getattr(w.model, "broken", False):
         w.loaded[rid] = w.loaded.pop(rid)  # Give siblings their turn before retrying a failed save.
-        print(f"{w.id} could not detach {rid}, retrying: {exc!r}", file=sys.stderr, flush=True)
+        logger.warning(f"{w.id} could not detach {rid}, retrying: {exc!r}")
         await asyncio.sleep(TICK)
       else:
         w.broken = True
@@ -266,15 +271,15 @@ class NodeDaemon:
       await to_thread(self.store.local_folder, version)
     except Exception as exc:
       if DEBUG:
-        print(f"{self.id} retrying checkpoint {version}: {exc!r}", file=sys.stderr, flush=True)
+        logger.warning(f"{self.id} retrying checkpoint {version}: {exc!r}")
       await asyncio.sleep(TICK)
     finally:
       self.staging.pop(version, None)
 
   def apply(self, plan):
     self.next_wake = None if plan.wake_after is None else monotonic() + plan.wake_after
-    samples = (i for g in plan.grants if g.spec.sampler for i in g.work)
-    self.wanted = set(plan.stage) | {i.version for i in samples if i.version}
+    samples = (c for g in plan.grants if g.spec.sampler for c in g.work)
+    self.wanted = set(plan.stage) | {c.version for c in samples if c.version}
     ready = {v: path for v in self.wanted if (path := self.store.cached_folder(v))}
     if not self.draining:
       for v in self.wanted - ready.keys() - self.staging.keys():
@@ -297,7 +302,7 @@ class NodeDaemon:
         continue  # Waiting for the controller to accept the previous offer.
       if action == Release.PARK and (not w.block or w.spec.exclusive):
         continue
-      if action and not w.tasks and not w.maintenance:
+      if action and not w.active():
         w.maintenance = create_task(self.transition(w, action))
 
   def admit(self, grants, ready):
@@ -338,7 +343,7 @@ class NodeDaemon:
         else:
           completed.append((wid, rid, result))
           remaining -= len(result.reply.body)
-      workers[wid] = w.observe(start, holding=holding)
+      workers[wid] = w.observe(start, holding)
     staged = tuple(v for v in self.wanted if self.store.cached_folder(v))
     return NodeStatus(self.gpus, self.draining, self.lag, workers, staged, due, tuple(completed))
 
@@ -387,7 +392,7 @@ class NodeDaemon:
       while True:
         if self.draining:
           end = end or monotonic() + DRAIN_S
-          if not self.workers and not self.staging or monotonic() >= end:
+          if (not self.workers and not self.staging) or monotonic() >= end:
             break
         if not await self.step_once(wait_ms=int(TICK * 1000)):
           await asyncio.sleep(min(0.1, TICK))

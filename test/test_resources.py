@@ -117,6 +117,28 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       self.controller.db.put_checkpoint(checkpoint)
       self.assertEqual(self.controller.db.get_checkpoint(checkpoint.uri), checkpoint)
 
+  async def test_training_page_batches_checkpoint_reads_across_runs(self):
+    db = self.controller.db
+    for i in range(5):
+      self.controller.create_run(Run(f"r{i}", "base", 2))
+      for kind in ("weights", "sampler_weights"):
+        db.put_checkpoint(Checkpoint(f"tinker://r{i}/{kind}/current", f"v{i}", i, 10))
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+      page = (await self.http.get("training_runs", params={"limit": 3, "offset": 1})).json()
+    finally:
+      db.set_trace_callback(None)
+
+    rows = page["training_runs"]
+    self.assertEqual(len(rows), 3)
+    for row in rows:
+      rid = row["training_run_id"]
+      self.assertEqual(row["last_checkpoint"]["tinker_path"], f"tinker://{rid}/weights/current")
+      self.assertEqual(row["last_sampler_checkpoint"]["tinker_path"], f"tinker://{rid}/sampler_weights/current")
+    # One count, one page and one metadata lookup regardless of how many runs the page contains.
+    self.assertLessEqual(sum(sql.startswith("SELECT") for sql in statements), 3)
+
   async def test_training_page_reads_its_latest_checkpoint_from_the_same_snapshot(self):
     other = Controller(str(self.path / "tinyrl.db"))
     self.addAsyncCleanup(other.aclose)

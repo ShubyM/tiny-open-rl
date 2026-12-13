@@ -1,7 +1,4 @@
-"""The Tinker wire format.
-
-forward_backward and SampleResponse travel as protobuf end to end: the gateway forwards the bytes untouched, and the workers read or write tensors straight to them. Every other call is JSON.
-"""
+"""Tinker codecs. Forward/backward calls and sample responses use protobuf. Other SDK calls use JSON."""
 
 import struct
 import sys
@@ -13,6 +10,7 @@ from typing import Literal
 import msgspec
 import numpy as np
 from google.protobuf.message import DecodeError
+from numpy.typing import NDArray
 
 from tinyrl.proto import tinker_public_pb2 as pb
 
@@ -32,23 +30,23 @@ Span = pb.PromptProvenanceSpan | SampledSpan
 
 @dataclass(frozen=True)
 class Datum:
-  tokens: np.ndarray
-  inputs: dict[str, np.ndarray]
+  tokens: NDArray
+  inputs: dict[str, NDArray]
   model_spans: tuple[Span, ...] = ()
   loss_spans: tuple[Span, ...] = ()
-  sampled_heads: tuple[tuple[int, np.ndarray, np.ndarray], ...] = ()  # start, token IDs and logprobs from the sampler
+  sampled_heads: tuple[tuple[int, NDArray, NDArray], ...] = ()  # start, token IDs and logprobs from the sampler
 
 
 def array_bytes(values, dtype):
   return np.asarray(values, dtype).tobytes()
 
 
-def pack_stability(ids: np.ndarray, lps: np.ndarray) -> bytes:
+def pack_stability(ids: NDArray, lps: NDArray) -> bytes:
   shape = struct.pack("<II", *ids.shape)
   return shape + array_bytes(ids, np.int32) + array_bytes(lps, np.float32)
 
 
-def unpack_stability(raw: bytes | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def unpack_stability(raw: bytes | NDArray) -> tuple[NDArray, NDArray]:
   n, k = struct.unpack("<II", raw[:8])
   ids = np.frombuffer(raw, np.int32, n * k, 8).reshape(n, k)
   lps = np.frombuffer(raw, np.float32, n * k, 8 + 4 * n * k).reshape(n, k)
@@ -98,7 +96,7 @@ def chunk_tokens(chunk: pb.Chunk) -> bytes:
   return raw
 
 
-def loss_input(tensor: pb.Tensor) -> np.ndarray:
+def loss_input(tensor: pb.Tensor) -> NDArray:
   if tensor.WhichOneof("encoding") == "sparse_csr":
     raise ValueError("sparse tensors are not supported")
   if len(tensor.shape) > 2:
@@ -121,8 +119,8 @@ def loss_config(req: pb.ForwardBackwardRequest) -> dict[str, float | str]:
 # ***** outputs *****
 
 
-def output(logprobs: list[np.ndarray], metrics: dict[str, float]) -> bytes:
-  """Pack each datum's logprobs into a ForwardBackwardOutput: one ArrayRecord per distinct trailing shape, sliced apart by byte offsets."""
+def output(logprobs: list[NDArray], metrics: dict[str, float]) -> bytes:
+  """Adjacent datums with matching trailing shapes share one ArrayRecord with byte offsets."""
   out = pb.ForwardBackwardOutput(loss_fn_output_type="ArrayRecord", metrics=metrics)
   for trailing, group in groupby(logprobs, key=lambda x: x.shape[1:]):
     chunk = list(group)
@@ -148,12 +146,19 @@ class Out:
   prompt: list[dict[int, float] | None]
 
 
-def topk(rows: list[dict[int, float] | None], k: int) -> tuple[np.ndarray, np.ndarray]:
-  ids = np.zeros((len(rows), k), np.int32)
-  scores = np.full((len(rows), k), MASK_LOGPROB, np.float32)
+def empty_scores(shape, dtype=np.int32):
+  return np.zeros(shape, dtype), np.full(shape, MASK_LOGPROB, np.float32)
+
+
+def ranked(row):
+  return sorted(row.items(), key=itemgetter(1), reverse=True)
+
+
+def topk(rows: list[dict[int, float] | None], k: int) -> tuple[NDArray, NDArray]:
+  ids, scores = empty_scores((len(rows), k))
   for i, row in enumerate(rows):
     if row and k:
-      choices = sorted(row.items(), key=itemgetter(1), reverse=True)[:k]
+      choices = ranked(row)[:k]
       ids[i, : len(choices)], scores[i, : len(choices)] = zip(*choices)
   return ids, scores
 
@@ -177,7 +182,7 @@ class TargetTokens(msgspec.Struct):
       return
     if crow is None or col is None or len(crow) != rows + 1 or len(col) != count:
       raise ValueError("invalid CSR dimensions in target_prompt_logprobs")
-    if crow[0] or crow[-1] != count or any(a > b for a, b in pairwise(crow)) or any(i < 0 or i >= width for i in col):
+    if crow[0] or crow[-1] != count or any(a > b for a, b in pairwise(crow)) or any(not 0 <= i < width for i in col):
       raise ValueError("invalid CSR indices in target_prompt_logprobs")
 
   def scores(self, prompt_rows):
@@ -201,20 +206,20 @@ class TargetTokens(msgspec.Struct):
 
 def encode_prompt_alt(
   k: int, prompt_len: int, prompt_rows: list[dict[int, float] | None], seed: int | None
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[NDArray, NDArray]:
   n = max(0, prompt_len - 1)
   rng = np.random.default_rng(seed)
-  toks, lps = np.zeros((n, k), np.int32), np.full((n, k), MASK_LOGPROB, np.float32)
+  toks, lps = empty_scores((n, k))
   for r, row in enumerate(prompt_rows[1:prompt_len]):
     if row:
-      ids, scores = zip(*sorted(row.items(), key=itemgetter(1), reverse=True))
+      ids, scores = zip(*ranked(row))
       weights = np.exp(np.asarray(scores, np.float64) - max(scores))
       picks = rng.choice(len(ids), size=k, p=weights / weights.sum())
       toks[r], lps[r] = np.take(ids, picks), np.take(scores, picks)
   return toks, lps
 
 
-def pack_topk(dst, topk: tuple[np.ndarray, np.ndarray]) -> None:
+def pack_topk(dst, topk: tuple[NDArray, NDArray]) -> None:
   ids, lps = topk
   dst.length, dst.k = ids.shape
   dst.token_ids = array_bytes(ids, np.int32)
@@ -277,15 +282,16 @@ def sample_options(body: dict) -> SampleJob:
 
 
 def sample_output(job: SampleJob | dict, out: Out, stability: list[bytes] | None = None) -> bytes:
-  """Serialize the engine's sequences once; requested stability blobs reuse the same sorted token heads."""
+  """Sort each token head once for both the SDK and any stability record."""
   job = msgspec.convert(job, type=SampleJob) if isinstance(job, dict) else job
   response = pb.SampleResponse()
   k = job.topk_sample
   recorded = max((len(row) for seq in out.seqs for row in seq.top if row), default=1) if stability is not None else 0
+  width = max(k, recorded)
   for s in out.seqs:
     seq = response.sequences.add(stop_reason=pb.STOP_REASON_STOP if s.stop else pb.STOP_REASON_LENGTH)
     seq.tokens, seq.logprobs = array_bytes(s.tokens, np.int32), array_bytes(s.logprobs, np.float32)
-    if width := max(k, recorded):
+    if width:
       ids, lps = topk(s.top, width)
       if k:
         pack_topk(seq.topk_sampled_logprobs, (ids[:, :k], lps[:, :k]))
@@ -296,7 +302,7 @@ def sample_output(job: SampleJob | dict, out: Out, stability: list[bytes] | None
   first = len(prompt) - last_n if last_n else 1
   rows = [r if i >= first else None for i, r in enumerate(out.prompt)]
   if job.prompt_logprobs:
-    response.prompt_logprobs = np.asarray([r[t] if r else np.nan for r, t in zip(rows, prompt)], np.float32).tobytes()
+    response.prompt_logprobs = array_bytes([r[t] if r else np.nan for r, t in zip(rows, prompt)], np.float32)
   if job.topk_prompt:
     pack_topk(response.topk_prompt_logprobs, topk(rows, job.topk_prompt))
   if job.target_prompt_logprobs:

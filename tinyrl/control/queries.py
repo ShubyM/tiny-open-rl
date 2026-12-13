@@ -111,17 +111,19 @@ def training_runs(db, run_id=None, project=None, limit=20, offset=0):
   # At equal timestamps, the single-run response uses insertion order and the list uses URI order.
   tie_break = "c.rowid" if run_id else "c.uri DESC"
 
-  def latest_checkpoint(run, folder):
-    checkpoint = db.one(
-      f"""SELECT c.* FROM checkpoints c INDEXED BY sdk_checkpoint_owner
-          WHERE c.run_id=:run AND instr(c.uri,:prefix)=1 AND {VISIBLE_CHECKPOINT}
-          ORDER BY c.time DESC,{tie_break} LIMIT 1""",
-      {"run": run, "prefix": f"tinker://{run}/{folder}", "now": now},
-    )
-    return checkpoint_doc(checkpoint, now) if checkpoint else None
+  def latest(folder):
+    return f"""(SELECT c.uri FROM checkpoints c INDEXED BY sdk_checkpoint_owner
+      WHERE c.run_id=r.id AND instr(c.uri,'tinker://'||r.id||'/{folder}/')=1 AND {VISIBLE_CHECKPOINT}
+      ORDER BY c.time DESC,{tie_break} LIMIT 1)"""
 
-  fields = "r.id,r.base_model,r.account,r.rank,r.status,r.owner_wid,r.created,s.user_meta,s.meta"
+  fields = f"""r.id,r.base_model,r.account,r.rank,r.status,r.owner_wid,r.created,s.user_meta,s.meta,
+    {latest("weights")} AS weights,{latest("sampler_weights")} AS sampler"""
   with page(db, fields, source, "r.created DESC,r.id", params, limit, offset) as (rows, cursor):
+    # Fetch metadata for the whole page in the same read transaction.
+    rows = rows.fetchall()
+    uris = [uri for row in rows for uri in (row.weights, row.sampler) if uri]
+    query = "SELECT c.* FROM checkpoints c WHERE uri IN (SELECT value FROM json_each(?))"
+    docs = {c.uri: checkpoint_doc(c, now) for c in db.sql(query, (json.dumps(uris),))} if uris else {}
     runs = [
       {
         "training_run_id": row.id,
@@ -131,8 +133,8 @@ def training_runs(db, run_id=None, project=None, limit=20, offset=0):
         "lora_rank": row.rank or None,
         "corrupted": row.status == "lost" or (row.status == "live" and row.owner_wid is None),
         "last_request_time": iso(row.created or now),
-        "last_checkpoint": latest_checkpoint(row.id, "weights/"),
-        "last_sampler_checkpoint": latest_checkpoint(row.id, "sampler_weights/"),
+        "last_checkpoint": docs.get(row.weights),
+        "last_sampler_checkpoint": docs.get(row.sampler),
         "user_metadata": stored_metadata(row.user_meta, row.meta),
       }
       for row in rows
