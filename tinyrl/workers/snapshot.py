@@ -1,12 +1,10 @@
-"""Snapshots of an asleep vLLM server, so a sampler starts in seconds instead of booting vLLM. The first start of a configuration boots vLLM, puts it to sleep at level 2 (weights and KV cache dropped), and saves its processes with CRIU’s CUDA plugin. Later starts restore that image onto their own GPU, in their own pid, network and mount namespaces, and reload the weights."""
-
-from __future__ import annotations
+"""Cache a sleeping vLLM server without weights or KV data. Each restore gets private PID, network and
+mount namespaces. The engine reloads weights on its assigned GPU before serving requests.
+"""
 
 import asyncio
 import contextlib
-import functools
 import glob
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -14,41 +12,42 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from functools import cache
+from itertools import pairwise
 from pathlib import Path
 
-from tinyrl.helpers import atomic_dir
+from tinyrl.helpers import atomic_dir, cache_key
 
 RUN = "/run/tinyrl-vllm"  # each server's socket and log, private to every restored copy
-# CRIU can't save an io_uring, and uvloop's bundled libuv opens one for every loop: run vLLM's server on asyncio instead
+# CRIU cannot save uvloop's io_uring. Use asyncio while capturing the server.
 SITECUSTOMIZE = "import asyncio, uvloop\nuvloop.run, uvloop.new_event_loop, uvloop.install = asyncio.run, asyncio.new_event_loop, lambda: None\n"
 ENV = {"VLLM_HOST_IP": "127.0.0.1", "GLOO_SOCKET_IFNAME": "lo"}  # a restored copy has only loopback
-# --shell-job: permit a server's process group to be restored into its namespaces
 CRIU = ["--shell-job", "--file-locks", "--link-remap", "--tcp-established", "-W", "/tmp", "-v1"]
-# a restored copy's own pids, network and mounts, all ended by a kill of unshare
+# Killing unshare ends the whole namespace, including detached children.
 UNSHARE = ["unshare", "--kill-child", "--pid", "--net", "--mount", "--mount-proc", "--propagation", "private"]
 
 
 def site() -> str:
-  """A folder to put first on a vLLM server's PYTHONPATH."""
-  os.makedirs(f"{RUN}/site", exist_ok=True)
-  with open(f"{RUN}/site/sitecustomize.py", "w") as f:
-    f.write(SITECUSTOMIZE)
-  return f"{RUN}/site"
+  folder = Path(RUN, "site")
+  folder.mkdir(parents=True, exist_ok=True)
+  (folder / "sitecustomize.py").write_text(SITECUSTOMIZE)
+  return str(folder)
 
 
 def run(*args: str, log: str = "", env=None) -> None:
-  """Run a command; a failure carries the end of its log, which is where CRIU writes its errors."""
+  """Attach the final CRIU log lines to a failure."""
   if subprocess.run(args, env=env, stdout=subprocess.DEVNULL).returncode:
-    tail = open(log, errors="replace").readlines()[-6:] if os.path.exists(log) else []
-    raise RuntimeError(f"{args[0]} {args[1]} failed: {''.join(tail).strip()}")
+    tail = Path(log).read_text(errors="replace").splitlines()[-6:] if Path(log).is_file() else []
+    detail = "\n".join(tail).strip()
+    raise RuntimeError(f"{args[0]} {args[1]} failed: {detail}")
 
 
-@functools.cache
+@cache
 def runtime():
   """The CRIU binary and the CUDA plugin must come from the same installation."""
   plugin_dir = os.environ.get("CRIU_CUDA_PLUGIN_DIR", "/usr/local/lib/criu")
   version = subprocess.check_output(["criu", "--version"], text=True).splitlines()[0].split()[-1]
-  if not os.path.isfile(os.path.join(plugin_dir, "cuda_plugin.so")):
+  if not Path(plugin_dir, "cuda_plugin.so").is_file():
     raise RuntimeError(f"missing CUDA plugin for CRIU {version} in {plugin_dir}")
   return version, plugin_dir
 
@@ -70,7 +69,7 @@ def key(args: list[str], visible: str) -> str:
     raise RuntimeError("CRIU's CUDA plugin requires a native Linux NVIDIA driver")
   model = gpu_info(visible, "driver_version,name")
   identity = ["cuda-plugin-v1", version, args, importlib.metadata.version("vllm"), model]
-  return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+  return cache_key(json.dumps(identity))
 
 
 def legacy_criu(action, folder, *flags, env, mapping="", expected=()):
@@ -79,10 +78,8 @@ def legacy_criu(action, folder, *flags, env, mapping="", expected=()):
   if not helper:
     raise RuntimeError("the CUDA plugin requires cuda-checkpoint")
   with tempfile.TemporaryDirectory() as directory:
-    wrapper = os.path.join(directory, "cuda-checkpoint")
-    calls = os.path.join(directory, "actions")
-    with open(wrapper, "w") as f:
-      f.write("""#!/bin/sh
+    wrapper, calls = Path(directory, "cuda-checkpoint"), Path(directory, "actions")
+    wrapper.write_text("""#!/bin/sh
 if [ "$1" != "--action" ]; then exec "$CUDA_RESTORE_HELPER" "$@"; fi
 if [ "$2" = "restore" ] && [ -n "$CUDA_RESTORE_MAP" ]; then set -- "$@" --device-map "$CUDA_RESTORE_MAP"; fi
 "$CUDA_RESTORE_HELPER" "$@"
@@ -90,24 +87,23 @@ rc=$?
 echo "$2 $4 $rc" >> "$CUDA_ACTION_LOG"
 exit "$rc"
 """)
-    os.chmod(wrapper, 0o700)
+    wrapper.chmod(0o700)
     process_env = dict(
       env,
       PATH=directory + os.pathsep + env.get("PATH", os.defpath),
       CUDA_RESTORE_HELPER=helper,
       CUDA_RESTORE_MAP=mapping,
-      CUDA_ACTION_LOG=calls,
+      CUDA_ACTION_LOG=str(calls),
     )
     criu(action, folder, *flags, env=process_env)
     first, last = ("lock", "checkpoint") if action == "dump" else ("restore", "unlock")
     completed = {first: set(), last: set()}
-    with open(calls) as f:
-      for line in f:
-        operation, pid, status = line.split()
-        if status != "0":
-          raise RuntimeError(f"CUDA {operation} failed for process {pid}")
-        if operation in completed:
-          completed[operation].add(pid)
+    for line in calls.read_text().splitlines():
+      operation, pid, status = line.split()
+      if status != "0":
+        raise RuntimeError(f"CUDA {operation} failed for process {pid}")
+      if operation in completed:
+        completed[operation].add(pid)
     pids = completed[last]
     if not pids or pids != completed[first] or (expected and pids != set(expected)):
       raise RuntimeError(f"incomplete CUDA {action} for {folder}")
@@ -125,7 +121,7 @@ def restore_criu(folder, legacy):
 
 
 def dump_image(pid: int, tmp: str, name: str, env: dict[str, str]) -> None:
-  """Write the asleep server and its remapped files into the capture's private scratch directory."""
+  """Capture the sleeping server and its remapped files."""
   version, _ = runtime()
   native = tuple(map(int, version.split(".")[:2])) >= (4, 3)
   os.makedirs(f"{tmp}/keep")
@@ -146,8 +142,7 @@ def dump_image(pid: int, tmp: str, name: str, env: dict[str, str]) -> None:
   shutil.copy2(f"{name}.log", f"{tmp}/keep/")
   for f in glob.glob(f"{tmp}/pages-*.img"):
     run("fallocate", "--dig-holes", f)  # about a third of the image is zero pages
-  with open(f"{tmp}/meta.json", "w") as f:
-    json.dump({"legacy": legacy, "sock": f"{os.path.basename(name)}.sock"}, f)
+  Path(tmp, "meta.json").write_text(json.dumps({"legacy": legacy, "sock": f"{Path(name).name}.sock"}))
 
 
 def namespace(mode, *args):
@@ -189,43 +184,44 @@ def bootstrap(cache, command):
 
 def private_mounts():
   run("ip", "link", "set", "lo", "up")
-  # private /tmp and /dev/shm, so copies don't collide on the files the snapshot recreates there, with the node's folders bound back in: the snapshot, checkpoints and models live there
+  # Isolate recreated files, then bind the node's model, snapshot and checkpoint directories back in.
   for d in ("/tmp", "/dev/shm"):
-    os.makedirs(f"/mnt/tinyrl{d}", exist_ok=True)
-    run("mount", "--bind", d, f"/mnt/tinyrl{d}")
+    source = f"/mnt/tinyrl{d}"
+    os.makedirs(source, exist_ok=True)
+    run("mount", "--bind", d, source)
     run("mount", "-t", "tmpfs", "tmpfs", d)
-    for e in os.scandir(f"/mnt/tinyrl{d}"):
+    for e in os.scandir(source):
+      target = f"{d}/{e.name}"
       try:
         if e.is_dir(follow_symlinks=False):
-          os.makedirs(f"{d}/{e.name}")
-          run("mount", "--bind", e.path, f"{d}/{e.name}")
+          os.makedirs(target)
+          run("mount", "--bind", e.path, target)
       except (FileNotFoundError, RuntimeError):
         if os.path.exists(e.path):
           raise
         with contextlib.suppress(OSError):
-          os.rmdir(f"{d}/{e.name}")
+          os.rmdir(target)
   os.makedirs(RUN, exist_ok=True)
   run("mount", "-t", "tmpfs", "tmpfs", RUN)
 
 
 def restore_here(folder, alias):
   private_mounts()
-  for f in glob.glob(f"{folder}/keep/*"):
-    shutil.copy2(f, "/dev/shm" if os.path.basename(f).startswith("link_remap.") else RUN)
-  with open(f"{folder}/meta.json") as f:
-    meta = json.load(f)
+  folder = Path(folder)
+  for f in (folder / "keep").glob("*"):
+    shutil.copy2(f, "/dev/shm" if f.name.startswith("link_remap.") else RUN)
+  meta = json.loads((folder / "meta.json").read_text())
   # Keep CRIU and its helpers out of the TIDs it must recreate, including images captured in a small PID namespace.
-  tids = [int(p.stem.removeprefix("core-")) for p in Path(folder).glob("core-*.img")]
+  tids = [int(p.stem.removeprefix("core-")) for p in folder.glob("core-*.img")]
   last_pid = Path("/proc/sys/kernel/ns_last_pid")
   if tids and os.access(last_pid, os.W_OK):
     limits = sorted([1, *tids, int(Path("/proc/sys/kernel/pid_max").read_text())])
-    start, _ = max(zip(limits, limits[1:]), key=lambda gap: gap[1] - gap[0])
+    start, _ = max(pairwise(limits), key=lambda gap: gap[1] - gap[0])
     last_pid.write_text(str(start))
-  restore_criu(folder, meta["legacy"])
+  restore_criu(str(folder), meta["legacy"])
   # Publish the endpoint only after every CUDA restore succeeded. The normal vLLM health check waits for it.
   os.symlink(meta["sock"], f"{RUN}/{alias}")
-  with open(f"{RUN}/root.pid") as f:
-    root = int(f.read())
+  root = int(Path(RUN, "root.pid").read_text())
   while True:
     pid, status = os.wait()
     if pid == root:
@@ -233,7 +229,8 @@ def restore_here(folder, alias):
 
 
 if __name__ == "__main__":
-  if sys.argv[1] == "capture":
-    asyncio.run(capture(sys.argv[2], sys.argv[3:]))
+  _, mode, folder, *command = sys.argv
+  if mode == "capture":
+    asyncio.run(capture(folder, command))
   else:
-    bootstrap(sys.argv[2], sys.argv[3:])
+    bootstrap(folder, command)

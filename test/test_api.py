@@ -283,6 +283,27 @@ class TestAPI(ControllerTest):
     cutoff = time.time() - SESSION_GRACE
     self.assertEqual(list(self.controller.db.sql("SELECT id FROM sessions WHERE active AND seen<=?", (cutoff,))), [])
 
+  async def test_a_late_heartbeat_cannot_reopen_a_finished_sampling_session(self):
+    sid = (await self.post("create_session")).json()["session_id"]
+    sampler = await self.post("create_sampling_session", json={"session_id": sid, "base_model": "tiny"})
+    rid = sampler.json()["sampling_session_id"]
+    await self.post(f"sessions/{sid}/finish", json={"reason": {"type": "interrupted"}})
+    await self.post(f"sessions/{sid}/finish", json={"reason": {"type": "success"}})
+    await self.http.put(f"/api/v1/sessions/{sid}/project", json={"project_id": "archive"})
+    heartbeat = await self.post("session_heartbeat", json={"session_id": sid})
+    self.assertEqual(heartbeat.status_code, 410)
+    self.controller.maintain()
+    self.assertFalse(self.controller.queued_and_in_flight(rid)["live"])
+
+    for path in ("session_heartbeat", "create_sampling_session", "create_model"):
+      response = await self.post(path, json={"session_id": sid, "base_model": "tiny"})
+      self.assertEqual(response.status_code, 410, path)
+    session = self.controller.get_session(sid)
+    self.assertFalse(session["active"] or session["live"])
+    self.assertEqual(session["finish_reason"], "interrupted")
+    self.assertEqual(session["project_id"], "archive")
+    self.assertEqual(session["runs"], [rid])
+
   async def test_a_checkpoint_saved_without_a_ttl_gets_the_deployment_default_unless_its_run_owns_it(self):
     run_id = await self.create_model()
     await self.result(await self.post("save_weights", json={"model_id": run_id, "path": "kept"}))

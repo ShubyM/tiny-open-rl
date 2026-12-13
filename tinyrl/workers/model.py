@@ -1,6 +1,4 @@
-"""The model a trainer serves: the losses, token budget batching, and one base model with its LoRA adapters or full fine-tune, which park in host memory between turns."""
-
-from __future__ import annotations
+"""One base model shared by LoRA runs or dedicated to a full fine-tune."""
 
 import contextlib
 import copy
@@ -17,6 +15,7 @@ import torch.distributed as dist
 import transformers
 from peft import LoraConfig, get_peft_model_state_dict
 from peft.helpers import disable_input_dtype_casting
+from torch import Tensor, cuda
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
@@ -45,23 +44,23 @@ GRAD_CKPT = getenv("GRAD_CKPT", -1)  # gradient checkpointing (-1 leaves LoRA un
 
 def free_memory(device: torch.device | None = None) -> int:
   """GPU bytes available to allocate, counting PyTorch's unused caching-allocator reserve."""
-  return torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+  return cuda.mem_get_info(device)[0] + cuda.memory_reserved(device) - cuda.memory_allocated(device)
 
 
 def should_checkpoint_layers(lm: PreTrainedModel, lora: bool) -> bool:
   if GRAD_CKPT >= 0:
     return bool(GRAD_CKPT)
-  return not (lora and lm.device.type == "cuda" and torch.cuda.get_device_properties(lm.device).total_memory >= 2**36)
+  return not (lora and lm.device.type == "cuda" and cuda.get_device_properties(lm.device).total_memory >= 2**36)
 
 
 def token_budget(lm: PreTrainedModel) -> int:
-  """How many padded tokens one forward/backward pass can hold: TOKEN_BUDGET if it's set, otherwise as many as fit in half of the free GPU memory. It's measured on every call, since memory use changes as runs come and go, and an optimizer allocates its state on its first step."""
+  """Budget half the free GPU memory per pass. Adam allocates its state on the first step, so recheck each call."""
   if TOKEN_BUDGET:
     return TOKEN_BUDGET
   if lm.device.type != "cuda":
     return MAX_TOKEN_BUDGET
 
-  # with gradient checkpointing, a token keeps about one hidden vector per layer. 6x that covers the layer being recomputed in the backward pass, and leaves a margin.
+  # Checkpointing retains one hidden vector per layer. Allow space for backward recomputation.
   config = lm.config.get_text_config()
   scale = 6 if getattr(lm, "is_gradient_checkpointing", False) else 64
   bytes_per_token = scale * config.num_hidden_layers * config.hidden_size * lm.dtype.itemsize
@@ -75,11 +74,8 @@ def batches(lengths: list[int], budget: int, workers: int = 1, target_shapes=Non
   for i in sorted(range(len(lengths)), key=lambda i: (shapes[i], lengths[i])):
     count = len(passes[-1]) + 1 if passes else 1
     n = lengths[i]
-    if (
-      not passes
-      or shapes[i] != shapes[passes[-1][-1]]
-      or (count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count))
-    ):
+    too_big = count > workers and (math.ceil(count / workers) * n > budget or real + n < 0.75 * n * count)
+    if not passes or shapes[i] != shapes[passes[-1][-1]] or too_big:
       passes.append([])
       real = 0
     passes[-1].append(i)
@@ -87,16 +83,15 @@ def batches(lengths: list[int], budget: int, workers: int = 1, target_shapes=Non
   return passes
 
 
-def pad(rows, lengths, dtype, device, *, default=0) -> torch.Tensor:
+def pad(rows, lengths, dtype, device, *, default=0) -> Tensor:
   """Right-pad rows into one [rows, max(lengths), *tail] tensor, keeping the first lengths[i] values of row i."""
-  width = -(-max(lengths) // 128) * 128 if device.type == "cuda" else max(lengths)
+  width = max(lengths)
+  if device.type == "cuda":
+    width = math.ceil(width / 128) * 128
   trailing = next((row.shape[1:] for row in rows if row is not None), ())
   out = np.zeros((len(rows), width, *trailing), dtype)
   for i, (row, n) in enumerate(zip(rows, lengths)):
-    if row is not None:
-      out[i, :n] = row[:n]
-    elif default:
-      out[i, :n] = default
+    out[i, :n] = row[:n] if row is not None else default
   return torch.from_numpy(out).to(device)
 
 
@@ -114,13 +109,12 @@ def bind_stability(data, lengths, stability):
       if isinstance(span, wire.SampledSpan):
         if span.offset:
           raise ValueError(f"SampledProvenanceSpan in loss_fn_input_spans must have offset=0, got {span.offset}")
-        if (head := heads.get(span.sequence_id)) is None:
+        sid = span.sequence_id
+        if (head := heads.get(sid)) is None:
+          raise ValueError(f"no stability info for sequence_id {sid!r}; sample with record_stability_info=True")
+        if span.length != (length := len(head[0])):
           raise ValueError(
-            f"no stability info for sequence_id {span.sequence_id!r}; sample with record_stability_info=True"
-          )
-        if span.length != len(head[0]):
-          raise ValueError(
-            f"SampledProvenanceSpan length {span.length} does not match sequence {span.sequence_id!r} length {len(head[0])}"
+            f"SampledProvenanceSpan length {span.length} does not match sequence {sid!r} length {length}"
           )
         spans.append((pos, *head))
         sampled[pos:end] = True
@@ -135,18 +129,37 @@ def bind_stability(data, lengths, stability):
 
 def stability_batch(data, lengths, shape, device):
   k = max((ids.shape[1] for datum in data for _, ids, _ in datum.sampled_heads), default=1)
-  tokens = np.zeros((*shape, k), np.int64)
-  scores = np.full((*shape, k), wire.MASK_LOGPROB, np.float32)
+  tokens, scores = wire.empty_scores((*shape, k), np.int64)
   mask = np.zeros(shape, np.float32)
   for i, (datum, length) in enumerate(zip(data, lengths)):
     for pos, ids, lps in datum.sampled_heads:
       if (count := min(len(ids), length - pos)) > 0:
-        window = slice(pos, pos + count)
-        tokens[i, window, : ids.shape[1]] = ids[:count]
-        scores[i, window, : ids.shape[1]] = lps[:count]
+        window, width = slice(pos, pos + count), ids.shape[1]
+        tokens[i, window, :width] = ids[:count]
+        scores[i, window, :width] = lps[:count]
         mask[i, window] = 1
   arrays = {"topk_ids": tokens, "samp_head_logp": scores, "sampled_mask": mask}
   return {key: torch.from_numpy(v).to(device) for key, v in arrays.items()}
+
+
+def prepare_request(data, loss_fn, stability, custom_loss):
+  """Validate every datum before any rank can accumulate gradients."""
+  objective = None
+  if loss_fn == "custom":
+    if custom_loss is None:
+      raise ValueError("custom loss_fn requires a registered loss_id")
+    objective = custom_objective(custom_loss, data)
+  elif loss_fn not in LOSSES:
+    raise ValueError(f"unknown loss_fn {loss_fn}, this trainer has {', '.join(LOSSES)}")
+
+  lengths = [min(len(d.tokens), len(d.inputs["target_tokens"])) for d in data]
+  if loss_fn == "gspo":
+    for d, n in zip(data, lengths):
+      if (mask := d.inputs.get("sequence_ratio_mask")) is not None and not mask[:n].any():
+        raise ValueError("gspo sequence_ratio_mask must mark at least one token")
+  if loss_fn == "stable_reinforce":
+    data = bind_stability(data, lengths, stability)
+  return data, lengths, objective
 
 
 def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.device, loss_fn: str) -> dict:
@@ -156,10 +169,8 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
     rows = [d.inputs.get(name) for d in data]
     return pad(rows, lengths, dtype, device, default=default)
 
-  args = {
-    "ids": pad([d.tokens for d in data], lengths, np.int64, device),
-    "targets": column("target_tokens", dtype=np.int64),
-  }
+  ids = pad([d.tokens for d in data], lengths, np.int64, device)
+  args = {"ids": ids, "targets": column("target_tokens", dtype=np.int64)}
   if loss_fn == "custom":
     return args
   args["weights"] = column("weights", 1)
@@ -169,7 +180,7 @@ def batch_tensors(data: list[wire.Datum], lengths: list[int], device: torch.devi
     masks = [d.inputs.get("sequence_ratio_mask", d.inputs.get("weights")) for d in data]
     args["sequence_ratio_mask"] = pad(masks, lengths, np.float32, device, default=1)
   if loss_fn == "stable_reinforce":
-    args.update(stability_batch(data, lengths, args["ids"].shape, device))
+    args.update(stability_batch(data, lengths, ids.shape, device))
   return args
 
 
@@ -191,30 +202,24 @@ def agree_on_result(error_type=ValueError):
 
 
 def target_logprobs(
-  lm: PreTrainedModel, ids: torch.Tensor, targets: torch.Tensor, topk_ids: torch.Tensor | None = None
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-  """The logprob of each target token (and optionally the top-k head tokens for score centering).
+  lm: PreTrainedModel, ids: Tensor, targets: Tensor, topk_ids: Tensor | None = None
+) -> Tensor | tuple[Tensor, Tensor]:
+  """Score targets and optional sampler heads without materializing the full [tokens, vocab] logits.
 
-  The model returns its hidden states instead of logits. The output head and the logsumexp then run CHUNK positions at a time under checkpointing, so the [tokens, vocab] logits never exist all at once.
-
-  The model gets no padding mask. Rows are padded on the right and attention is causal, so no token sees the padding, and without a mask the model's attention can run on a kernel that takes none."""
+  Causal attention cannot see right padding. Recompute each output chunk during backward.
+  """
   out = lm(ids, use_cache=False, logits_to_keep=1, output_hidden_states=True)
   hidden = out.hidden_states[-1].flatten(0, 1)
   head = lm.get_output_embeddings()
   softcap = getattr(lm.config.get_text_config(), "final_logit_softcapping", None)  # gemma caps its logits
 
-  if (
-    topk_ids is None
-    and targets.ndim == 2
-    and lm.device.type == "cuda"
-    and type(head) is torch.nn.Linear
-    and LigerFusedLinearCrossEntropyLoss
-  ):
+  fused = lm.device.type == "cuda" and type(head) is torch.nn.Linear and LigerFusedLinearCrossEntropyLoss
+  if fused and topk_ids is None and targets.ndim == 2:
     w, b = head.weight.to(hidden.dtype), head.bias.to(hidden.dtype) if head.bias is not None else None
-    loss = LigerFusedLinearCrossEntropyLoss(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
+    loss = fused(reduction="none", softcap=softcap)(w, hidden, targets.flatten(), b)
     return -loss.view(targets.shape)
 
-  def chunk_lp(h: torch.Tensor, t: torch.Tensor):
+  def chunk_lp(h, t):
     logits = head(h)
     if softcap:
       logits = torch.tanh(logits / softcap) * softcap
@@ -231,14 +236,30 @@ def target_logprobs(
   return lp[:, 0].view(targets.shape), lp[:, 1:].view(topk_ids.shape)
 
 
+def gather_output(total, metrics, logprobs, count, rank, world):
+  """Merge rank-local contributions on rank zero in the original request order."""
+  if world > 1:
+    gathered = [None] * world if rank == 0 else None
+    dist.gather_object((total, metrics, logprobs), gathered)
+    if rank:
+      return [], {}
+    for contribution, partial, rows in gathered[1:]:
+      total += contribution
+      metrics.update(partial)
+      logprobs.update(rows)
+  totals = {"loss:sum": total, "loss:mean": total, **metrics}
+  means = {k: v / max(1, count) if k.endswith(":mean") else v for k, v in totals.items()}
+  return [logprobs[i] for i in range(count)], means
+
+
 # ***** model *****
 
 
-def local_tensor(t: torch.Tensor) -> torch.Tensor:
+def local_tensor(t: Tensor) -> Tensor:
   return t._local_tensor if isinstance(t, DTensor) else t
 
 
-def restore_tensor(value: torch.Tensor, p: torch.Tensor, device, *, out=None) -> torch.Tensor:
+def restore_tensor(value: Tensor, p: Tensor, device, *, out=None) -> Tensor:
   """Copy this rank's interval directly from the mapped checkpoint into its final placement."""
   if isinstance(p, DTensor):
     (chunk,) = p.__create_chunk_list__()
@@ -253,22 +274,17 @@ def restore_tensor(value: torch.Tensor, p: torch.Tensor, device, *, out=None) ->
 
 
 def load(name: str) -> PreTrainedModel:
-  """The class the checkpoint names in its config, which is the one vLLM serves, so the weights and adapters a trainer saves carry the checkpoint's parameter names and vLLM maps them like the checkpoint's own. A multimodal checkpoint's causal LM class names its layers differently (Qwen3.5: model.layers.* for model.language_model.*), and vLLM drops an adapter whose names it can't map, without an error."""
+  """Use the checkpoint's architecture so multimodal parameter names match vLLM's adapter targets."""
   name = models.local(name)
   arch = (AutoConfig.from_pretrained(name).architectures or [""])[0]
   cls = getattr(transformers, arch, AutoModelForCausalLM)
-  # bf16 on the gpu, where a LoRA run's frozen base model stays. A full fine-tune upcasts to fp32 in Model.create_run
-  if torch.cuda.is_available() and not dist.is_initialized():
-    lm = cls.from_pretrained(name, dtype=torch.bfloat16, device_map={"": torch.cuda.current_device()})
-  else:
-    lm = cls.from_pretrained(name, dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32)
-  # FlashAttention 4 where transformers finds it installed, on a GPU it has kernels for, for a model that takes it: otherwise
-  # this raises and the model keeps PyTorch's attention. It takes a sliding layer's window, as Gemma has, where PyTorch's
-  # gets an [n, n] mask and computes every pair of a long row
+  on_gpu = cuda.is_available()
+  placement = {"device_map": {"": cuda.current_device()}} if on_gpu and not dist.is_initialized() else {}
+  lm = cls.from_pretrained(name, dtype=torch.bfloat16 if on_gpu else torch.float32, **placement)
+  # FlashAttention avoids a quadratic sliding-window mask. Leave unsupported heads on SDPA.
   with contextlib.suppress(ImportError, ValueError):
     text = getattr(lm, "language_model", None) or getattr(getattr(lm, "model", None), "language_model", None) or lm
     text.set_attn_implementation("flash_attention_4")
-    # its kernels are for a head dimension up to 128, and for 256. A layer with another, as Gemma 4's full layers, stays
     for layer in [m for m in text.modules() if getattr(m, "head_dim", 0) > 128 and m.head_dim != 256]:
       layer.config = copy.copy(layer.config)
       layer.config._attn_implementation = "sdpa"
@@ -276,7 +292,7 @@ def load(name: str) -> PreTrainedModel:
 
 
 def adapter_name(run: str) -> str:
-  """PEFT registers each adapter as a Torch submodule, including for arbitrary client run names."""
+  """Encode client IDs as legal Torch submodule names."""
   return "r" + run.encode().hex()
 
 
@@ -312,6 +328,12 @@ class TrainableRun:
     self.receipt = Residency(any(p.grad is not None for p in self.params.values()), revision, snapshot)
     return self.receipt
 
+  def sync_gradients(self, world):
+    """Average gradients across replicated LoRA adapters."""
+    for param in self.params.values():
+      if param.grad is not None:
+        dist.all_reduce(param.grad.div_(world))
+
   def named_tensors(self, weights_only):
     """The same parameter namespace is used for the portable weights, gradients and Adam slots."""
     for name, p in self.params.items():
@@ -324,66 +346,73 @@ class TrainableRun:
 
 
 class Model:
-  """A base model and the runs training on it: a LoRA adapter per run, or the whole model for one full fine-tune."""
-
   def __init__(self, load: Callable[[str], PreTrainedModel] = load):
     self.load, self.lm, self.base, self.lora, self.dtype = load, None, "", True, torch.float32
     self.runs: dict[str, TrainableRun] = {}
     self.cuda_model = False
 
-  def create_run(self, run: str, base: str, rank: int, config: dict) -> None:
-    if self.lm is None:  # the first run loads the base model
-      self.lm, self.base, self.lora = self.load(base), base, rank > 0
-      if hasattr(inner := getattr(self.lm, "model", None), "language_model"):
-        for child in [c for c, _ in inner.named_children() if c != "language_model"]:
-          setattr(inner, child, None)
-      self.dtype = self.lm.dtype
-      if not self.lora:
-        self.lm.float()  # a full fine-tune updates fp32 master weights. Its forward pass runs in bf16, under autocast
-      if should_checkpoint_layers(self.lm, self.lora):
-        self.lm.gradient_checkpointing_enable()
-        if self.lora:
-          self.lm.enable_input_require_grads()  # with the embeddings frozen, checkpointed layers need a gradient path
-      if dist.is_initialized() and self.lora:
-        # a LoRA run's base model is frozen, so each rank keeps a whole copy: sharded, every pass would gather every layer's
-        # weights again, and the ranks would wait on each other layer by layer. Only the adapters' gradients cross ranks
-        if torch.cuda.is_available():
-          self.lm.to(torch.cuda.current_device())
-      elif dist.is_initialized():  # FSDP2 over its default unnamed mesh
-        mp = MixedPrecisionPolicy(reduce_dtype=torch.float32)
-        for layer in [m for m in self.lm.modules() if type(m).__name__ in (self.lm._no_split_modules or ())]:
-          fully_shard(layer, mp_policy=mp)
-        fully_shard(self.lm, mp_policy=mp)
-      self.cuda_model = self.lm.device.type == "cuda"
-      if self.cuda_model and apply_liger:  # after FSDP, which moves a host-loaded model to the GPU
-        apply_liger(model=self.lm, cross_entropy=False, fused_linear_cross_entropy=False)
+  def load_base(self, base: str, lora: bool):
+    """Only cache the model once every setup step has succeeded."""
+    lm = self.load(base)
+    if hasattr(inner := getattr(lm, "model", None), "language_model"):
+      for name, _ in list(inner.named_children()):
+        if name != "language_model":
+          setattr(inner, name, None)
+    dtype = lm.dtype
+    if not lora:
+      lm.float()  # fp32 master weights, bf16 forward pass
+    if should_checkpoint_layers(lm, lora):
+      lm.gradient_checkpointing_enable()
+      if lora:
+        lm.enable_input_require_grads()  # Frozen embeddings still need a gradient path.
+    if dist.is_initialized():
+      if lora:
+        # Replicate the frozen base. Only adapter gradients cross ranks.
+        if cuda.is_available():
+          lm.to(cuda.current_device())
+      else:
+        policy = MixedPrecisionPolicy(reduce_dtype=torch.float32)
+        layers = [m for m in lm.modules() if type(m).__name__ in (lm._no_split_modules or ())]
+        for layer in (*layers, lm):
+          fully_shard(layer, mp_policy=policy)
+    gpu = lm.device.type == "cuda"
+    if gpu and apply_liger:
+      apply_liger(model=lm, cross_entropy=False, fused_linear_cross_entropy=False)
+    self.lm, self.base, self.lora = lm, base, lora
+    self.dtype, self.cuda_model = dtype, gpu
 
+  def create_run(self, run: str, base: str, rank: int, config: dict) -> None:
+    if self.lm is None:
+      self.load_base(base, rank > 0)
+    lm = self.lm
     if base != self.base or (rank > 0) != self.lora:
       raise ValueError(f"this trainer does {'lora' if self.lora else 'full'} fine-tuning of {self.base}")
-    if config.get("seed") is not None:
-      torch.manual_seed(config["seed"])
+    if (seed := config.get("seed")) is not None:
+      torch.manual_seed(seed)
 
     if not self.lora:
       if self.runs:
         raise ValueError(f"a full fine-tune has its trainer to itself, and {next(iter(self.runs))} is on this one")
-      params = {name: p.requires_grad_() for name, p in self.lm.named_parameters()}
+      params = {name: p.requires_grad_() for name, p in lm.named_parameters()}
     else:
-      alpha, drop = config.get("lora_alpha", 16), config.get("lora_dropout", 0.05)
-      adapter = LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=drop, target_modules=lora_targets(self.lm, config))
-      with torch.device(self.lm.device):
-        self.lm.add_adapter(adapter, adapter_name=adapter_name(run))
-      params = get_peft_model_state_dict(
-        self.lm, dict(self.lm.named_parameters()), adapter_name(run), save_embedding_layers=False
+      name = adapter_name(run)
+      adapter = LoraConfig(
+        r=rank,
+        lora_alpha=config.get("lora_alpha", 16),
+        lora_dropout=config.get("lora_dropout", 0.05),
+        target_modules=lora_targets(lm, config),
       )
+      with torch.device(lm.device):
+        lm.add_adapter(adapter, adapter_name=name)
+      params = get_peft_model_state_dict(lm, dict(lm.named_parameters()), name, save_embedding_layers=False)
       for p in params.values():
-        p.data = p.data.float()  # PEFT gives an adapter its base model's dtype, but master weights are fp32
-        if dist.is_initialized():  # every rank holds the whole adapter, starting from rank 0's
+        p.data = p.data.float()  # Use fp32 master weights even for a bf16 base.
+        if dist.is_initialized():
           dist.broadcast(p.data, src=0)
     self.runs[run] = TrainableRun(params)
 
   def activate_run(self, run: str) -> PreTrainedModel:
-    """The model, with the run's adapter active."""
-    if self.lm is None or run not in self.runs:
+    if run not in self.runs:
       raise KeyError(f"model {run} is not on this trainer, it was deleted or its trainer restarted")
     if self.lora:
       name = adapter_name(run)
@@ -411,24 +440,12 @@ class Model:
     stability: dict[str, bytes | np.ndarray] | None = None,
     custom_loss: dict | None = None,
   ):
-    """Run the loss over every datum, accumulating gradients unless forward_only. Returns each datum's target logprobs, and the loss metrics."""
-    if loss_fn == "custom":
-      if custom_loss is None:
-        raise ValueError("custom loss_fn requires a registered loss_id")
-      objective = custom_objective(custom_loss, data)
-    elif loss_fn not in LOSSES:
-      raise ValueError(f"unknown loss_fn {loss_fn}, this trainer has {', '.join(LOSSES)}")
-
-    lengths = [min(len(d.tokens), len(d.inputs["target_tokens"])) for d in data]
-    if loss_fn == "gspo":
-      for d, n in zip(data, lengths):
-        if "sequence_ratio_mask" in d.inputs and not np.any(d.inputs["sequence_ratio_mask"][:n] != 0):
-          raise ValueError("gspo sequence_ratio_mask must mark at least one token")
-    if loss_fn == "stable_reinforce":
-      data = bind_stability(data, lengths, stability)
+    """Accumulate gradients over length-sorted batches and return logprobs in request order."""
+    data, lengths, objective = prepare_request(data, loss_fn, stability, custom_loss)
     lm = self.activate_run(run).train(not forward_only)
-    logprobs = {}
-    total, custom_metrics, backward_started = 0.0, Counter(), False
+    state = self.runs[run]
+    logprobs, metrics, total = {}, Counter(), 0.0
+    backward_started = False
     world, rank = (dist.get_world_size(), dist.get_rank()) if dist.is_initialized() else (1, 0)
     budget = token_budget(lm)
     if world > 1:
@@ -449,50 +466,36 @@ class Model:
             lp = target_logprobs(lm, args.pop("ids"), args.pop("targets"), topk_ids)
           if topk_ids is not None:
             lp, args["train_head_logp"] = lp
-          if loss_fn == "custom":
+          if objective is not None:
             with agree_on_result():
               values = []
               for row, i in enumerate(batch):
-                value, metrics = objective(lp[row, : lengths[i]], data[i].inputs)
+                value, extra = objective(lp[row, : lengths[i]], data[i].inputs)
                 values.append(value)
-                custom_metrics.update(metrics)
-              loss = sum(values) if values else lp.flatten()[:0].sum()
+                metrics.update(extra)
+              loss = sum(values) if batch else lp.flatten()[:0].sum()
           else:
             loss = LOSSES[loss_fn](lp, config=config, **args)
             loss = loss.sum() if batch else loss.flatten()[:0].sum()
           if not forward_only:
             backward_started = True
-            self.runs[run].receipt = None
+            state.receipt = None
             (loss * world).backward()  # FSDP averages gradients over ranks, and the loss is a sum
           total += loss.item()
 
           if batch:
             # Transfer the batch once. JSON clients need finite values.
-            values = torch.nan_to_num(lp.detach().float(), nan=0.0).clamp(-9999, 9999).cpu().numpy()
+            values = lp.detach().float().nan_to_num().clamp(-9999, 9999).cpu().numpy()
             for row, i in enumerate(batch):
               logprobs[i] = values[row, : lengths[i]].copy()
 
-      if world > 1:
-        for p in self.runs[run].params.values() if self.lora and not forward_only else ():
-          if p.grad is not None:  # FSDP doesn't manage adapters added after it wrapped the model
-            dist.all_reduce(p.grad.div_(world))
-        gathered = [None] * world if rank == 0 else None
-        dist.gather_object((total, custom_metrics, logprobs), gathered)
-        if rank:
-          return [], {}
-        total, custom_metrics, logprobs = 0.0, Counter(), {}
-        for loss_sum, metrics, values in gathered:
-          total += loss_sum
-          custom_metrics.update(metrics)
-          logprobs.update(values)
-      metrics = {"loss:sum": total, "loss:mean": total / max(1, len(data))}
-      metrics.update({k: v / max(1, len(data)) if k.endswith(":mean") else v for k, v in custom_metrics.items()})
-      return [logprobs[i] for i in range(len(data))], metrics
+      if world > 1 and self.lora and not forward_only:
+        state.sync_gradients(world)
+      return gather_output(total, metrics, logprobs, len(data), rank, world)
     except Exception:
       if backward_started:
-        self.runs[run].needs_recovery = True
-        for p in self.runs[run].params.values():
-          p.grad = None
+        state.needs_recovery = True
+        state.optimizer.zero_grad(set_to_none=True)
       raise
 
   def optim_step(self, run: str, adam: dict) -> dict[str, float]:
@@ -503,7 +506,7 @@ class Model:
       raise GradientRecoveryError("a forward_backward failed after it began; accumulated gradients were discarded")
     optimizer = state.optimizer
 
-    # every step brings its own hyperparameters, so a learning rate schedule just works
+    # Each step can supply a new learning rate.
     for g in optimizer.param_groups:
       g["lr"], g["eps"] = adam.get("learning_rate", 1e-4), adam.get("eps", 1e-12)
       g["weight_decay"], g["betas"] = adam.get("weight_decay", 0.0), (adam.get("beta1", 0.9), adam.get("beta2", 0.95))
@@ -511,18 +514,19 @@ class Model:
     max_norm = float(adam.get("grad_clip_norm") or math.inf)  # 0 means don't clip
     state.receipt = None  # clipping writes gradients in place, even if the subsequent Adam step fails
     grad_norm = torch.nn.utils.clip_grad_norm_(state.params.values(), max_norm).item()
-    # moments on the host come back to the GPU, after freeing torch's cache to make room
-    if not self.lora and self.cuda_model and any(not t.is_cuda for t in self.adam_moments()):
-      torch.cuda.empty_cache()
+    # Bring offloaded Adam moments back for this step.
+    offload = not self.lora and self.cuda_model
+    if offload and any(not t.is_cuda for t in self.adam_moments()):
+      cuda.empty_cache()
       self.move_optimizer("cuda")
     optimizer.step()
     optimizer.zero_grad()
-    if not self.lora and self.cuda_model and sum(nbytes(t) for t in self.adam_moments() if t.is_cuda) > free_memory():
+    if offload and sum(nbytes(t) for t in self.adam_moments() if t.is_cuda) > free_memory():
       self.move_optimizer("cpu")
     state.updated = True
     return {"grad_norm:mean": grad_norm}
 
-  def state_dict(self, run: str, sampler: bool = False) -> tuple[dict[str, torch.Tensor], dict]:
+  def state_dict(self, run: str, sampler: bool = False) -> tuple[dict[str, Tensor], dict]:
     """A portable parameter namespace for training checkpoints and sampler exports."""
     lm, state = self.lm, self.runs[run]
     adapter = lm.peft_config[adapter_name(run)] if self.lora else None
@@ -573,7 +577,7 @@ class Model:
       raise
 
   def restore_run(
-    self, run: str, tensors: dict[str, torch.Tensor], meta: dict, optimizer: bool, gradients: bool = False
+    self, run: str, tensors: dict[str, Tensor], meta: dict, optimizer: bool, gradients: bool = False
   ) -> None:
     state = self.runs[run]
     if optimizer and not meta.get("optimizer"):
@@ -622,25 +626,21 @@ class Model:
     for state in self.optimizer_states():
       state.update({name: value.to(device, non_blocking=True) for name, value in state.items()})
     if self.cuda_model:
-      torch.cuda.synchronize()
+      cuda.synchronize()
       if device == "cpu":
-        torch.cuda.empty_cache()
+        cuda.empty_cache()
 
   def place(self, device: str) -> None:
     """Move module parameters, buffers and gradients together. Full-model Adam can stay on the host until its step."""
     parking = device == "cpu"
     if self.lm is not None and self.cuda_model:
-      uneven = (
-        parking
-        and not self.lora
-        and dist.is_initialized()
-        and any(p.ndim and p.shape[0] % dist.get_world_size() for p in self.lm.parameters())
-      )
+      sharded = not self.lora and dist.is_initialized()
+      uneven = parking and sharded and any(p.ndim and p.shape[0] % dist.get_world_size() for p in self.lm.parameters())
       self.lm.to(device, non_blocking=not uneven)  # on CPU, FSDP may immediately re-pad an uneven shard
       if parking or self.lora:
         self.move_optimizer(device)
       else:
-        torch.cuda.synchronize()
+        cuda.synchronize()
     if parking and dist.is_initialized():
       dist.barrier()
 
@@ -652,6 +652,6 @@ class Model:
       self.lm = None
     del self.runs[run]
     if self.cuda_model:
-      torch.cuda.empty_cache()
+      cuda.empty_cache()
       with contextlib.suppress(AttributeError):
         torch.accelerator.memory.empty_host_cache()

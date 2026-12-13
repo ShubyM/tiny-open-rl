@@ -1,12 +1,23 @@
-# Thin CPU-only gateway image (`docker build --target gateway .`)
-FROM python:3.12-slim AS gateway
-
+FROM python:3.12-slim AS base
 WORKDIR /app
 COPY pyproject.toml README.md ./
+
+# Thin CPU-only gateway image (`docker build --target gateway .`)
+FROM base AS gateway
 COPY tinyrl tinyrl
 RUN pip install --no-cache-dir ".[gcs]"
 
 CMD ["python3", "-m", "tinyrl.api.gateway"]
+
+# Single-node Kubernetes exercise (`docker build --target cpu -t tinyrl:cpu .`)
+FROM base AS cpu
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+COPY tinyrl tinyrl
+RUN pip install --no-cache-dir ".[worker]"
+COPY test/__init__.py test/helpers.py test/
+ENV HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 ENGINE=test.helpers:TinyEngine
+RUN python3 -c "from test.helpers import tiny; tiny().save_pretrained('/app/cpu-model')"
+CMD ["python3", "-m", "tinyrl.node"]
 
 # Default GPU node-daemon image (`docker build .`)
 FROM vllm/vllm-openai:v0.32.0 AS node

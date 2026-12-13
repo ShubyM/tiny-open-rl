@@ -1,7 +1,5 @@
 """Built-in RL loss functions and validated Tinker FX custom-loss graph executor."""
 
-from __future__ import annotations
-
 import math
 import operator
 
@@ -10,11 +8,11 @@ import torch
 from tinyrl import wire
 from tinyrl.types import CUSTOM_NAMESPACES, CUSTOM_OPERATORS, validate_custom_loss
 
-# Each loss is elementwise over the target tokens, and the trainer sums it. The arguments are
-#   logprobs          the policy's logprob of each target token
-#   weights           per-token weights, 1 unless the client sends them
-#   sampler_logprobs  the logprob the sampler gave each token, for the RL losses
-#   advantages        per-token advantages, for the RL losses
+# The trainer sums per-token losses. Weights default to one. RL losses also consume sampler logprobs and advantages.
+
+
+def finite(value):
+  return torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def options(config, **defaults):
@@ -27,24 +25,32 @@ def cross_entropy(logprobs, weights, sampler_logprobs=None, advantages=None, con
   return -logprobs * weights
 
 
+def bounded_log_ratio(policy, sampler):
+  return (policy - sampler).clamp(-20, 20)
+
+
 def importance_sampling(logprobs, weights, sampler_logprobs, advantages, config, **_):
-  ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp()
-  return torch.nan_to_num(-ratio * advantages * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  ratio = bounded_log_ratio(logprobs, sampler_logprobs).exp()
+  return finite(-ratio * advantages * weights)
+
+
+def clipped_objective(ratio, advantages, low, high):
+  return torch.min(ratio * advantages, ratio.clamp(low, high) * advantages)
 
 
 def ppo(logprobs, weights, sampler_logprobs, advantages, config, **_):
   c = config.get("clip_range", 0.2)
   _, kl, low, high = options(config, clip_range=c, kl_coeff=0.0, clip_low_threshold=1 - c, clip_high_threshold=1 + c)
-  log_ratio = (logprobs - sampler_logprobs).clamp(-20, 20)
+  log_ratio = bounded_log_ratio(logprobs, sampler_logprobs)
   ratio = log_ratio.exp()
-  objective = torch.min(ratio * advantages, ratio.clamp(low, high) * advantages)
+  objective = clipped_objective(ratio, advantages, low, high)
   return -(objective - kl * ((ratio - 1) - log_ratio)) * weights
 
 
 def cispo(logprobs, weights, sampler_logprobs, advantages, config, **_):
   low, high = map(float, options(config, clip_low_threshold=0.0, clip_high_threshold=4.0))
-  ratio = (logprobs - sampler_logprobs).clamp(-20, 20).exp().clamp(low, high).detach()
-  return torch.nan_to_num(-ratio * advantages * logprobs * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  ratio = bounded_log_ratio(logprobs, sampler_logprobs).exp().clamp(low, high).detach()
+  return finite(-ratio * advantages * logprobs * weights)
 
 
 def dro(logprobs, weights, sampler_logprobs, advantages, config, **_):
@@ -56,11 +62,27 @@ def gspo(logprobs, weights, sampler_logprobs, advantages, config, *, sequence_ra
   """GSPO-token: geometric-mean sequence ratio clipped per token, with local-only policy gradient."""
   low, high = map(float, options(config, clip_low_threshold=1 - 3e-4, clip_high_threshold=1 + 4e-4))
   diff = logprobs - sampler_logprobs
-  mask = (weights != 0).float() if sequence_ratio_mask is None else (sequence_ratio_mask != 0).float()
+  mask = (weights if sequence_ratio_mask is None else sequence_ratio_mask).ne(0).float()
   mean_log_ratio = (diff * mask).sum(-1, keepdim=True) / mask.sum(-1, keepdim=True).clamp(min=1.0)
   seq_ratio = (mean_log_ratio.detach() + (logprobs - logprobs.detach())).clamp(-20, 20).exp()
-  objective = torch.min(seq_ratio * advantages, seq_ratio.clamp(low, high) * advantages)
-  return torch.nan_to_num(-objective * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  return finite(-clipped_objective(seq_ratio, advantages, low, high) * weights)
+
+
+def score_correction(policy, sampler, cap):
+  """Center the gradient over the recorded top-k and rescale the unobserved probability mass."""
+  valid = sampler > wire.MASK_LOGPROB + 1
+  with torch.no_grad():
+    q = torch.where(valid, sampler.exp(), 0.0)
+    p = torch.where(valid, policy.exp(), 0.0)
+    ratio = bounded_log_ratio(policy, torch.where(valid, sampler, 0.0)).exp()
+    weight = torch.where(valid, ratio.clamp(max=cap), 0.0)
+    q_tail = (1 - q.sum(-1, keepdim=True)).clamp(min=0)
+    p_tail = (1 - p.sum(-1, keepdim=True)).clamp(min=0)
+    scale = torch.where(
+      p_tail > 1e-12, (cap * q_tail / p_tail.clamp(min=1e-12)).clamp(max=1), (q_tail > 1e-12).to(q_tail.dtype)
+    )
+    residual = q * weight - scale * p
+  return (residual * torch.where(valid, policy, 0.0)).sum(-1)
 
 
 def stable_reinforce(
@@ -75,37 +97,25 @@ def stable_reinforce(
   sampled_mask=None,
   **_,
 ):
-  """Truncated importance sampling + top-k tail-rescaled score centering + sampler-learner KL (Marek & Ryabinin 2026)."""
+  """Truncated importance sampling with score centering and a KL penalty (Marek & Ryabinin 2026)."""
   kl_coeff, kl_est, tis_cap = options(config, kl_coeff=0.01, kl_estimator="k1", tis_cap=2.0)
   kl_coeff, tis_cap = float(kl_coeff), float(tis_cap)
-  if not math.isfinite(kl_coeff) or kl_coeff < 0:
+  if not 0 <= kl_coeff < math.inf:
     raise ValueError(f"kl_coeff must be finite and >= 0, got {kl_coeff}")
   if kl_est not in ("k1", "k3"):
     raise ValueError(f"unknown kl_estimator {kl_est!r}, expected 'k1' or 'k3'")
-  if not math.isfinite(tis_cap) or tis_cap <= 0:
+  if not 0 < tis_cap < math.inf:
     raise ValueError(f"tis_cap must be finite and > 0, got {tis_cap}")
-  log_ratio = (logprobs - sampler_logprobs).clamp(-20, 20)
+  log_ratio = bounded_log_ratio(logprobs, sampler_logprobs)
   ratio = log_ratio.exp()
   w_tok = ratio.clamp(max=tis_cap).detach()
   mask = torch.ones_like(logprobs) if sampled_mask is None else sampled_mask
+  correction = 0.0
   if train_head_logp is not None and samp_head_logp is not None:
-    valid = samp_head_logp > (wire.MASK_LOGPROB + 1.0)
-    q_head = torch.where(valid, samp_head_logp.exp(), 0.0)
-    p_head = torch.where(valid, train_head_logp.detach().exp(), 0.0)
-    head_ratio = (train_head_logp.detach() - torch.where(valid, samp_head_logp, 0.0)).clamp(-20, 20).exp()
-    head_w = torch.where(valid, head_ratio.clamp(max=tis_cap), 0.0)
-    q_tail = (1.0 - q_head.sum(-1, keepdim=True)).clamp(min=0.0)
-    p_tail = (1.0 - p_head.sum(-1, keepdim=True)).clamp(min=0.0)
-    tail_scale = torch.where(
-      p_tail > 1e-12, (tis_cap * q_tail / p_tail.clamp(min=1e-12)).clamp(max=1.0), (q_tail > 1e-12).to(q_tail.dtype)
-    )
-    residual = (q_head * head_w - tail_scale * p_head).detach()
-    correction = (residual * torch.where(valid, train_head_logp, 0.0)).sum(-1) * mask
-  else:
-    correction = 0.0
+    correction = score_correction(train_head_logp, samp_head_logp, tis_cap) * mask
   pg = -advantages * (w_tok * logprobs - correction)
   kl = (-log_ratio if kl_est == "k1" else (ratio - 1.0) - log_ratio) * mask
-  return torch.nan_to_num((pg + kl_coeff * kl) * weights, nan=0.0, posinf=0.0, neginf=0.0)
+  return finite((pg + kl_coeff * kl) * weights)
 
 
 LOSSES = {f.__name__: f for f in (cross_entropy, importance_sampling, ppo, cispo, dro, gspo, stable_reinforce)}

@@ -117,6 +117,28 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       self.controller.db.put_checkpoint(checkpoint)
       self.assertEqual(self.controller.db.get_checkpoint(checkpoint.uri), checkpoint)
 
+  async def test_training_page_batches_checkpoint_reads_across_runs(self):
+    db = self.controller.db
+    for i in range(5):
+      self.controller.create_run(Run(f"r{i}", "base", 2))
+      for kind in ("weights", "sampler_weights"):
+        db.put_checkpoint(Checkpoint(f"tinker://r{i}/{kind}/current", f"v{i}", i, 10))
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+      page = (await self.http.get("training_runs", params={"limit": 3, "offset": 1})).json()
+    finally:
+      db.set_trace_callback(None)
+
+    rows = page["training_runs"]
+    self.assertEqual(len(rows), 3)
+    for row in rows:
+      rid = row["training_run_id"]
+      self.assertEqual(row["last_checkpoint"]["tinker_path"], f"tinker://{rid}/weights/current")
+      self.assertEqual(row["last_sampler_checkpoint"]["tinker_path"], f"tinker://{rid}/sampler_weights/current")
+    # One count, one page and one metadata lookup regardless of how many runs the page contains.
+    self.assertLessEqual(sum(sql.startswith("SELECT") for sql in statements), 3)
+
   async def test_training_page_reads_its_latest_checkpoint_from_the_same_snapshot(self):
     other = Controller(str(self.path / "tinyrl.db"))
     self.addAsyncCleanup(other.aclose)
@@ -419,6 +441,11 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
 
   def put_expiry(self, token, expires):
     self.controller.db.sql("UPDATE transfers SET expires=? WHERE token=?", (expires, token))
+
+  async def test_upload_urls_support_both_sdk_formats(self):
+    body = {"base_model": "base", "supports_urls_v2": True}
+    links = (await self.http.post("external_weights_upload_start", json=body)).json()
+    self.assertEqual(links["urls_v2"], {name: {"url": url, "headers": {}} for name, url in links["urls"].items()})
 
   async def test_another_gateway_cannot_collect_external_weights_during_publication(self):
     links = (await self.http.post("external_weights_upload_start", json={"base_model": "base"})).json()

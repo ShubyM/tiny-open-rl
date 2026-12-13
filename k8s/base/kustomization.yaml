@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [namespace.yaml, gateway.yaml]
+configMapGenerator:
+- name: tinyrl
+  literals:
+  - CONTROL_URL=http://gateway:8000
+  - CKPT_CACHE=/dev/shm/tinyrl-cache

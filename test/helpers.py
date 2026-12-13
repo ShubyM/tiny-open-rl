@@ -127,3 +127,41 @@ class FakeEngine:
     top = [{t: -1.0, 0: -2.0} for t in tokens]
     seqs = [Seq(tokens, [-1.0] * len(tokens), top, False) for _ in range(job["num_samples"])]
     return Out(seqs, [None] + [{t: -1.0, 0: -2.0} for t in job["prompt"][1:]])
+
+
+class TinyEngine(FakeEngine):
+  """Single-sequence CPU generation for the benchmark's tiny base and rank-8 LoRA snapshots."""
+
+  def __init__(self):
+    super().__init__()
+    from tinyrl.workers.model import Model
+
+    self.base = tiny().eval()
+    self.policy = Model(tiny)
+    self.files = {}
+
+  async def load_checkpoint(self, name, path):
+    from pathlib import Path
+
+    self.files[name] = sorted(Path(path).glob("*.safetensors"))
+
+  async def sample(self, job, name):
+    from tinyrl.types import Run
+    from tinyrl.workers.sampler import Out, Seq
+
+    model = self.base
+    if name:
+      # Loads can interleave. Select the requested snapshot here and reuse one adapter for serial CPU decoding.
+      run = Run("policy", "tiny", 8, lora={"train_unembed": False})
+      self.policy.restore_checkpoint(run, self.files[name], optimizer=False, gradients=False)
+      model = self.policy.activate_run(run.id).eval()
+    rng = torch.Generator().manual_seed(job["seed"])
+    tokens, logprobs = [], []
+    with torch.inference_mode():
+      for _ in range(job["max_tokens"]):
+        ids = torch.tensor([job["prompt"] + tokens])
+        lp = model(ids, use_cache=False).logits[0, -1].log_softmax(-1)
+        token = torch.multinomial(lp.exp(), 1, generator=rng).item()
+        tokens.append(token)
+        logprobs.append(lp[token].item())
+    return Out([Seq(tokens, logprobs, [], False)], [])

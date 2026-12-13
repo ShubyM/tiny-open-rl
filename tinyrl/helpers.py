@@ -1,4 +1,6 @@
 import functools
+import hashlib
+import logging
 import os
 import shutil
 from contextlib import contextmanager
@@ -17,6 +19,10 @@ except ImportError:  # macOS, which has no nvtx wheels
 def getenv(key: str, default: Any = 0):
   """Read an environment variable, converted to the type of its default."""
   return type(default)(os.getenv(key, default))
+
+
+def cache_key(reference: str) -> str:
+  return hashlib.sha256(reference.encode()).hexdigest()[:16]
 
 
 def directory_lock(folder: Path):
@@ -73,5 +79,6 @@ def span(name: str):
     nvtx.end_range(token)
 
 
+logger = logging.getLogger("tinyrl")
 DEBUG = getenv("DEBUG")
 LEASE_MS, SWEEP_S = getenv("LEASE_MS", 10000), getenv("SWEEP_S", 60.0)

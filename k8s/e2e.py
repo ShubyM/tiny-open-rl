@@ -1,25 +1,23 @@
-"""Break tinyrl on GKE on purpose and check it survives. Rerun after any change to know it still does.
+"""Inject failures on a disposable TinyRL deployment and write e2e.json.
 
-Needs kubectl pointed at a cluster running k8s/ on at least two GPU nodes, and the tinker SDK. It port-forwards the gateway, trains two LoRA runs through the SDK, then injects one failure at a time and checks what the user sees:
-
-  trainer_killed     a trainer's supervisor dies: the node daemon starts another, calls fail cleanly, load_state recovers
-  gateway_restarted  the gateway StatefulSet is restarted past the worker lease: metadata survives on SQLite and training goes on
-  node_drained       a node is drained, as on a Spot notice: its trainer saves the run, which goes on on another node
-  node_died          a node is reset with no notice: its workers move, calls fail cleanly, load_state recovers
-  no_leaks           afterwards, one owned process group per trainer or live engine, and no stray processes or leases
-
-python k8s/e2e.py prints one line per check and writes the report to e2e.json.
+With --cpu, restart the batch gateway and drain a worker pod in the CPU demo.
+The default GKE suite also kills a trainer, taints a node, resets a VM and checks
+process ownership. Run it only on dedicated test nodes.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import os
+import socket
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -27,7 +25,6 @@ if TYPE_CHECKING:
 
 NS = os.getenv("NAMESPACE", "tinyrl")
 MODEL = os.getenv("BASE_MODEL", "Qwen/Qwen2.5-0.5B")
-PORT = 18000
 PROJECT, ZONE = os.getenv("PROJECT", ""), os.getenv("ZONE", "us-central1-a")
 
 
@@ -38,20 +35,38 @@ def kubectl(*args: str, check: bool = True) -> str:
   return out.stdout
 
 
-def gateway_get(path: str) -> dict:
-  with urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", timeout=10) as resp:
+def gateway_get(path: str, url=None) -> dict:
+  with urllib.request.urlopen(f"{url or GATEWAY}{path}", timeout=10) as resp:
     return json.loads(resp.read())
 
 
-def port_forward() -> None:
-  """Keep the gateway forwarded to localhost, starting kubectl again whenever the pod it picked goes away."""
+@contextmanager
+def port_forward(namespace, *, env=None):
+  """Reconnect when the gateway pod changes and reap the final kubectl process on exit."""
+  with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+  url = f"http://127.0.0.1:{port}"
+  stop = threading.Event()
+  args = ["kubectl", "-n", namespace, "port-forward", "--address=127.0.0.1", "svc/gateway", f"{port}:8000"]
 
   def loop():
-    while True:
-      subprocess.run(["kubectl", "-n", NS, "port-forward", "svc/gateway", f"{PORT}:8000"], capture_output=True)
-      time.sleep(0.5)
+    while not stop.is_set():
+      with subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+        while proc.poll() is None:
+          if stop.wait(0.25):
+            proc.terminate()
+            return
+      stop.wait(0.5)
 
-  threading.Thread(target=loop, daemon=True).start()
+  thread = threading.Thread(target=loop)
+  thread.start()
+  try:
+    wait(f"gateway in {namespace}", lambda: gateway_get("/api/v1/healthz", url), 120)
+    yield url
+  finally:
+    stop.set()
+    thread.join()
 
 
 def daemons() -> dict[str, str]:
@@ -125,67 +140,95 @@ def check_processes(placed: dict, workers: dict, procs: dict, owners: list[str])
   assert not (leaked := set(owners) - placed.keys()), ("leases without a worker", leaked)
 
 
-def wait(what: str, ok, timeout: float) -> float:
-  start = time.time()
-  while time.time() - start < timeout:
+def wait(what: str, ok, timeout: float) -> None:
+  deadline = time.monotonic() + timeout
+  while time.monotonic() < deadline:
     try:
       if ok():
-        return time.time() - start
-    except Exception:
+        return
+    except OSError:
       pass
     time.sleep(1)
   raise TimeoutError(f"{what} not within {timeout:.0f} s")
 
 
 class Run:
-  def __init__(self, client: tinker.ServiceClient, tok, name: str):
+  def __init__(self, client: tinker.ServiceClient, ids: list[int]):
     from tinker import types
 
-    self.name = name
-    self.tc = client.create_lora_training_client(MODEL, rank=8, seed=0, user_metadata={"openrl.exclusive": "true"})
-    self.run_id = self.tc.model_id
-    ids = tok.encode("tinyrl keeps training when its pods and nodes go away.", add_special_tokens=False)
+    self.client = client
+    self.metadata = {"openrl.exclusive": "true"}
+    self.tc = client.create_lora_training_client(
+      MODEL, rank=8, seed=0, train_unembed=False, user_metadata=self.metadata
+    ).result()
     self.datum = types.Datum(
       model_input=types.ModelInput.from_ints(ids[:-1]),
       loss_fn_inputs={"target_tokens": ids[1:], "weights": [1.0] * (len(ids) - 1)},
     )
-    self.steps = 0
+
+  def loss(self):
+    return self.tc.forward([self.datum], "cross_entropy").result().metrics["loss:sum"]
+
+  def check_loss(self, expected):
+    observed = self.loss()
+    if not math.isclose(expected, observed, rel_tol=1e-3):
+      raise AssertionError(f"forward loss changed from {expected} to {observed}")
+
+  def save(self, name):
+    return self.tc.save_state(name, ttl_seconds=3600).result().path, self.loss()
+
+  def state(self):
+    return gateway_get(f"/api/v1/runs/{self.tc.model_id}")
 
   @property
   def worker(self):
-    home = gateway_get("/api/v1/scheduling").get("state", {}).get("home", {})
-    return home.get(self.run_id, self.run_id)
+    return self.state().get("worker")
 
   def step(self) -> float:
     from tinker import types
 
-    fb = self.tc.forward_backward([self.datum], "cross_entropy")
+    fb = self.tc.forward_backward([self.datum], "cross_entropy").result()
     self.tc.optim_step(types.AdamParams(learning_rate=1e-4)).result()
-    self.steps += 1
-    return fb.result().metrics["loss:sum"]
+    return fb.metrics["loss:sum"]
 
-  def server_steps(self) -> int:
-    return int(gateway_get(f"/api/v1/runs/{self.run_id}")["steps"])
-
-  def fails_cleanly(self) -> str:
+  def recover_lost(self, checkpoint):
+    path, expected = checkpoint
+    wait("the trainer to lose ownership", lambda: self.state()["status"] == "lost", 90)
     try:
-      self.step()
+      self.loss()
     except Exception as e:
-      return str(e)
-    raise AssertionError("expected the call to fail, since the run's unsaved state is gone")
+      if "lost its unsaved steps" not in str(e):
+        raise
+    else:
+      raise AssertionError("a lost trainer served an unsaved model")
+    self.tc = self.client.create_training_client_from_state_with_optimizer(path, user_metadata=self.metadata).result()
+    self.check_loss(expected)
 
 
-def main() -> None:
+def main(cpu: bool) -> None:
   import tinker
+
+  if cpu:
+    for resource in ("statefulset/gateway", "deployment/node-daemon"):
+      image = kubectl("get", resource, "-o", "jsonpath={.spec.template.spec.containers[0].image}")
+      if image != "tinyrl:cpu":
+        raise RuntimeError(f"{resource} is not running the CPU demo")
+    ids = list(range(1, 33))
+  else:
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(MODEL)
+    ids = tok.encode("tinyrl keeps training when its pods and nodes go away.", add_special_tokens=False)
+  if gateway_get("/api/v1/scheduling")["state"]["jobs"]:
+    raise RuntimeError("fault injection requires an idle test gateway")
+  with tinker.ServiceClient(api_key="tml-e2e", base_url=GATEWAY) as client:
+    run_checks(client, ids, cpu)
+
+
+def run_checks(client, ids, cpu):
   from tinker import types
 
-  port_forward()
-  wait(
-    "gateway", lambda: subprocess.run(["curl", "-sf", f"http://127.0.0.1:{PORT}/api/v1/healthz"]).returncode == 0, 120
-  )
-  client = tinker.ServiceClient(api_key="tml-e2e", base_url=f"http://127.0.0.1:{PORT}")
-  tok = __import__("transformers").AutoTokenizer.from_pretrained(MODEL)
-  control, run = Run(client, tok, "control"), Run(client, tok, "run")
+  control, run = Run(client, ids), Run(client, ids)
   report, losses = [], {"control": [], "run": []}
 
   def check(name: str, fn) -> None:
@@ -205,51 +248,57 @@ def main() -> None:
 
   for _ in range(2):
     both_step()
-  sampler = run.tc.save_weights_and_get_sampling_client()
-  sampled = sampler.sample(
-    types.ModelInput.from_ints(run.datum.model_input.to_ints()[:8]), 2, types.SamplingParams(max_tokens=4)
-  )
+  sampler = run.tc.save_weights_and_get_sampling_client().result()
+  sampled = sampler.sample(types.ModelInput.from_ints(ids[:8]), 1, types.SamplingParams(max_tokens=4, seed=7, stop=[]))
   print(f"warmup losses {losses}, sampled {[list(s.tokens) for s in sampled.result().sequences]}", flush=True)
-  checkpoint = run.tc.save_state("e2e").result().path
 
   def trainer_killed():
+    checkpoint = run.save("before-kill")
     pod, pid = trainer_process(run.worker)
     kubectl("exec", pod, "--", "kill", "-9", str(pid))
-    restart = wait("a new trainer supervisor", lambda: trainer_process(run.worker) != (pod, pid), 15)
-    error = run.fails_cleanly()
-    assert "lost its unsaved steps" in error, error
-    run.tc.load_state_with_optimizer(checkpoint).result()
-    return f"restarted in {restart:.0f} s, then the call failed with the expected error, and load_state recovered"
+    run.recover_lost(checkpoint)
+    assert trainer_process(run.worker) != (pod, pid)
+    return "the lost trainer rejected a read and its checkpoint loaded on a new supervisor"
 
   def gateway_restarted():
-    before = run.server_steps()
+    saved = [(r, r.save("before-restart"), r.state()["steps"]) for r in (control, run)]
     kubectl("scale", "statefulset/gateway", "--replicas=0")
-    kubectl("wait", "--for=delete", "pod/gateway-0", "--timeout=120s", check=False)
-    time.sleep(15)  # down longer than the 10 s worker lease, so every lease runs out
-    kubectl("scale", "statefulset/gateway", "--replicas=1")
-    wait(
-      "gateway", lambda: subprocess.run(["curl", "-sf", f"http://127.0.0.1:{PORT}/api/v1/healthz"]).returncode == 0, 120
-    )
+    try:
+      kubectl("wait", "--for=delete", "pod/gateway-0", "--timeout=120s")
+      time.sleep(15)  # Longer than the default worker lease. In-memory trainer state expires.
+    finally:
+      kubectl("scale", "statefulset/gateway", "--replicas=1")
+    wait("gateway", lambda: gateway_get("/api/v1/healthz"), 120)
+    for r, checkpoint, steps in saved:
+      assert r.state()["steps"] == steps, "SQLite step history changed"
+      r.recover_lost(checkpoint)
     c, r = both_step()
-    assert run.server_steps() == before + 1, (before, run.server_steps())
-    return f"runs survived SQLite restart, both stepped (losses {c:.3f}, {r:.3f})"
+    return f"SQLite preserved step history and both restored trainers stepped (losses {c:.3f}, {r:.3f})"
 
   def node_drained():
+    expected = run.loss()
     pod = serving(run.worker)
-    node = daemons()[pod]
-    kubectl("taint", "node", node, "tinyrl-e2e-drain=true:NoExecute")  # evicts the node daemon, as a Spot notice does
+    if cpu:
+      kubectl("delete", "pod", pod, "--timeout=60s")
+    else:
+      node = daemons()[pod]
+      kubectl("taint", "node", node, "tinyrl-e2e-drain=true:NoExecute")
     try:
-      moved = wait("the worker moved", lambda: serving(run.worker) not in (None, pod), 90)
+      wait("the worker to save the run", lambda: run.state()["status"] == "saved", 90)
+      run.check_loss(expected)
       c, r = both_step()
+      assert serving(run.worker) not in (None, pod), "the run did not move"
       gap = abs(r - c) / c
       assert gap < 0.05, f"after the move the run's loss {r:.4f} is {gap:.1%} off the control's {c:.4f}"
-      return f"parked, moved in {moved:.0f} s, next loss {r:.4f} vs control {c:.4f} ({gap:.2%} apart)"
+      return f"moved to another pod, next loss {r:.4f} vs control {c:.4f} ({gap:.2%} apart)"
     finally:
-      kubectl("taint", "node", node, "tinyrl-e2e-drain-", check=False)
+      if not cpu:
+        kubectl("taint", "node", node, "tinyrl-e2e-drain-", check=False)
 
   def node_died():
     if not PROJECT:
       raise RuntimeError("set PROJECT to your GCP project to run node_died")
+    checkpoint = run.save("before-reset")
     pod = serving(run.worker)
     node = daemons()[pod]
     token = subprocess.run(
@@ -261,12 +310,10 @@ def main() -> None:
       check=True,
       capture_output=True,
     )
-    moved = wait("the worker moved off the dead node", lambda: serving(run.worker) not in (None, pod), 120)
-    error = run.fails_cleanly()
-    assert "lost its unsaved steps" in error, error
-    run.tc.load_state_with_optimizer(checkpoint).result()
+    run.recover_lost(checkpoint)
     run.step()
-    return f"moved in {moved:.0f} s, the call failed with the expected error, and load_state recovered"
+    assert serving(run.worker) not in (None, pod)
+    return "a new trainer restored the checkpoint and took another step"
 
   def no_leaks():
     time.sleep(10)
@@ -279,18 +326,23 @@ def main() -> None:
     engines = sum(s["pid"] is not None for s in workers.values())
     return f"{len(placed)} workers, {engines} owned process groups, and no stray processes or leases"
 
-  for name, fn in [
-    ("trainer_killed", trainer_killed),
-    ("gateway_restarted", gateway_restarted),
-    ("node_drained", node_drained),
-    ("node_died", node_died),
-    ("no_leaks", no_leaks),
-  ]:
-    check(name, fn)
+  checks = [gateway_restarted, node_drained]
+  if not cpu:
+    checks = [trainer_killed, *checks, node_died, no_leaks]
+  for fn in checks:
+    check(fn.__name__, fn)
 
-  json.dump({"report": report, "losses": losses}, open("e2e.json", "w"), indent=1)
-  sys.exit(0 if all(r["pass"] for r in report) else 1)
+  passed = all(r["pass"] for r in report)
+  Path("e2e.json").write_text(json.dumps({"report": report, "losses": losses}, indent=2) + "\n")
+  if not passed:
+    raise RuntimeError("one or more fault injection checks failed, see e2e.json")
 
 
 if __name__ == "__main__":
-  main()
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--cpu", action="store_true", help="Run only the two CPU demo checks")
+  args = parser.parse_args()
+  if args.cpu:
+    NS, MODEL = "tinyrl-cpu-batch", "/app/cpu-model"
+  with port_forward(NS) as GATEWAY:
+    main(args.cpu)

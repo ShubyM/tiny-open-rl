@@ -59,7 +59,7 @@ class TestNode(NodeDaemon):
     return await self.step_once(wait_ms=0)
 
   def tasks(self) -> list[asyncio.Task]:
-    return [t for w in self.workers.values() for t in w.tasks.values() if t]
+    return [t for w in self.workers.values() for t in (*w.tasks.values(), w.maintenance) if t]
 
   async def bind(self, proc: str, *runs: str):
     """Choose readable identities on the first real grant to these test models."""

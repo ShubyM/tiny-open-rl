@@ -15,6 +15,11 @@ Ev = StrEnum("Ev", "RUN_CREATED ASSIGNED RUN_DELETED NODE_UP NODE_LOST PLACED UN
 RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")  # fresh -> live <-> saved, live -> lost, * -> deleted
 OPS = "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE"
 Op = StrEnum("Op", OPS)
+SAVE_KINDS = {
+  Op.SAVE_WEIGHTS: "weights",
+  Op.SAVE_WEIGHTS_FOR_SAMPLER: "sampler_weights",
+  Op.SAVE_WEIGHTS_EXTERNAL: "external_weights",
+}
 
 StabSlice = tuple[str, int, int]
 Owner = tuple[str, str, str]  # (worker, node, boot_id)
@@ -26,6 +31,10 @@ class FencedError(RuntimeError):
 
 class DisplacedError(FencedError):
   """A different process took this node name; this daemon must exit."""
+
+
+def lost_model(run: str) -> KeyError:
+  return KeyError(f"model {run} lost its unsaved steps when its trainer stopped. Restore from a saved checkpoint.")
 
 
 def boot_epoch(boot: str) -> tuple[str, int]:
@@ -56,8 +65,12 @@ class WorkerSpec:
   gpus: int = 1
 
   @property
+  def sampler(self) -> bool:
+    return self.role == Role.SAMPLER
+
+  @property
   def shareable(self) -> bool:
-    return self.role == Role.SAMPLER or (self.lora and not self.exclusive)
+    return self.sampler or (self.lora and not self.exclusive)
 
   @property
   def movable(self) -> bool:
@@ -65,7 +78,7 @@ class WorkerSpec:
 
   @property
   def elastic(self) -> bool:
-    return self.role == Role.SAMPLER and not self.exclusive
+    return self.sampler and not self.exclusive
 
 
 LORA_TARGETS = {
@@ -124,6 +137,10 @@ class Reply:
   content_type: str
   body: bytes
   stability: dict[str, StabSlice | bytes] | None = None
+
+  @classmethod
+  def json(cls, **fields) -> Reply:
+    return cls(True, "application/json", json.dumps(fields).encode())
 
   @classmethod
   def error(cls, exc: Exception) -> Reply:
@@ -194,6 +211,12 @@ class LocalWorker:
   spec: WorkerSpec | None = None
   offering: str | None = None  # The loaded run whose snapshot is ready for the controller to take.
 
+  def holds(self, call):
+    """Trainers and older samplers report IDs. Current samplers also identify the delivery."""
+    if isinstance(self.holding, dict):
+      return self.holding.get(call.id) == call.attempt
+    return call.id in self.holding
+
 
 @dataclass(frozen=True)
 class Completion:
@@ -246,6 +269,11 @@ class NodePlan:
   wake_after: float | None = None
   cancel: tuple[tuple[str, str, int], ...] = ()
 
+  def actionable(self, status):
+    if self.sweep is not None or status.draining:
+      return True
+    return bool(self.release or self.grants or self.cancel or set(self.stage).difference(status.staged))
+
 
 def entry_sort_key(entry_id: str) -> tuple[int, int]:
   ms, seq = entry_id.split("-", 1)
@@ -253,9 +281,9 @@ def entry_sort_key(entry_id: str) -> tuple[int, int]:
 
 
 def parse_uri(uri: str) -> tuple[str, str]:
-  run, sep, cid = uri.removeprefix("tinker://").partition("/") if uri.startswith("tinker://") else ("", "", "")
-  parts = f"{run}/{cid}".split("/")
-  if not sep or "" in parts or ".." in parts:
+  scheme, _, path = uri.partition("://")
+  run, sep, cid = path.partition("/")
+  if scheme != "tinker" or not sep or {"", ".."}.intersection(path.split("/")):
     raise ValueError(f"bad checkpoint URI {uri}")
   return run, cid
 

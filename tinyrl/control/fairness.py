@@ -1,7 +1,5 @@
 """Translate fleet GPU service into account shares, run order, and sampler admissions."""
 
-from __future__ import annotations
-
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
@@ -88,8 +86,11 @@ class Budget:
     return Budget(self.rates, current)
 
 
-def account_turns(queues, budget, committed, work=0):
-  """Reprice the account just served. Its queue supplies the arrival order for the next tie."""
+def account_turns(heads, account, service, budget, committed, work=0):
+  """Yield the next account and its queue. Reprice it after the caller takes a worker or a sequence slot."""
+  queues = defaultdict(deque)
+  for rank, head in enumerate(rank_runs(heads, service)):
+    queues[account(head.run)].append((rank, head))
 
   def priority(a):
     return round(-budget.owed(a, work, committed[a]), 3), queues[a][0][0], a
@@ -97,10 +98,10 @@ def account_turns(queues, budget, committed, work=0):
   eligible = [priority(a) for a in queues]
   heapify(eligible)
   while eligible:
-    _, _, account = heappop(eligible)
-    yield account
-    if queues[account]:
-      heappush(eligible, priority(account))
+    _, _, a = heappop(eligible)
+    yield a, queues[a]
+    if queues[a]:
+      heappush(eligible, priority(a))
 
 
 def rank_runs(heads, service):
@@ -110,31 +111,31 @@ def rank_runs(heads, service):
 
 def admit_samples(heads, queued, account, budget, service, spec, held, wave_ms):
   """Allocate sequence slots against the same GPU service budget as a whole worker turn."""
-  groups = defaultdict(deque)
-  for order, head in enumerate(rank_runs(heads, service)):
-    groups[account(head.run)].append((order, iter(queued(head))))
   versions = {c.version for c in held if c.version is not None or not spec.lora}
   counts = Counter(account(c.run) for c in held)
   slots = types.MAX_SEQS - len(held)
   per_slot = wave_ms / types.MAX_SEQS
   # The projection reserved the whole engine for held calls. Reprice them as part of the enlarged wave.
   refund = wave_ms / len(held) - per_slot if held else 0
-  committed = {a: -counts[a] * refund for a in groups}
+  committed = Counter({a: -n * refund for a, n in counts.items()})
   extra_work = 0 if held else wave_ms
-  admitted = []
-  for a in account_turns(groups, budget, committed, extra_work):
+  # Open streams only for sessions that get a turn in this wave.
+  admitted, streams = [], {}
+  for a, ring in account_turns(heads, account, service, budget, committed, extra_work):
     if len(admitted) >= slots:
       break
-    while ring := groups[a]:
-      order, commands = ring.popleft()
-      if (cmd := next(commands, None)) is None:
+    while ring:
+      order, head = ring.popleft()
+      if order not in streams:
+        streams[order] = iter(queued(head))
+      if (cmd := next(streams[order], None)) is None:
         continue
       if cmd.version is not None or not spec.lora:
         if cmd.version not in versions and len(versions) >= (types.MAX_LORAS if spec.lora else 1):
           continue
         versions.add(cmd.version)
       admitted.append(cmd)
-      ring.append((order, commands))
+      ring.append((order, head))
       committed[a] += per_slot
       break
   return admitted

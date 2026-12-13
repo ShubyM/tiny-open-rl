@@ -1,4 +1,4 @@
-"""vLLM as a sampling engine: `vllm serve` on an owned local socket, driven through its OpenAI completions API and its dev-mode endpoints for adapters, weight reloads and sleep. Any server with the same endpoints can stand in."""
+"""Serve vLLM on a private socket. Use its completions API for samples and dev endpoints for model changes."""
 
 from __future__ import annotations
 
@@ -8,15 +8,12 @@ import glob
 import json
 import os
 import shlex
-import subprocess
-import sys
 import tempfile
-import traceback
 
 import aiohttp
 import msgspec
 
-from tinyrl.helpers import getenv, span
+from tinyrl.helpers import getenv, logger, span
 from tinyrl.storage import models
 from tinyrl.storage.store import header
 from tinyrl.types import MAX_LORAS, MAX_SEQS
@@ -35,7 +32,7 @@ def split_stop(stop: str | list | None) -> tuple[list[str], list[int]]:
 
 
 class Choice(msgspec.Struct):
-  """vLLM repeats the prompt scores in every choice. Keep them encoded until we select the first choice."""
+  """Only decode the first copy of the prompt scores."""
 
   index: int
   token_ids: list[int]
@@ -52,39 +49,26 @@ def score_rows(raw, *, prompt=False):
   rows = []
   for value in msgspec.json.decode(raw, type=list[msgspec.Raw] | None) or ():
     data = msgspec.json.decode(value)
-    if data:
-      rows.append(
-        {int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in data.items()}
-      )
-    else:
-      rows.append(None if prompt else {})
+    scores = {
+      int(k.removeprefix("token_id:")): v["logprob"] if isinstance(v, dict) else v for k, v in (data or {}).items()
+    }
+    rows.append(scores or (None if prompt else {}))
   return rows
 
 
 def parse(body: bytes, job: dict) -> Out:
   keep_top = job["topk_sample"] or job.get("record_stability_info")
   choices = sorted(msgspec.json.decode(body, type=Completions).choices, key=lambda c: c.index)
-  seqs = [
-    Seq(
-      c.token_ids,
-      msgspec.json.decode(c.logprobs["token_logprobs"]),
-      score_rows(c.logprobs["top_logprobs"]) if keep_top else [],
-      c.finish_reason == "stop",
-    )
-    for c in choices
-  ]
+  seqs = []
+  for c in choices:
+    top = score_rows(c.logprobs["top_logprobs"]) if keep_top else []
+    scores = msgspec.json.decode(c.logprobs["token_logprobs"])
+    seqs.append(Seq(c.token_ids, scores, top, c.finish_reason == "stop"))
   return Out(seqs, score_rows(choices[0].prompt_logprobs, prompt=True))
 
 
 class VLLM:
-  def __init__(
-    self,
-    url: str,
-    base: str,
-    lora: bool,
-    server: subprocess.Popen | None = None,
-    client: aiohttp.ClientSession | None = None,
-  ):
+  def __init__(self, url: str, base: str, lora: bool, server=None, client=None):
     # vLLM closes an idle connection after 5 s, so reuse one for less than that
     self.socket = url.removeprefix("unix://") if url.startswith("unix://") else None
     if client is None:
@@ -103,16 +87,16 @@ class VLLM:
     flags = ["--enable-sleep-mode", "--language-model-only"]
     if STABILITY_TOPK > 20:
       flags += ["--max-logprobs", str(STABILITY_TOPK)]
-    flags += (
-      ["--enable-lora", "--max-lora-rank", "64", "--max-loras", str(MAX_LORAS), "--max-cpu-loras", "64"] if lora else []
-    )
-    visible = options.get("CUDA_VISIBLE_DEVICES", "0")
-    if (tp := len(visible.split(","))) > 1:
+    if lora:
+      flags += ["--enable-lora", "--max-lora-rank", "64", "--max-loras", str(MAX_LORAS), "--max-cpu-loras", "64"]
+    tp = len(options.get("CUDA_VISIBLE_DEVICES", "0").split(","))
+    if tp > 1:
       flags += ["--tensor-parallel-size", str(tp)]
+    kv_bytes = options.pop("TINYRL_KV_BYTES", None)
     env = {
-      "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "1",  # its FlashAttention 4 kernels compile at each start unless cached
+      "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED": "1",
       "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR": os.path.expanduser("~/.cache/flash-attention-cute"),
-      **{k: v for k, v in options.items() if k != "TINYRL_KV_BYTES"},
+      **options,
       "VLLM_SERVER_DEV_MODE": "1",
       "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
     }
@@ -120,7 +104,7 @@ class VLLM:
     defaults = {
       "--compilation-config": CUDAGRAPH_CONFIG,
       "--kernel-config": KERNEL_CONFIG,
-      "--kv-cache-memory-bytes": options.get("TINYRL_KV_BYTES"),
+      "--kv-cache-memory-bytes": kv_bytes,
     }
     supplied = {arg.split("=", 1)[0] for arg in extra}
     if any(arg.startswith("-O") for arg in extra):
@@ -128,9 +112,7 @@ class VLLM:
     for flag, value in defaults.items():
       if value and flag not in supplied:
         extra.extend((flag, value))
-    flags += extra
-
-    command = ["vllm", "serve", path, "--served-model-name", base, *flags]
+    command = ["vllm", "serve", path, "--served-model-name", base, *flags, *extra]
 
     if (cache := options.get("TINYRL_SNAPSHOTS")) and tp == 1:
       try:
@@ -138,8 +120,7 @@ class VLLM:
         sock = f"/proc/{server.pid}/root{snapshot.RUN}/ready.sock"
         return await cls(f"unix://{sock}", base, lora, server).ready(restore_weights=True)
       except Exception:
-        print(f"snapshot cache {cache} unavailable; cold booting vLLM", file=sys.stderr, flush=True)
-        traceback.print_exc()
+        logger.exception("Snapshot cache %s unavailable, cold booting vLLM", cache)
     sock = os.path.join(tempfile.gettempdir(), f"tinyrl-vllm-{os.urandom(10).hex()}.sock")
     server = launch([*command, "--uds", sock], env)
     return await cls(f"unix://{sock}", base, lora, server).ready()
@@ -149,10 +130,9 @@ class VLLM:
       with contextlib.suppress(aiohttp.ClientError, TimeoutError):
         async with self.http.get("/health", timeout=aiohttp.ClientTimeout(total=1)) as res:
           if res.ok:
-            break
+            return
       await asyncio.sleep(0.2)
-    else:
-      raise RuntimeError(f"vllm serve exited with {self.server.returncode}")
+    raise RuntimeError(f"vllm serve exited with {self.server.returncode}")
 
   async def ready(self, restore_weights: bool = False) -> VLLM:
     try:
@@ -223,12 +203,13 @@ class VLLM:
     req = {k: job[k] for k in ("prompt", "max_tokens", "temperature", "top_k", "top_p", "seed")} | {
       "model": name if self.lora and name else self.base,
       "n": job["num_samples"],
+      "ignore_eos": job["stop"] == [],  # Tinker distinguishes an explicit empty list from the default None.
       "stop": strs,
       "stop_token_ids": ids,
       "logprobs": max(1, job["topk_sample"], STABILITY_TOPK if job.get("record_stability_info") else 0),
       "prompt_logprobs": prompt_k if scored else None,
       "return_token_ids": True,
-      "return_tokens_as_token_ids": True,  # so logprobs are keyed "token_id:<id>", not by text two tokens can share
+      "return_tokens_as_token_ids": True,  # Distinct tokens can have the same text.
     }
     return await self.post("/v1/completions", json=req)
 
