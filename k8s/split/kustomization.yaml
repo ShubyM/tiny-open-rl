@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [batch, inference]
+images:
+- name: tinyrl
+  newName: YOUR_REGISTRY/tinyrl
+  newTag: latest
+configMapGenerator:
+- name: tinyrl
+  namespace: tinyrl-batch
+  behavior: merge
+  literals:
+  - CKPT=gs://YOUR_BUCKET/tinyrl/batch
+- name: tinyrl
+  namespace: tinyrl-inference
+  behavior: merge
+  literals:
+  - CKPT=gs://YOUR_BUCKET/tinyrl/inference

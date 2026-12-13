@@ -1,0 +1,49 @@
+# Single-node CPU variant of the split deployment. Each namespace shares one local checkpoint volume.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [batch, inference, checkpoints.yaml]
+patches:
+- target: {kind: ConfigMap, name: tinyrl}
+  patch: |-
+    apiVersion: v1
+    kind: ConfigMap
+    metadata: {name: tinyrl}
+    data: {CKPT: /checkpoints}
+- target: {kind: StatefulSet, name: gateway}
+  patch: |-
+    apiVersion: apps/v1
+    kind: StatefulSet
+    metadata: {name: gateway}
+    spec:
+      template:
+        spec:
+          containers:
+          - name: gateway
+            image: tinyrl:cpu
+            imagePullPolicy: Never
+            resources:
+              requests: {cpu: 100m, memory: 256Mi}
+            volumeMounts:
+            - {name: checkpoints, mountPath: /checkpoints}
+          volumes:
+          - name: checkpoints
+            persistentVolumeClaim: {claimName: checkpoints}
+- target: {kind: Deployment, name: node-daemon}
+  patch: |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata: {name: node-daemon}
+    spec:
+      template:
+        spec:
+          nodeSelector: null
+          containers:
+          - name: node-daemon
+            image: tinyrl:cpu
+            imagePullPolicy: Never
+            resources: null
+            volumeMounts:
+            - {name: checkpoints, mountPath: /checkpoints}
+          volumes:
+          - name: checkpoints
+            persistentVolumeClaim: {claimName: checkpoints}

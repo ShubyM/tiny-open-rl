@@ -1,0 +1,35 @@
+# One GPU per worker. Replicas can share a multi-GPU host.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: node-daemon
+spec:
+  replicas: 1
+  strategy:
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  selector:
+    matchLabels: {app: node-daemon}
+  template:
+    metadata:
+      labels: {app: node-daemon}
+    spec:
+      nodeSelector: {tinyrl-pool: split}
+      tolerations:
+      - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      - {key: tinyrl-gpu, operator: Exists, effect: NoSchedule}
+      terminationGracePeriodSeconds: 25
+      shareProcessNamespace: true
+      containers:
+      - name: node-daemon
+        image: tinyrl
+        envFrom:
+        - configMapRef: {name: tinyrl}
+        env:
+        - {name: GPUS, value: "1"}
+        resources:
+          limits: {nvidia.com/gpu: 1}
+        volumeMounts:
+        - {name: shm, mountPath: /dev/shm}
+      volumes:
+      - name: shm
+        emptyDir: {medium: Memory}
