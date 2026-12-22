@@ -25,7 +25,7 @@ tinyrl-gateway &  # Tinker API on port 8000
 tinyrl-node       # runs assigned work on local GPUs
 ```
 
-For a controller-only install, run `pip install -e .`. Run one gateway with its SQLite file at `TINYRL_DB`. On each Linux GPU machine, set `CONTROL_URL` to the gateway and `GPUS` to the local GPU count, then start one node daemon.
+For a controller-only install, run `pip install -e .`. Run one gateway per SQLite file (`TINYRL_DB`). A second gateway using the same file fails at startup because only the first receives the nodes' heartbeats. On each Linux GPU machine, set `CONTROL_URL` to the gateway and `GPUS` to the local GPU count, then start one node daemon.
 
 - Set `CKPT` to a shared bucket such as `gs://...` or `s3://...` for multi-node checkpoints. Local runs default to `/tmp/tinyrl/objects/<version>`. Install `.[gcs]` for GCS.
 - For [Kubernetes](docs/kubernetes.md), build the [image](Dockerfile), set its registry and `CKPT` in [kustomization.yaml](k8s/kustomization.yaml), then run `kubectl apply -k k8s/` on a cluster with nodes labeled `tinyrl-gpu=true`.

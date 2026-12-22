@@ -10,6 +10,7 @@ import msgspec
 import uvicorn
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
+from filelock import FileLock, Timeout
 from pydantic import BaseModel
 
 from tinyrl import wire
@@ -297,15 +298,23 @@ def app(
           logger.warning(f"controller maintain failed: {exc!r}")
         await asyncio.sleep(TICK_MS / 1000)
 
-    maint = asyncio.create_task(maintain_loop())
+    # Lease deadlines live in memory. A second gateway would expire nodes that only heartbeat to the first.
+    path = controller.db.scalar("SELECT file FROM pragma_database_list WHERE name='main'")
     try:
-      yield
-    finally:
-      maint.cancel()
-      with contextlib.suppress(asyncio.CancelledError):
-        await maint
-      await transfers.close()
-      await controller.aclose()
+      lock = FileLock(f"{path}.gateway.lock").acquire(timeout=0) if path else contextlib.nullcontext()
+    except Timeout:
+      raise RuntimeError(f"another gateway is already using {path}") from None
+
+    with lock:
+      maint = asyncio.create_task(maintain_loop())
+      try:
+        yield
+      finally:
+        maint.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+          await maint
+        await transfers.close()
+        await controller.aclose()
 
   api = FastAPI(title="tiny-open-rl", lifespan=lifespan if control else None)
   sdk = APIRouter(prefix="/api/v1")

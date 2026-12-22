@@ -11,6 +11,33 @@ import httpx
 from test.helpers import ControllerTest
 from tinyrl.api import gateway
 from tinyrl.control import estimator
+from tinyrl.control.controller import Controller
+from tinyrl.types import NodeStatus, Op, Reply, Run
+
+
+class TestGatewayOwnership(ControllerTest):
+  async def test_second_gateway_cannot_expire_a_live_trainer(self):
+    def serve(controller):
+      app = gateway.app(controller, control=True)
+      return app.router.lifespan_context(app)
+
+    async with serve(self.controller):
+      req = self.controller.submit_command(Run("trainer", "tiny", 4), Op.CREATE_MODEL, {})
+      [grant] = (await self.controller.take("node", "boot", NodeStatus(1))).grants
+      self.controller.finish("node", "boot", grant.worker, req, Reply.json(), revision=req)
+
+      # Only the first gateway sees heartbeats. The second would reap its stale copy of the lease.
+      other = Controller(self.db_path)
+      self.addAsyncCleanup(other.aclose)
+      other.nodes["node"].until = 0
+      with self.assertRaisesRegex(RuntimeError, "another gateway"):
+        async with serve(other):
+          other.maintain()
+      self.assertEqual(self.controller.record("trainer").owner, (grant.worker, "node", "boot"))
+
+    replacement = Controller(self.db_path)
+    async with serve(replacement):
+      self.assertEqual(replacement.record("trainer").status, "live")
 
 
 class TestInferenceGateway(ControllerTest):
