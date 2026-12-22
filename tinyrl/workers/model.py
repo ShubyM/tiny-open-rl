@@ -536,8 +536,8 @@ class Model:
       for name, value in state.named_tensors(weights_only=sampler)
     }
     info = {"base": self.base, "rank": adapter.r if adapter else 0, "optimizer": not sampler}
-    targets = {name.rsplit(".", 1)[-1] for name in adapter.target_modules} if adapter else set()
     if adapter:
+      targets = {name.rsplit(".", 1)[-1] for name in adapter.target_modules}
       info["flags"] = {flag: bool(targets & modules) for flag, modules in LORA_TARGETS.items()}
     if sampler:
       config = {k: sorted(v) if isinstance(v, set) else v for k, v in (adapter or lm.config).to_dict().items()}
@@ -548,7 +548,7 @@ class Model:
         export_dtype=str(self.dtype).removeprefix("torch."),
       )
     else:
-      info.update(targets=sorted(targets), needs_recovery=state.needs_recovery)
+      info["needs_recovery"] = state.needs_recovery
     return tensors, info
 
   def write_checkpoint(self, run, folder, sampler):
@@ -559,15 +559,13 @@ class Model:
       size = Store.write_checkpoint_files(folder, tensors, meta, rank)
     return size, meta
 
-  def restore_checkpoint(self, target: Run | str, paths: list[Path], optimizer: bool, gradients: bool) -> None:
+  def restore_checkpoint(self, target: Run, paths: list[Path], optimizer: bool, gradients: bool) -> None:
     # Validate the files before allocating a cold run. Each rank maps its own local slices.
     with agree_on_result():
       tensors, meta = read_checkpoint(paths)
-    run = target.id if isinstance(target, Run) else target
+    run = target.id
     fresh = run not in self.runs
     if fresh:
-      if not isinstance(target, Run):
-        raise KeyError(f"no training run {run}")
       self.create_run(run, target.base, target.rank, target.lora)
     try:
       self.restore_run(run, tensors, meta, optimizer, gradients)

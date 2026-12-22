@@ -54,14 +54,12 @@ class Trainer:
     info = {key: meta[key] for key in ("base", "rank", "lora", "flags") if key in meta}
     return Checkpoint(uri, ver, size, now, now + ttl_seconds if ttl_seconds else None, bool(owned), info)
 
-  def load_run(self, run: Run | str, version: str | None, optimizer: bool, gradients: bool) -> None:
+  def load_run(self, run: Run, version: str | None, optimizer: bool, gradients: bool) -> None:
     self.call_model("restore_checkpoint", run, self.store.weight_files(version), optimizer, gradients)
 
   def prepare_run(self, cmd: Cmd):
     """Discard stale weights before restoring the controller's snapshot."""
     rid, run, snapshot = cmd.run, cmd.model, cmd.snapshot
-    if run and run.id != rid:
-      raise ValueError(f"run {run.id} does not match command for {rid}")
     # Keep only the receipt here so drop_run can free the previous tensors before restore.
     receipt = getattr(self.model.runs.get(rid), "receipt", None)
     if snapshot and (not receipt or receipt.snapshot != snapshot):
@@ -70,7 +68,7 @@ class Trainer:
       return
     if not snapshot:
       raise lost_model(rid)
-    self.load_run(run or rid, snapshot, optimizer=True, gradients=True)
+    self.load_run(run, snapshot, optimizer=True, gradients=True)
     self.model.runs[rid].observe(snapshot=snapshot)
 
   @span("trainer.execute")
@@ -88,8 +86,6 @@ class Trainer:
         args = json.loads(cmd.body)
         match op:
           case Op.CREATE_MODEL:
-            if run is None:  # Direct callers using the original command payload.
-              run = Run(rid, args["base_model"], args["rank"], lora=args["lora"])
             self.call_model("create_run", rid, run.base, run.rank, run.lora)
           case Op.OPTIM_STEP:
             reply = Reply.json(type=op, metrics=self.call_model("optim_step", rid, args["adam_params"]))
@@ -99,7 +95,7 @@ class Trainer:
               rid, args["uri"], sampler, args.get("ttl_seconds"), args.get("owned", False), cmd.version
             )
           case Op.LOAD_WEIGHTS:
-            self.load_run(run or rid, cmd.version, optimizer=args["optimizer"], gradients=False)
+            self.load_run(run, cmd.version, optimizer=args["optimizer"], gradients=False)
           case Op.DELETE_MODEL:
             self.drop_run(rid)
           case _:

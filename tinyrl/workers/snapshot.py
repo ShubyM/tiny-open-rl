@@ -166,7 +166,7 @@ async def capture(folder, command):
       stderr=subprocess.STDOUT,
       start_new_session=True,
     )
-  engine = VLLM(f"unix://{name}.sock", "", False, source)
+  engine = VLLM(f"{name}.sock", "", False, source)
   try:
     await engine.wait_healthy()
     await engine.post("/sleep", params={"level": 2})

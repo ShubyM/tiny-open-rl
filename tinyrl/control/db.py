@@ -266,12 +266,6 @@ class DB(sqlite3.Connection):
     self.add_trainer(run, checkpoint.time, "saved")
     return self.put_checkpoint(checkpoint, run)
 
-  def checkpoint_rows(self, run=None, *, now=None):
-    where = " AND c.run_id=:run" if run is not None else ""
-    order = "c.time,c.rowid" if run is not None else "c.time DESC,c.uri DESC"
-    query = f"SELECT c.* FROM checkpoints c WHERE {VISIBLE_CHECKPOINT}{where} ORDER BY {order}"
-    return self.sql(query, {"run": run, "now": time.time() if now is None else now})
-
   def _checkpoint(self, uri, operation, **params):
     parse_uri(uri)
     query = f"{operation} WHERE uri=:uri AND {VISIBLE_CHECKPOINT}"
@@ -345,11 +339,8 @@ class DB(sqlite3.Connection):
         shutil.rmtree(self.drafts / token, ignore_errors=True)
 
   def pin_transfer(self, token, version, expires, files=None):
-    if expires:
-      data = json.dumps(files) if files is not None else None
-      self.sql("INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)", (token, version, expires, data))
-    else:
-      self.sql("DELETE FROM transfers WHERE token=?", (token,))
+    data = json.dumps(files) if files is not None else None
+    self.sql("INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)", (token, version, expires, data))
 
   def record_stability(self, entries, expires, budget):
     start = end = self.scalar("SELECT start_byte+max(1,length) FROM stability ORDER BY start_byte DESC LIMIT 1") or 0

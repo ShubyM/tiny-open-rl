@@ -260,7 +260,7 @@ class TestNodeDaemon(ControllerTest):
     await self.until(entered.is_set, node)
     next_request = self.controller.submit_command(run, Op.CREATE_MODEL, b'{"base_model":"tiny","rank":4,"lora":{}}')
     stopped.set()
-    await self.until(lambda: not node.busy(), node)
+    await self.until(lambda: not node.active(), node)
     self.assertFalse((await self.controller.wait_for_reply(first, 0)).ok)
     await self.reply(next_request, node)
 

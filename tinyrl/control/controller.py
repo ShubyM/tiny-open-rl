@@ -15,7 +15,7 @@ from msgspec import msgpack
 from tinyrl import types
 from tinyrl.control.db import COUNTERS, DB, OWNER, UNSETTLED
 from tinyrl.control.queue import EXPIRED_REPLY, CommandQueue
-from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
+from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession
 from tinyrl.control.scheduler import SchedulerState, schedule, service_budget
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
 from tinyrl.types import Completion, Ev, NodePlan, NodeStatus, Op, Reply, Role, Run
@@ -47,7 +47,7 @@ class Controller:
     self.schedule = scheduler or schedule
     self.events, self.waiters = deque(maxlen=100_000), weakref.WeakValueDictionary()
     self.peer_version = self.db.scalar("PRAGMA data_version")
-    self.plan_due = self.gc_due = self.sweep_due = 0.0
+    self.gc_due = self.sweep_due = 0.0
     self.seq = self.queue.last_seq()
 
   async def aclose(self):
@@ -61,15 +61,11 @@ class Controller:
   def model(self, rid):
     return r.model if (r := self.record(rid)) else None
 
-  def insert_model(self, run, created=None, status="fresh"):
-    if run.role == Role.SAMPLER:
-      self.samplers.setdefault(run.id, SamplingSession(run, created or time.time()))
-    else:
-      with self.db:
-        self.db.add_trainer(run, created, status)
-
   def create_run(self, run):
-    self.insert_model(run)
+    if run.role == Role.SAMPLER:
+      self.samplers.setdefault(run.id, SamplingSession(run, time.time()))
+    else:
+      self.db.add_trainer(run)
     self._created(run)
 
   def join_sampling_session(self, rid):
@@ -213,7 +209,9 @@ class Controller:
     else:
       query = "SELECT id,owner_wid,claimed_at FROM commands WHERE run_id=? AND owner_wid IS NOT NULL ORDER BY seq"
       held = self.db.sql(query, (rid,))
-    return flight_status(row.depth, held, time.time())
+    now = time.time()
+    fly = [{"request_id": k, "trainer": w, "deliveries": 1, "seconds": max(0.0, now - t)} for k, w, t in held]
+    return {"live": True, "queued": row.depth - len(fly), "in_flight": fly}
 
   def delete_run(self, rid, owned=False):
     r = None if owned else self.samplers.get(rid)
@@ -240,7 +238,8 @@ class Controller:
       for c in list(r.calls.values()):
         self.queue.remove_sample(c)
         self.notify(c.id)
-    self.record_event(Ev.RUN_DELETED, {"run": rid})
+    self.record_event(Ev.RUN_DELETED, rid)
+    self.notify()
 
   @property
   def service(self):
@@ -271,8 +270,6 @@ class Controller:
             if not self.complete_command(c.id, None, Completion(reply)):
               break
             c = self.queue.head(c.run)
-    self.plan_due = monotonic() + TICK_MS / 1000
-    return []
 
   def reserve(self, c, owner, block):
     if c.sample:
@@ -373,23 +370,14 @@ class Controller:
       if ev := self.waiters.pop(key, None):
         ev.set()
 
-  def record_event(self, kind: Ev, body: dict) -> types.Event:
-    self.seq += 1
-    now = time.time()
-    ev = types.Event(f"{int(now * 1000)}-{self.seq}", now, str(Ev(kind)), body)
-    self.events.append(ev)
-    if kind in (Ev.RUN_CREATED, Ev.RUN_DELETED, Ev.NODE_UP, Ev.NODE_LOST):
-      self.plan_due = 0.0
-      self.notify()
-    return ev
-
-  def read_events(self, after: str = "0-0", count: int = 10_000) -> list[types.Event]:
-    cut = types.entry_sort_key(after)
-    return [ev for ev in self.events if types.entry_sort_key(ev.id) > cut][:count]
+  def record_event(self, kind: Ev, run: str, **body) -> None:
+    """Keep the run history exported to the SDK as a session trace."""
+    self.events.append(types.Event(time.time(), kind, {"run": run} | body))
 
   def _created(self, run):
     info = {k: getattr(run, k) for k in ("role", "base", "rank", "exclusive", "train_run", "gpus")}
-    self.record_event(Ev.RUN_CREATED, {"run": run.id} | info)
+    self.record_event(Ev.RUN_CREATED, run.id, **info)
+    self.notify()
 
   async def wait_event(self, key, timeout):
     event = self.waiters.setdefault(key, asyncio.Event())
@@ -435,10 +423,8 @@ class Controller:
     """Release in-memory work after commit."""
     if (cur := self.nodes.get(node)) and cur.boot_id == boot:
       del self.nodes[node]
-      for wid in cur.status.workers:
-        self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.node_lost"})
     self.queue.reclaim(node, boot)
-    self.record_event(Ev.NODE_LOST, {"node": node})
+    self.notify()
 
   def expire_node(self, node_id: str, boot_id: str) -> None:
     with self.db:
@@ -452,8 +438,6 @@ class Controller:
         self.expire_node(name, lease.boot_id)
 
   def dispatch(self, node: str, boot: str, st: NodeStatus) -> NodePlan:
-    if monotonic() >= self.plan_due:
-      self.reconcile()
     cancel = self.queue.reclaim(node, boot, st)
     if st.draining:
       return NodePlan(release=dict.fromkeys(st.workers, types.Release.STOP), cancel=cancel)
@@ -479,13 +463,9 @@ class Controller:
       expected = prior.workers.keys() | self.db.column(query, (node, boot_id))
       if missing := expected - st.workers.keys():
         self.lose_trainers(node, boot_id, missing)
-        for wid in sorted(missing):
-          self.record_event(Ev.UNPLACED, {"proc": wid, "rule": "place.emptied"})
       lease.status = st
       if not prior.gpus:
-        self.record_event(Ev.NODE_UP, {"node": node, "gpus": st.gpus, "memory": 0})
-      elif (st.gpus, st.draining) != (prior.gpus, prior.draining):
-        self.plan_due = 0.0
+        self.notify()
       plan = self.dispatch(node, boot_id, st)
       plan.release.update(commits)
     if st.want_sweep and now >= self.sweep_due:
@@ -598,4 +578,4 @@ class Controller:
               s.seen.pop(next(iter(s.seen)))
             if 0 < s.deleted_at <= cutoff and not db.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
               del self.samplers[rid]
-    return self.reconcile()
+    self.reconcile()

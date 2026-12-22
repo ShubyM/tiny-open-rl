@@ -145,7 +145,8 @@ def training_runs(db, run_id=None, project=None, limit=20, offset=0):
 def checkpoints(db, run=None, limit=100, offset=0):
   now = time.time()
   if run is not None:
-    return {"checkpoints": [checkpoint_doc(r, now) for r in db.checkpoint_rows(run, now=now)]}
+    query = f"SELECT c.* FROM checkpoints c WHERE {VISIBLE_CHECKPOINT} AND c.run_id=:run ORDER BY c.time,c.rowid"
+    return {"checkpoints": [checkpoint_doc(r, now) for r in db.sql(query, {"run": run, "now": now})]}
   source = f"FROM checkpoints c WHERE {VISIBLE_CHECKPOINT}"
   with page(db, "c.*", source, "c.time DESC,c.uri DESC", {"now": now}, limit, offset) as (rows, cursor):
     return {"checkpoints": [checkpoint_doc(r, now) for r in rows], "cursor": cursor}

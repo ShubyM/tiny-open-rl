@@ -11,7 +11,7 @@ from time import time_ns
 MAX_LORAS, MAX_SEQS = 16, 256  # vLLM engine limits: --max-loras and max captured CUDA-graph batch size
 
 Role = StrEnum("Role", "TRAINER SAMPLER")
-Ev = StrEnum("Ev", "RUN_CREATED ASSIGNED RUN_DELETED NODE_UP NODE_LOST PLACED UNPLACED")
+Ev = StrEnum("Ev", "RUN_CREATED ASSIGNED RUN_DELETED")
 RunStatus = StrEnum("RunStatus", "FRESH LIVE SAVED LOST DELETED")  # fresh -> live <-> saved, live -> lost, * -> deleted
 OPS = "CREATE_MODEL FORWARD_BACKWARD OPTIM_STEP SAVE_WEIGHTS SAVE_WEIGHTS_FOR_SAMPLER SAVE_WEIGHTS_EXTERNAL LOAD_WEIGHTS DELETE_MODEL SAMPLE"
 Op = StrEnum("Op", OPS)
@@ -188,7 +188,6 @@ class Residency:
 
 @dataclass(frozen=True)
 class Event:
-  id: str
   t: float
   kind: str
   body: dict
@@ -205,7 +204,6 @@ class LocalWorker:
   resident_s: float | None = None
   switch_s: float = 0.0
   idle_s: float | None = None
-  gpu_ms: float = 0.0
   loaded: dict[str, Residency] = field(default_factory=dict)
   pid: int | None = None
   spec: WorkerSpec | None = None

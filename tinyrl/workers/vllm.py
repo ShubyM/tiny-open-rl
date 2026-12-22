@@ -68,16 +68,13 @@ def parse(body: bytes, job: dict) -> Out:
 
 
 class VLLM:
-  def __init__(self, url: str, base: str, lora: bool, server=None, client=None):
+  def __init__(self, socket: str, base: str, lora: bool, server=None, client=None):
     # vLLM closes an idle connection after 5 s, so reuse one for less than that
-    self.socket = url.removeprefix("unix://") if url.startswith("unix://") else None
-    if client is None:
-      pool = {"limit": 0, "keepalive_timeout": 2}
-      connector = aiohttp.UnixConnector(path=self.socket, **pool) if self.socket else aiohttp.TCPConnector(**pool)
-      client = aiohttp.ClientSession(
-        "http://vllm" if self.socket else url, connector=connector, timeout=aiohttp.ClientTimeout(total=None)
-      )
-    self.http, self.base, self.lora, self.server = client, base, lora, server
+    connector = None if client else aiohttp.UnixConnector(path=socket, limit=0, keepalive_timeout=2)
+    self.http = client or aiohttp.ClientSession(
+      "http://vllm", connector=connector, timeout=aiohttp.ClientTimeout(total=None)
+    )
+    self.socket, self.base, self.lora, self.server = socket, base, lora, server
     self.loaded: set[str | None] = set() if lora else {None}  # None names the unchanged base weights
 
   @classmethod
@@ -118,12 +115,12 @@ class VLLM:
       try:
         server = launch(snapshot.namespace("boot", cache, *command), env, pid_namespace=True)
         sock = f"/proc/{server.pid}/root{snapshot.RUN}/ready.sock"
-        return await cls(f"unix://{sock}", base, lora, server).ready(restore_weights=True)
+        return await cls(sock, base, lora, server).ready(restore_weights=True)
       except Exception:
         logger.exception("Snapshot cache %s unavailable, cold booting vLLM", cache)
     sock = os.path.join(tempfile.gettempdir(), f"tinyrl-vllm-{os.urandom(10).hex()}.sock")
     server = launch([*command, "--uds", sock], env)
-    return await cls(f"unix://{sock}", base, lora, server).ready()
+    return await cls(sock, base, lora, server).ready()
 
   async def wait_healthy(self):
     while self.server.poll() is None:
@@ -152,9 +149,8 @@ class VLLM:
       if self.server:
         reap(self.server)
         await asyncio.to_thread(self.server.wait)
-        if self.socket:
-          with contextlib.suppress(FileNotFoundError):
-            os.unlink(self.socket)
+        with contextlib.suppress(FileNotFoundError):
+          os.unlink(self.socket)
         self.server = None
     finally:
       await self.http.close()
@@ -194,7 +190,7 @@ class VLLM:
   async def wake(self) -> None:
     await self.post("/wake_up")
 
-  async def request_sample(self, job: dict, name: str | None) -> bytes:
+  async def sample(self, job: dict, name: str | None) -> bytes:
     strs, ids = split_stop(job["stop"])
     alt_k = int(job.get("prompt_alt_tokens_k") or 0)
     expanded = job.get("target_prompt_logprobs") is not None or alt_k > 0
@@ -212,7 +208,3 @@ class VLLM:
       "return_tokens_as_token_ids": True,  # Distinct tokens can have the same text.
     }
     return await self.post("/v1/completions", json=req)
-
-  async def sample(self, job: dict, name: str | None) -> Out:
-    body = await self.request_sample(job, name)
-    return await asyncio.to_thread(parse, body, job)

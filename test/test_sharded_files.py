@@ -13,6 +13,7 @@ import torch.distributed as dist
 from test.helpers import tiny
 from tinyrl import wire
 from tinyrl.storage.store import Store
+from tinyrl.types import Run
 from tinyrl.workers.model import CheckpointWriteError, Model
 
 
@@ -85,13 +86,13 @@ def exercise(folder):
     fault = patch("tinyrl.workers.model.read_checkpoint", side_effect=OSError("unreadable shard"))
     with fault if rank else contextlib.nullcontext():
       try:
-        model.restore_checkpoint("train", paths, optimizer=True, gradients=True)
+        model.restore_checkpoint(Run("train", "tiny", 0), paths, optimizer=True, gradients=True)
       except ValueError as exc:
         if "unreadable shard" not in str(exc):
           raise
       else:
         raise AssertionError("one rank accepted a checkpoint its peer could not read")
-    model.restore_checkpoint("train", paths, optimizer=True, gradients=True)
+    model.restore_checkpoint(Run("train", "tiny", 0), paths, optimizer=True, gradients=True)
     tensors, meta = store.get(version)
     if not tensors or meta["base"] != "tiny":
       raise AssertionError("trainer did not save after a peer's disk failure")

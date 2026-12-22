@@ -70,9 +70,7 @@ class TestAccounting(ControllerTest):
       self.controller.submit_command(run, Op.SAMPLE, b"{}", cost=999)
     with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 0, 10_000_000, 30_000_000]):
       await self.step_turn(node)
-    w = node.workers["worker"]
     self.assertEqual({r: self.gpu_ms(r) for r in ("short", "long")}, {"short": 10, "long": 50})
-    self.assertEqual(w.gpu_ms, 60)
     self.assertEqual(self.controller.service, {"alice": 60})
     short, long = self.controller.get_run("short"), self.controller.get_run("long")
     self.assertEqual((short["busy_ms"], short["failed"], short["tokens"]), (10, 1, 0))
@@ -233,14 +231,11 @@ class TestAccounting(ControllerTest):
     )
     await self.step_turn(node)
     model.call.assert_not_awaited()
-    w = node.workers["worker"]
-    self.assertEqual(w.gpu_ms, 0)
     self.assertEqual(self.controller.service, {})
     self.controller.submit_command("run", Op.OPTIM_STEP, b"{}")
     with patch("tinyrl.workers.accounting.monotonic_ns", side_effect=[0, 250_000]):
       await self.step_turn(node)
     self.assertEqual(self.gpu_ms("run"), 0.5)
-    self.assertEqual(w.gpu_ms, 0.5)
     self.assertEqual(self.controller.service, {"run-account": 0.5})
     run = self.controller.get_run("run")
     self.assertEqual((run["cmds"], run["failed"], run["steps"], run["tokens"]), (1, 2, 0, 0))

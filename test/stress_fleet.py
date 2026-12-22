@@ -199,7 +199,7 @@ class Stress(ControllerTest):
     if graceful:
       node.begin_drain()
       deadline = time.monotonic() + 10.0
-      while (node.busy() or node.workers) and time.monotonic() < deadline:
+      while (node.active() or node.workers) and time.monotonic() < deadline:
         await asyncio.sleep(0.02)
     self.loops.pop(name).cancel()
     await node.close()
@@ -308,7 +308,7 @@ class Stress(ControllerTest):
       out.append(f"{node.id}: gpus={node.gpus} on={on} physical={node.occ.on} draining={node.draining}")
       for proc, h in node.workers.items():
         out.append(
-          f"  {proc} role={h.spec.role.value} gpus={h.spec.gpus} loaded={sorted(h.loaded)} resident={h.resident} running={list(h.running)}"
+          f"  {proc} role={h.spec.role.value} gpus={h.spec.gpus} loaded={sorted(h.loaded)} resident={h.resident} running={list(h.tasks)}"
         )
     print("\n".join(out), file=sys.stderr)
 
@@ -470,7 +470,7 @@ class Stress(ControllerTest):
       self.controller.delete_run(session)
     try:
       async with asyncio.timeout(30):
-        while self.controller.state().procs or any(n.workers or n.busy() for n in self.nodes.values()):
+        while self.controller.state().procs or any(n.workers or n.active() for n in self.nodes.values()):
           await asyncio.sleep(0.05)
     except TimeoutError:
       workers = {n.id: sorted(n.workers) for n in self.nodes.values()}
@@ -484,7 +484,7 @@ class Stress(ControllerTest):
       ),
       "unexpected version pins": sorted(
         set(self.controller.live_versions())
-        - {c.version.partition("@")[0] for c in list(self.controller.db.checkpoint_rows())}
+        - {v.partition("@")[0] for v in self.controller.db.column("SELECT version FROM checkpoints")}
       ),
       "owners": [r for r in trainers if (row := self.controller.record(r)) and row.owner],
       "on GPUs": {n.id: dict(n.occ.on) for n in self.nodes.values() if n.occ.on},

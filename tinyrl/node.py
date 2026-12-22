@@ -58,7 +58,7 @@ class Worker:
     # A block stays reserved from admission through resume, execution and physical release.
     self.block, self.bound = tuple(resident), tuple(bound)
     self.resumed_at = monotonic() if resident else None
-    self.idle_since = self.switch_s = self.gpu_ms = 0.0
+    self.idle_since = self.switch_s = 0.0
     self.loaded: dict[str, types.Residency] = {}
     self.offering: str | None = None
     self.tasks: dict[tuple[str, int], asyncio.Task] = {}  # retained through acknowledgement
@@ -71,15 +71,14 @@ class Worker:
 
   @property
   def failed(self):
-    return self.broken or ((proc := getattr(self.model, "proc", None)) is not None and proc.poll() is not None)
+    proc, conn = getattr(self.model, "proc", None), getattr(self.model, "conn", None)
+    return self.broken or getattr(conn, "closed", False) is True or (proc is not None and proc.poll() is not None)
 
   def active(self):
     # Maintenance starts only on idle workers.
     return (self.maintenance,) if self.maintenance else self.tasks.values()
 
-  def observe(self, now: float, holding=None) -> types.LocalWorker:
-    if holding is None:
-      holding = dict(self.tasks.keys())
+  def observe(self, now: float, holding: dict[str, int]) -> types.LocalWorker:
     return types.LocalWorker(
       current=self.block,
       bound=self.bound,
@@ -88,7 +87,6 @@ class Worker:
       resident_s=now - self.resumed_at if self.resumed_at is not None else None,
       switch_s=self.switch_s,
       idle_s=now - self.idle_since if self.idle_since else None,
-      gpu_ms=self.gpu_ms,
       loaded=self.loaded.copy(),
       pid=p.pid if (p := getattr(self.model, "proc", None)) and p.poll() is None else None,
       spec=self.spec,
@@ -189,7 +187,6 @@ class Worker:
           self.idle_since = monotonic()
           if DEBUG:
             print(f"{self.id} {cmd.request_id} {cmd.op:24s} {charge.busy_ms:9d} ms")
-        self.gpu_ms += charge.gpu_ms
         return replace(done, charge=charge, attempt=cmd.attempt)
     except Exception as exc:
       self.broken = True
@@ -216,9 +213,6 @@ class NodeDaemon:
     for worker in self.workers.values():
       tasks.extend(worker.active())
     return tasks
-
-  def busy(self):
-    return bool(self.staging) or any(w.active() for w in self.workers.values())
 
   def open_trainer(self, worker_id: str, width: int, env: dict[str, str]) -> Process:
     dist = ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={width}"] if width > 1 else []
@@ -257,7 +251,7 @@ class NodeDaemon:
           del w.loaded[rid]
           w.offering = None
     except Exception as exc:
-      if rid in w.loaded and not w.failed and not getattr(w.model, "broken", False):
+      if rid in w.loaded and not w.failed:
         w.loaded[rid] = w.loaded.pop(rid)  # Give siblings their turn before retrying a failed save.
         logger.warning(f"{w.id} could not detach {rid}, retrying: {exc!r}")
         await asyncio.sleep(TICK)
@@ -357,7 +351,7 @@ class NodeDaemon:
       if self.draining:
         return False
     start, deadline = monotonic(), self.last_ok + lease
-    idle = 0 if self.busy() or self.draining else min(wait_ms, int(1000 * self.wake_delay(lease / 2)))
+    idle = 0 if self.active() or self.draining else min(wait_ms, int(1000 * self.wake_delay(lease / 2)))
     status = self.observe(start)
     try:
       async with asyncio.timeout_at(deadline):

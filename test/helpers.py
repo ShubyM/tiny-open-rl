@@ -121,7 +121,7 @@ class FakeEngine:
     pass
 
   async def sample(self, job: dict, name: str | None):
-    from tinyrl.workers.sampler import Out, Seq
+    from tinyrl.wire import Out, Seq
 
     tokens = [(job["prompt"][-1] + 1 + i) % 32 for i in range(job["max_tokens"])]
     top = [{t: -1.0, 0: -2.0} for t in tokens]
@@ -149,7 +149,7 @@ class TinyEngine(FakeEngine):
     import torch
 
     from tinyrl.types import Run
-    from tinyrl.workers.sampler import Out, Seq
+    from tinyrl.wire import Out, Seq
 
     model = self.base
     if name:

@@ -1,17 +1,8 @@
 from test.helpers import ControllerTest
-from tinyrl.types import Ev, LocalWorker, NodeStatus, Op, Reply, Residency, Run
+from tinyrl.types import LocalWorker, NodeStatus, Op, Reply, Residency, Run
 
 
 class TestEvents(ControllerTest):
-  async def test_round_trip(self):
-    first = self.controller.record_event(Ev.NODE_UP, {"node": "n", "gpus": 2, "memory": 0}).id
-    second = self.controller.record_event(Ev.NODE_LOST, {"node": "n"}).id
-    events = self.controller.read_events()
-    self.assertEqual([(e.id, e.kind) for e in events], [(first, "node_up"), (second, "node_lost")])
-    self.assertEqual(events[0].body, {"node": "n", "gpus": 2, "memory": 0})
-    self.assertLessEqual(events[0].t, events[1].t)
-    self.assertEqual([e.id for e in self.controller.read_events(first)], [second])
-
   async def test_the_scheduler_assigns_new_runs_and_the_log_has_the_process_membership(self):
     for run in ("a", "b"):
       self.controller.create_run(Run(run, "tiny", 4))
@@ -56,4 +47,3 @@ class TestEvents(ControllerTest):
       else:
         self.controller.expire_node(node, node)
       self.assertEqual(len(self.controller.state().procs), 0)
-      self.assertEqual([e.body["proc"] for e in self.controller.events if e.kind == Ev.UNPLACED][-1], g.worker)

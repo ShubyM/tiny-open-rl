@@ -461,7 +461,7 @@ class TestModel(unittest.TestCase):
 
       snap = trainer.save_run(run, new_id().replace("-", ""))
       body = json.dumps({"uri": f"tinker://{run}/weights/snap", "optimizer": True}).encode()
-      result = trainer.execute(Cmd(run, "3", Op.LOAD_WEIGHTS, body, version=snap))
+      result = trainer.execute(Cmd(run, "3", Op.LOAD_WEIGHTS, body, model=Run(run, "tiny", 4, lora=LORA), version=snap))
       self.assertTrue(result.reply.ok, result.reply.body)
       result = trainer.execute(Cmd(run, "4", Op.OPTIM_STEP, b'{"adam_params":{}}'))
       self.assertTrue(result.reply.ok, result.reply.body)
@@ -523,7 +523,7 @@ class TestTrainer(ControllerTest):
         await asyncio.sleep(0.01)
 
   async def finish_worker(self, proc):
-    await self.until(lambda: proc not in self.node.workers and not self.node.busy())
+    await self.until(lambda: proc not in self.node.workers and not self.node.active())
 
   async def drain_and_evict(self, proc):
     self.node.draining = True
@@ -536,7 +536,7 @@ class TestTrainer(ControllerTest):
     self.controller.create_run(Run(run, "tiny", 0))
     await self.submit(run, (Op.CREATE_MODEL, {"base_model": "tiny", "rank": 0, "lora": {}}), (Op.DELETE_MODEL, {}))
     await self.node.bind(run, run)
-    await self.until(lambda: run in self.node.processes and run not in self.node.workers and not self.node.busy())
+    await self.until(lambda: run in self.node.processes and run not in self.node.workers and not self.node.active())
     child = self.node.processes[run]
     self.assertTrue(child.closed)
     self.assertIsNone((self.controller.get_run(run)).get("owner"))
@@ -773,8 +773,9 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
             (Op.FORWARD_BACKWARD, proto_body(run)),
             (Op.SAVE_WEIGHTS_FOR_SAMPLER, {"uri": f"tinker://{run}/sampler_weights/s1"}),
           ]
+          spec = Run(run, base, rank, lora=lora)
           for i, (op, body) in enumerate(commands):
-            cmd = Cmd(run, str(i), op, body if isinstance(body, bytes) else json.dumps(body).encode())
+            cmd = Cmd(run, str(i), op, body if isinstance(body, bytes) else json.dumps(body).encode(), model=spec)
             result = single.execute(cmd) if run == r1 else await asyncio.wait_for(multi.call("execute", cmd), 90)
             if i == 0:
               bad = Cmd(run, "bad", Op.FORWARD_BACKWARD, mixed.SerializeToString(), custom_loss=graph)
@@ -794,8 +795,9 @@ class TestDistributedTrainer(unittest.IsolatedAsyncioTestCase):
         exp_state = store.get(reference)[0]
         for recovering in (False, True):
           if recovering:
-            await multi.call("load_run", r2, saved_versions[-1], False, False)  # discard optimizer and gradients
-            await multi.call("load_run", r2, reference, True, True)
+            target = Run(r2, base, rank, lora=lora)
+            await multi.call("load_run", target, saved_versions[-1], False, False)  # discard optimizer and gradients
+            await multi.call("load_run", target, reference, True, True)
           got_state = store.get(await asyncio.wait_for(multi.call("save_run", r2, uuid.uuid4().hex), 30))[0]
           self.assertEqual(exp_state.keys(), got_state.keys(), f"rank {rank} parked state")
           for name in exp_state:

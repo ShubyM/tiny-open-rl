@@ -12,7 +12,6 @@ from tinyrl.node import ControlClient
 from tinyrl.types import (
   Charge,
   Checkpoint,
-  Ev,
   FencedError,
   LocalWorker,
   NodeStatus,
@@ -159,20 +158,6 @@ class TestController(ControllerTest):
     [next_grant] = (await self.controller.take("n1", "b1", ready)).grants
     self.assertEqual(next_grant.work[0].request_id, request_ids[1])
 
-  async def test_take_recomputes_placement_only_when_its_inputs_changed(self):
-    with (
-      mock.patch("tinyrl.control.controller.TICK_MS", 10**9),
-      mock.patch.object(self.controller, "reconcile", wraps=self.controller.reconcile) as plan,
-    ):
-      run_id = self.new_run()
-      await self.controller.take("n1", "b1", NodeStatus(1))
-      self.controller.submit_command(run_id, Op.OPTIM_STEP, b"")
-      await self.controller.take("n1", "b1", NodeStatus(1))
-      self.assertEqual(plan.call_count, 1)
-      self.new_run()
-      await self.controller.take("n1", "b1", NodeStatus(1))
-      self.assertEqual(plan.call_count, 2)
-
   async def test_expired_dedupe_keys_are_swept_less_often_than_the_tick(self):
     self.controller.maintain()
     with self.controller.db:
@@ -306,7 +291,7 @@ class TestController(ControllerTest):
     self.assertEqual(info["status"], RunStatus.SAVED)
     self.assertIn(snap_ver, self.controller.live_versions())
     self.assertEqual(
-      list(self.controller.db.checkpoint_rows(run_id)), []
+      self.controller.db.column("SELECT uri FROM checkpoints WHERE run_id=?", (run_id,)), []
     )  # parked snapshots stay out of user checkpoints
 
     # Read-only SAVE_WEIGHTS on n2 keeps parked snap; mutating OPTIM_STEP clears it.
@@ -492,7 +477,8 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
       with mock.patch("tinyrl.control.controller.LEASE_MS", 0):
         controller = Controller(f"{tmp}/tinyrl.db")
       controller.maintain()
-      self.assertEqual([e.kind for e in controller.read_events()].count(Ev.NODE_LOST), 1)
+      self.assertEqual(controller.nodes, {})
+      self.assertEqual(controller.db.scalar("SELECT count(*) FROM fenced"), 1)
       await controller.aclose()
       # Reaped boot_id stays fenced even across another controller restart.
       controller = Controller(f"{tmp}/tinyrl.db")
@@ -576,7 +562,7 @@ class TestControlRestart(unittest.IsolatedAsyncioTestCase):
         # Draining the node after controller restart snapshots the dirty trainer and publishes `snap`.
         node.begin_drain()
         async with asyncio.timeout(5):
-          while node.workers or node.busy():
+          while node.workers or node.active():
             await node.tick()
             await asyncio.sleep(0.005)
         info = controller.get_run(rid)

@@ -170,7 +170,7 @@ class TestAPI(ControllerTest):
     self.assertEqual((await self.http.put(f"{final}/ttl", json={"ttl_seconds": 60})).status_code, 400)
     self.assertEqual((await self.http.put(f"{final}/ttl", json={"ttl_seconds": None})).status_code, 200)
     self.controller.maintain()
-    self.assertEqual(len(list(self.controller.db.checkpoint_rows())), 2)
+    self.assertEqual(self.controller.db.scalar("SELECT count(*) FROM checkpoints"), 2)
     self.assertEqual((await self.http.delete(final)).status_code, 200)
     self.assertEqual((await self.http.delete(final)).status_code, 404)
 
@@ -186,7 +186,10 @@ class TestAPI(ControllerTest):
       if self.controller.db.get_checkpoint("tinker://r/weights/soon") is None:
         break
       await asyncio.sleep(0.05)
-    self.assertEqual([c.uri for c in list(self.controller.db.checkpoint_rows())], ["tinker://r/weights/later"])
+    visible = self.controller.db.column(
+      "SELECT uri FROM checkpoints WHERE expires_at IS NULL OR expires_at>?", (time.time(),)
+    )
+    self.assertEqual(visible, ["tinker://r/weights/later"])
     async with asyncio.timeout(2):
       while self.controller.db.one("SELECT 1 FROM checkpoints WHERE uri=?", ("tinker://r/weights/soon",)):
         await asyncio.sleep(0.02)
@@ -505,9 +508,7 @@ class TestAPI(ControllerTest):
     self.fail(f"never: {data}")
 
   async def sampler_runs(self) -> list[str]:
-    return [
-      e.body["run"] for e in self.controller.read_events() if e.kind == "run_created" and e.body["role"] == "sampler"
-    ]
+    return [e.body["run"] for e in self.controller.events if e.kind == "run_created" and e.body["role"] == "sampler"]
 
   async def test_only_sampling_sessions_get_a_sampler_and_it_ends_with_its_training_run(self):
     sft = await self.create_model()
@@ -676,7 +677,8 @@ class TestAPI(ControllerTest):
 
     # Leave the first command claimed and the second queued when the controller restarts.
     report = NodeStatus(
-      self.node.gpus, workers={wid: w.observe(time.monotonic()) for wid, w in self.node.workers.items()}
+      self.node.gpus,
+      workers={wid: w.observe(time.monotonic(), dict(w.tasks)) for wid, w in self.node.workers.items()},
     )
     plan = await self.controller.take(self.node.id, self.node.boot_id, report)
     [first] = [w for g in plan.grants for w in g.work if w.run == run_id]

@@ -97,7 +97,7 @@ class TestNode(NodeDaemon):
       while True:
         await self.tick()
         q = self.control.queued_and_in_flight(run)
-        if not q.get("queued") and not q.get("in_flight") and not self.busy():
+        if not q.get("queued") and not q.get("in_flight") and not self.active():
           break
         await asyncio.sleep(0.002)
     ps = self.control.state().procs_of(run)

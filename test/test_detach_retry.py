@@ -33,6 +33,19 @@ class TestDetachRetry(unittest.IsolatedAsyncioTestCase):
     self.worker = self.node.workers["w"] = Worker("w", WorkerSpec(lora=True), self.model)
     self.worker.loaded = {r: Residency(revision=f"{r}/1") for r in ("a", "b")}
 
+  async def test_closed_pipe_marks_worker_broken_without_retrying_detach(self):
+    self.model.conn = SimpleNamespace(closed=False)
+    self.model.proc = SimpleNamespace(poll=lambda: None)
+
+    def disconnect(*args):
+      self.model.conn.closed = True
+      raise EOFError("pipe closed")
+
+    self.model.call.side_effect = disconnect
+    await self.node.transition(self.worker, DetachRun("a"))
+    self.assertTrue(self.worker.broken)
+    self.assertEqual(self.model.call.await_count, 1)
+
   async def test_stop_saves_other_runs_and_retries_only_the_failed_snapshot(self):
     saves = iter([OSError("storage unavailable"), "snapshot-b", "snapshot-a"])
 

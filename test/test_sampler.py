@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -15,8 +16,9 @@ from tinyrl.api.gateway import app
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Charge, Cmd, Op, Role, Run
+from tinyrl.wire import Out, Seq
 from tinyrl.workers.accounting import GpuTimer
-from tinyrl.workers.sampler import Out, Sampler, Seq, encode
+from tinyrl.workers.sampler import Sampler
 from tinyrl.workers.vllm import VLLM
 
 JOB = {
@@ -72,7 +74,7 @@ class TestSampler(ControllerTest):
       [None, {2: -1.0, 5: -0.1}, {3: -2.0}],
     )
     job = JOB | {"prompt_logprobs": True, "prompt_logprobs_last_n": 1, "topk_prompt": 2, "topk_sample": 1}
-    res = pb.SampleResponse.FromString(encode(job, out))
+    res = pb.SampleResponse.FromString(wire.sample_output(wire.SampleJob(**job), out))
     plp = np.frombuffer(res.prompt_logprobs, np.float32)
     self.assertTrue(np.isnan(plp[0]) and np.isnan(plp[1]))
     self.assertEqual(plp[2], -2.0)
@@ -112,7 +114,7 @@ class TestSampler(ControllerTest):
     engine.post = mock.AsyncMock()
     for stop, ignore, strings, ids in ((None, False, [], []), ([], True, [], []), (["end", 7], False, ["end"], [7])):
       with self.subTest(stop=stop):
-        await engine.request_sample(JOB | {"stop": stop}, None)
+        await engine.sample(JOB | {"stop": stop}, None)
         request = engine.post.await_args.kwargs["json"]
         self.assertEqual(
           (request.get("ignore_eos", False), request["stop"], request["stop_token_ids"]), (ignore, strings, ids)
@@ -164,9 +166,10 @@ class TestSampler(ControllerTest):
     runner = web.AppRunner(app)
     await runner.setup()
     self.addAsyncCleanup(runner.cleanup)
-    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    sock = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "vllm.sock")
+    await web.UnixSite(runner, sock).start()
     sampler = Sampler("base", False)
-    sampler.running = VLLM(f"http://127.0.0.1:{runner.addresses[0][1]}", "base", False)
+    sampler.running = VLLM(sock, "base", False)
     self.addAsyncCleanup(sampler.close)
     raw = b'{"prompt":[2,3],"seed":17,"prompt_logprobs":true,"topk_sample":2}'
     from tinyrl.workers import vllm

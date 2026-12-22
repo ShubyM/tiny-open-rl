@@ -3,7 +3,6 @@
 import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
 
@@ -22,11 +21,6 @@ class RequestGoneError(LookupError):
 
 class QueueFullError(RuntimeError):
   """Raised when in-memory sampling queues hit SAMPLE_QUEUE_BYTES (maps to HTTP 429)."""
-
-
-def flight_status(total: int, active: Iterable[tuple[str, str, float]], now: float) -> dict:
-  fly = [{"request_id": k, "trainer": w, "deliveries": 1, "seconds": max(0.0, now - t)} for k, w, t in active]
-  return {"live": True, "queued": total - len(fly), "in_flight": fly}
 
 
 @dataclass
