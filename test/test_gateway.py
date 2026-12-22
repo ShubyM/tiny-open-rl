@@ -108,6 +108,17 @@ class TestEstimator(unittest.TestCase):
     res = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True)
     self.assertEqual(res.returncode, 0, res.stderr)
 
+  def test_gpus_does_not_cache_failures_and_rejects_oversized_models(self):
+    self.addCleanup(estimator.estimate.cache_clear)
+    ok = SimpleNamespace(parameter_count={"BF16": 8_000_000_000})
+    huge = SimpleNamespace(parameter_count={"BF16": 100_000_000_000})
+    with patch("huggingface_hub.get_safetensors_metadata", side_effect=[OSError("offline"), ok, huge]):
+      self.assertEqual(estimator.gpus("org/flaky", "full"), 1)
+      self.assertEqual(estimator.gpus("org/flaky", "full"), 2)
+      self.assertEqual(estimator.gpus("org/flaky", "full"), 2)  # cached without a third lookup
+      with self.assertRaises(ValueError):
+        estimator.gpus("org/huge", "full")
+
 
 if __name__ == "__main__":
   unittest.main()

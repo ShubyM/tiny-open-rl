@@ -183,6 +183,32 @@ class TestController(ControllerTest):
     self.controller.maintain()
     self.assertFalse(list(self.controller.db.sql("SELECT req_id FROM dedup")))
 
+  async def test_gc_prunes_reused_sample_dedup_keys_and_expired_session_custom_losses(self):
+    sid = self.new_run(role=Role.SAMPLER)
+    session = self.controller.samplers[sid]
+    session.seen[1] = ("old-1", 0.0)
+    session.seen[2] = ("old-2", 0.0)
+    refreshed = self.controller.submit_command(sid, Op.SAMPLE, b"{}", seq_id=1)
+
+    spec = {
+      "inputs": [{"name": "logprobs", "rank": 1}],
+      "graph": {"format": 1, "nodes": [{"op": "output", "target": "output", "name": "o"}]},
+    }
+    self.controller.db.heartbeat_session("expired")
+    self.controller.db.sql("UPDATE sessions SET active=0,seen=0 WHERE id='expired'")
+    self.controller.db.heartbeat_session("live")
+    _, gone = self.controller.create_custom_loss("expired", 1, spec)
+    _, kept = self.controller.create_custom_loss("live", 1, spec)
+    _, standalone = self.controller.create_custom_loss("unregistered", 1, spec)
+
+    self.controller.gc_due = 0.0
+    self.controller.maintain()
+    self.assertEqual(list(session.seen), [1])
+    self.assertEqual(session.seen[1][0], refreshed)
+    self.assertIsNone(self.controller.custom_loss_owner(gone))
+    self.assertEqual(self.controller.custom_loss_owner(kept).session_id, "live")
+    self.assertEqual(self.controller.custom_loss_owner(standalone).session_id, "unregistered")
+
   async def test_state_prunes_deleted_runs_and_late_finish_is_ignored(self):
     run_id = self.new_run()
     req = self.controller.submit_command(run_id, Op.FORWARD_BACKWARD, b"")

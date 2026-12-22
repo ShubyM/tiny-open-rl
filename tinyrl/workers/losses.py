@@ -1,5 +1,6 @@
 """Built-in RL loss functions and validated Tinker FX custom-loss graph executor."""
 
+import functools
 import math
 import operator
 
@@ -128,6 +129,7 @@ def value_attribute(value, attr):
   return result
 
 
+@functools.cache
 def tensor_operations():
   """Resolve registered numerical APIs and tensor metadata once, including public aliases."""
   ops = {"builtins.getattr": value_attribute}
@@ -150,9 +152,6 @@ def tensor_operations():
   ops.update({f"math.{k}": v for k, v in vars(math).items() if not k.startswith("_") and callable(v)})
   ops.update({f"operator.{k}": getattr(operator, k) for k in CUSTOM_OPERATORS})
   return ops
-
-
-OPERATIONS = tensor_operations()
 
 
 def _argument(arg):
@@ -188,7 +187,7 @@ def _argument(arg):
 
 def custom_objective(spec, data=()):
   """Build a tensor program from validated operations. Graph names are data, never Python source."""
-  inputs, calls = {}, []
+  inputs, calls, operations = {}, [], tensor_operations()
   for node in validate_custom_loss(spec):
     op, name, target = node["op"], node["name"], node["target"]
     if op == "placeholder":
@@ -199,9 +198,9 @@ def custom_objective(spec, data=()):
       output = args
       break
     key = f"Tensor.{target}" if op == "call_method" else target.removeprefix("_")
-    if key not in OPERATIONS:
+    if key not in operations:
       raise ValueError(f"invalid custom loss operation {target!r}")
-    calls.append((name, OPERATIONS[key], args, _argument({"dict": node.get("kwargs", {})})))
+    calls.append((name, operations[key], args, _argument({"dict": node.get("kwargs", {})})))
 
   for declared in spec["inputs"]:
     key = "target_tokens" if declared["name"] == "logprobs" else declared["name"]

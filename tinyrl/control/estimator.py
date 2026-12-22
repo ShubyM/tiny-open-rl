@@ -3,7 +3,6 @@
 Activations are left to the dynamic token_budget in model.py. No static reserve is added here.
 """
 
-import contextlib
 import functools
 import json
 import os
@@ -12,21 +11,17 @@ import re
 OVERHEAD = int(0.75 * 1024**3)  # measured: 529 MiB CUDA context + ~210 MiB cuBLAS, H100
 
 
-def estimate(
-  repo: str,
-  mode: str,
-  budget: int = 80 * 1024**3,
-  revision: str = "main",
-  max_model_len: int = 4096,
-) -> tuple[int, int | None]:
+@functools.lru_cache
+def estimate(repo: str, mode: str) -> tuple[int, int | None]:
+  budget, max_model_len = 80 * 1024**3, 4096
   from huggingface_hub import get_safetensors_metadata, hf_hub_download
 
-  meta = get_safetensors_metadata(repo, revision=revision).parameter_count
+  meta = get_safetensors_metadata(repo).parameter_count
   if mode == "full":
     tot = sum(meta.values()) * 16 + OVERHEAD
   elif mode == "vllm":
     base = sum(c * (1 if k == "BOOL" else int(re.search(r"\d+", k).group()) // 8) for k, c in meta.items())
-    with open(hf_hub_download(repo, "config.json", revision=revision)) as f:
+    with open(hf_hub_download(repo, "config.json")) as f:
       raw = json.load(f)
     cfg = raw.get("text_config") or raw
     dim = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
@@ -37,9 +32,13 @@ def estimate(
   return tot, next((n for n in (1, 2, 4, 8) if (tot - OVERHEAD) / n + OVERHEAD <= budget), None)
 
 
-@functools.lru_cache
 def gpus(repo: str, mode: str) -> int:
-  with contextlib.suppress(Exception):
-    if "/" in repo and "://" not in repo and not os.path.exists(repo):
-      return estimate(repo, mode)[1] or 1
-  return 1
+  if "/" not in repo or "://" in repo or os.path.exists(repo):
+    return 1
+  try:
+    _, width = estimate(repo, mode)
+  except Exception:
+    return 1
+  if width is None:
+    raise ValueError(f"{repo} does not fit on 8 GPUs for {mode}")
+  return width

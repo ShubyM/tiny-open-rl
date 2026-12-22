@@ -167,10 +167,10 @@ def install_methods(api: APIRouter, controller: Controller, *, inference_only: b
     loss_id = None
     if req.loss_fn == "custom":
       loss_id = wire.loss_config(req).get("loss_id")
-      if not isinstance(loss_id, str) or (spec := controller.get_custom_loss(loss_id)) is None:
+      if not isinstance(loss_id, str) or (owner := controller.custom_loss_owner(loss_id)) is None:
         raise ValueError(f"unknown custom loss_id {loss_id!r}")
       rec = require_run(req.model_id)
-      if rec.session and spec.get("session_id") and spec["session_id"] != rec.session:
+      if rec.session and owner.session_id and owner.session_id != rec.session:
         raise ValueError(f"custom loss {loss_id!r} belongs to another session")
     return submit(
       req.model_id, Op.FORWARD_BACKWARD, body, req.seq_id or None, wire.cost(req), uri=loss_id, stability_refs=refs

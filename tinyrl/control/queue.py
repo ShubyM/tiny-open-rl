@@ -12,7 +12,7 @@ from tinyrl.control import samples
 from tinyrl.control.db import OWNER
 from tinyrl.types import SAVE_KINDS, Cmd, Op, Owner, Reply, StabSlice
 
-LIVE_REPLY = "(expires>? OR EXISTS(SELECT 1 FROM commands WHERE commands.id=replies.id))"
+EXPIRED_REPLY = "(expires<=? AND NOT EXISTS(SELECT 1 FROM commands WHERE commands.id=replies.id))"
 COLUMNS = "seq,id,run_id AS run,op,cost,uri,owner_wid,owner_node,owner_boot,gpus,claimed_at,snapshot,version,0 AS attempt,0 AS sample"
 LOSS = "(SELECT data FROM custom_losses WHERE id=commands.uri AND commands.op='forward_backward')"
 PAYLOAD = f"{COLUMNS},body,stab,{LOSS} AS loss"
@@ -103,6 +103,7 @@ class CommandQueue:
     session.calls[c.id] = session.streams[c.version][c.id] = c
     self.queued_bytes += len(cmd.body)
     if seq_id is not None:
+      session.seen.pop(seq_id, None)  # Keep insertion order aligned with expiry when reusing an expired key.
       session.seen[seq_id] = (c.id, expires)
     if path and not ckpt:
       return ValueError(f"no checkpoint at {path}")
@@ -200,7 +201,7 @@ class CommandQueue:
     if sample:
       return self.sample_replies.read_reply(req, ttl, pending=bool(self.get(req)))
     now = time.time()
-    if row := self.db.one(f"SELECT data,expires FROM replies WHERE id=? AND {LIVE_REPLY}", (req, now)):
+    if row := self.db.one(f"SELECT data,expires FROM replies WHERE id=? AND NOT {EXPIRED_REPLY}", (req, now)):
       if row.expires > now + ttl:
         self.db.sql("UPDATE replies SET expires=min(expires,?) WHERE id=?", (now + ttl, req))
       return msgpack.decode(row.data, type=Reply)

@@ -14,7 +14,7 @@ from msgspec import msgpack
 
 from tinyrl import types
 from tinyrl.control.db import COUNTERS, DB, OWNER, UNSETTLED
-from tinyrl.control.queue import LIVE_REPLY, CommandQueue
+from tinyrl.control.queue import EXPIRED_REPLY, CommandQueue
 from tinyrl.control.samples import STABILITY_BYTES, STABILITY_TTL, SamplingSession, flight_status
 from tinyrl.control.scheduler import SchedulerState, schedule, service_budget
 from tinyrl.helpers import LEASE_MS, SWEEP_S, getenv
@@ -124,9 +124,8 @@ class Controller:
       self.put_reply(req, Reply.json(type="create_custom_loss", loss_id=loss))
     return req, loss
 
-  def get_custom_loss(self, loss):
-    if data := self.db.scalar("SELECT data FROM custom_losses WHERE id=?", (loss,)):
-      return msgpack.decode(data)
+  def custom_loss_owner(self, loss):
+    return self.db.one("SELECT session_id FROM custom_losses WHERE id=?", (loss,))
 
   def put_reply(self, key, reply):
     self.db.sql(
@@ -217,21 +216,23 @@ class Controller:
     return flight_status(row.depth, held, time.time())
 
   def delete_run(self, rid, owned=False):
-    with self.db as db:
-      if not (r := self.record(rid)):
-        return
-      if owned:
-        db.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
-      if not r.sample:
-        self.set_source("deleted", "id=?", (rid,))
-        error = msgpack.encode(Reply.error(RuntimeError(f"run {rid} was deleted")))
-        db.sql(
-          """INSERT INTO replies SELECT id,?,? FROM commands WHERE run_id=?
-          ON CONFLICT(id) DO UPDATE SET expires=excluded.expires""",
-          (time.time() + REPLY_TTL, error, rid),
-        )
-        for (req,) in db.sql("DELETE FROM commands WHERE run_id=? RETURNING id", (rid,)):
-          self.notify(req)
+    r = None if owned else self.samplers.get(rid)
+    if r is None:
+      with self.db as db:
+        if not (r := self.record(rid)):
+          return
+        if owned:
+          db.sql("DELETE FROM checkpoints WHERE run_id=? AND owned", (rid,))
+        if not r.sample:
+          self.set_source("deleted", "id=?", (rid,))
+          error = msgpack.encode(Reply.error(RuntimeError(f"run {rid} was deleted")))
+          db.sql(
+            """INSERT INTO replies SELECT id,?,? FROM commands WHERE run_id=?
+            ON CONFLICT(id) DO UPDATE SET expires=excluded.expires""",
+            (time.time() + REPLY_TTL, error, rid),
+          )
+          for (req,) in db.sql("DELETE FROM commands WHERE run_id=? RETURNING id", (rid,)):
+            self.notify(req)
     if r.sample:
       r.deleted_at = time.time()
       r.receipts.clear()
@@ -240,9 +241,6 @@ class Controller:
         self.queue.remove_sample(c)
         self.notify(c.id)
     self.record_event(Ev.RUN_DELETED, {"run": rid})
-
-  def account(self, rid):
-    return self.model(rid).billing_account(self.model)
 
   @property
   def service(self):
@@ -265,12 +263,14 @@ class Controller:
 
   def reconcile(self):
     """Resolve invalid FIFO heads even on a fleet with no available GPUs."""
-    with self.db:
-      query = "SELECT * FROM ready_trainers WHERE run_status='lost' OR op='load_weights'"
-      for c in self.db.sql(query).fetchall():
-        while c and not c.owner and (reply := self.rejection(c)):
-          self.complete_command(c.id, None, Completion(reply))
-          c = self.queue.head(c.run)
+    query = "SELECT * FROM ready_trainers WHERE run_status='lost' OR op='load_weights'"
+    if rows := self.db.sql(query).fetchall():
+      with self.db:
+        for c in rows:
+          while c and not c.owner and (reply := self.rejection(c)):
+            if not self.complete_command(c.id, None, Completion(reply)):
+              break
+            c = self.queue.head(c.run)
     self.plan_due = monotonic() + TICK_MS / 1000
     return []
 
@@ -305,15 +305,17 @@ class Controller:
         busy_ms=charge.busy_ms if charge else 0,
         wait_ms=max(0, charge.started_ms - types.entry_sort_key(c.entry_id)[0]) if charge else 0,
       )
+      save = not c.sample and result.checkpoint and reply.ok
+      model = self.model(c.run) if gpu or save else None
       if gpu:
-        db.sql(BILL, (self.account(c.run), gpu))
+        db.sql(BILL, (model.billing_account(self.model), gpu))
       if c.sample and reply.stability:
         db.record_stability(reply.stability, time.time() + STABILITY_TTL, STABILITY_BYTES)
       if not c.sample:
         self.put_reply(c.id, reply)
         db.sql(SETTLE, delta | dict(gpu=gpu, run=c.run))
-        if result.checkpoint and reply.ok:
-          db.put_checkpoint(result.checkpoint, self.model(c.run))
+        if save:
+          db.put_checkpoint(result.checkpoint, model)
         if c.op == Op.DELETE_MODEL and reply.ok:
           self.delete_run(c.run, True)
         elif result.residency and result.residency.revision == key and owner:
@@ -486,10 +488,10 @@ class Controller:
         self.plan_due = 0.0
       plan = self.dispatch(node, boot_id, st)
       plan.release.update(commits)
-      if st.want_sweep and now >= self.sweep_due:
-        self.sweep_due = now + SWEEP_S
-        plan = replace(plan, sweep=self.live_versions())
-      return plan
+    if st.want_sweep and now >= self.sweep_due:
+      self.sweep_due = now + SWEEP_S
+      plan = replace(plan, sweep=self.live_versions())
+    return plan
 
   async def take(self, node: str, boot_id: str, st: NodeStatus, wait_ms: int = 0) -> NodePlan:
     with self.node_command(node, boot_id, register=True) as lease:
@@ -555,7 +557,7 @@ class Controller:
       self.peer_version = version
       keys = [key for key in self.waiters if isinstance(key, str)]
       if keys:
-        query = f"SELECT id FROM replies WHERE id IN (SELECT value FROM json_each(?)) AND {LIVE_REPLY}"
+        query = f"SELECT id FROM replies WHERE id IN (SELECT value FROM json_each(?)) AND NOT {EXPIRED_REPLY}"
         for req in self.db.column(query, (json.dumps(keys), time.time())):
           self.notify(req)
       if None in self.waiters and self.db.one("SELECT 1 FROM ready_trainers LIMIT 1"):
@@ -567,25 +569,33 @@ class Controller:
     now, mono = time.time(), monotonic()
     for sid in self.db.column("SELECT id FROM sessions WHERE active AND seen<=?", (now - SESSION_GRACE,)):
       self.end_session(sid)
-    with self.db as db:
-      if db.one(f"SELECT 1 FROM accounts WHERE ({UNSETTLED}) AND (service!=seen OR lag>0) LIMIT 1"):
-        service_budget(self, self.state(active=True), ())
-      db.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
-      if mono >= self.gc_due:
-        self.gc_due = mono + GC_S
-        db.sql(f"DELETE FROM replies WHERE NOT {LIVE_REPLY}", (now,))
-        for table in ("dedup", "stability"):
-          db.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
-        db.expire_transfers(now)
-        cutoff = now - SESSION_TTL
-        db.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
-        db.sql(
-          "DELETE FROM training_runs WHERE 0<deleted_at AND deleted_at<=? AND session_id NOT IN (SELECT id FROM sessions)",
-          (cutoff,),
-        )
-        self.queue.sample_replies.gc(now)
-        for rid, s in list(self.samplers.items()):
-          s.seen = {k: v for k, v in s.seen.items() if v[1] > now}
-          if 0 < s.deleted_at <= cutoff and not db.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
-            del self.samplers[rid]
+    unsettled = f"SELECT 1 FROM accounts WHERE ({UNSETTLED}) AND (service!=seen OR lag>0) LIMIT 1"
+    expired = "SELECT 1 FROM checkpoints WHERE expires_at<=? LIMIT 1"
+    if mono >= self.gc_due or self.db.one(unsettled) or self.db.one(expired, (now,)):
+      with self.db as db:
+        if db.one(unsettled):
+          service_budget(self, self.state(active=True), ())
+        db.sql("DELETE FROM checkpoints WHERE expires_at<=?", (now,))
+        if mono >= self.gc_due:
+          self.gc_due = mono + GC_S
+          db.sql(f"DELETE FROM replies WHERE {EXPIRED_REPLY}", (now,))
+          for table in ("dedup", "stability"):
+            db.sql(f"DELETE FROM {table} WHERE expires<=?", (now,))
+          db.expire_transfers(now)
+          cutoff = now - SESSION_TTL
+          db.sql(
+            "DELETE FROM custom_losses WHERE session_id IN (SELECT id FROM sessions WHERE NOT active AND seen<=?)",
+            (cutoff,),
+          )
+          db.sql("DELETE FROM sessions WHERE NOT active AND seen<=?", (cutoff,))
+          db.sql(
+            "DELETE FROM training_runs WHERE 0<deleted_at AND deleted_at<=? AND session_id NOT IN (SELECT id FROM sessions)",
+            (cutoff,),
+          )
+          self.queue.sample_replies.gc(now)
+          for rid, s in list(self.samplers.items()):
+            while s.seen and next(iter(s.seen.values()))[1] <= now:
+              s.seen.pop(next(iter(s.seen)))
+            if 0 < s.deleted_at <= cutoff and not db.one("SELECT 1 FROM sessions WHERE id=?", (s.model.session,)):
+              del self.samplers[rid]
     return self.reconcile()

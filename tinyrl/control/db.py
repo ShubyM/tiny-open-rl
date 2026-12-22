@@ -35,9 +35,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_session ON training_runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_owner ON training_runs(owner_node, owner_boot, owner_wid);
 CREATE INDEX IF NOT EXISTS idx_commands_run_seq ON commands(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_commands_owner ON commands(owner_node, owner_boot, owner_wid);
-CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id);
-CREATE INDEX IF NOT EXISTS idx_checkpoints_time ON checkpoints(time DESC, uri DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created DESC, id);
 CREATE INDEX IF NOT EXISTS idx_replies_expires ON replies(expires);
 CREATE INDEX IF NOT EXISTS idx_dedup_expires ON dedup(expires);
 CREATE INDEX IF NOT EXISTS idx_stability_expires ON stability(expires);
@@ -369,7 +367,7 @@ class DB(sqlite3.Connection):
     return {k: ref if isinstance(ref, bytes) else (ref, off, n) for k, ref, off, n in rows}
 
   def live_versions(self, sampler_versions):
-    with self:
+    with read_snapshot(self):
       # All durable roots are visible in the same transaction as the command payloads.
       roots = set(sampler_versions)
       query = """SELECT version FROM checkpoints
