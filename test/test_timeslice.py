@@ -9,6 +9,7 @@ from test.helpers import tiny
 from test.test_api import proto_body
 from tinyrl import wire
 from tinyrl.storage.store import Store
+from tinyrl.types import Run
 from tinyrl.workers.model import Model, local_tensor
 from tinyrl.workers.trainer import Trainer
 
@@ -96,7 +97,7 @@ class TestParking(unittest.TestCase):
         weights = sum(p.numel() * p.element_size() for p in model.runs["x"].params.values())
         before = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
-        trainer.load_run("x", version, optimizer=True, gradients=True)
+        trainer.load_run(Run("x", "tiny", 0), version, optimizer=True, gradients=True)
         self.assertLess(torch.cuda.max_memory_allocated() - before, weights * 2)
         self.assertTrue(all(t.device.type == "cpu" for t in model.adam_moments()))
         for parked in (False, True):

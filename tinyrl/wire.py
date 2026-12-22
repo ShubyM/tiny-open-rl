@@ -17,7 +17,6 @@ from tinyrl.proto import tinker_public_pb2 as pb
 assert sys.byteorder == "little", "the wire format is little endian"
 
 PROTO = "application/x-protobuf"
-JSON = "application/json"
 MASK_LOGPROB = -99999.0  # the SDK's logprob for a top-k slot that wasn't scored
 
 NUMPY_DTYPES = {pb.DTYPE_FLOAT32: np.float32, pb.DTYPE_INT64: np.int64, pb.DTYPE_INT32: np.int32}
@@ -281,9 +280,8 @@ def sample_options(body: dict) -> SampleJob:
   return msgspec.convert(options, type=SampleJob, strict=False)
 
 
-def sample_output(job: SampleJob | dict, out: Out, stability: list[bytes] | None = None) -> bytes:
+def sample_output(job: SampleJob, out: Out, stability: list[bytes] | None = None) -> bytes:
   """Sort each token head once for both the SDK and any stability record."""
-  job = msgspec.convert(job, type=SampleJob) if isinstance(job, dict) else job
   response = pb.SampleResponse()
   k = job.topk_sample
   recorded = max((len(row) for seq in out.seqs for row in seq.top if row), default=1) if stability is not None else 0

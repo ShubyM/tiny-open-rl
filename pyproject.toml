@@ -23,7 +23,7 @@ dependencies = [
 [project.optional-dependencies]
 worker = ["torch", "transformers>=5", "peft>=0.15", "safetensors", "nvtx; sys_platform != 'darwin'"]
 gcs = ["gcsfs"]
-testing = ["tinyrl[worker]", "httpx", "pyyaml", "ruff", "tabulate"]
+testing = ["tinyrl[worker]", "httpx", "pyyaml", "ruff"]
 
 [project.scripts]
 tinyrl-gateway = "tinyrl.api.gateway:main"

@@ -384,10 +384,8 @@ class Allocator:
     if not requests:
       return
     if local:
-      if not worker.observed.spec and not worker.claims:
-        self.controller.record_event(Ev.PLACED, {"proc": worker.id, "node": node, "rule": "place.new"})
       if not spec.sampler and run.worker is not worker:
-        self.controller.record_event(Ev.ASSIGNED, {"run": run.id, "proc": worker.id})
+        self.controller.record_event(Ev.ASSIGNED, run.id, proc=worker.id)
       state.procs[worker.id] = worker
     elif spec.sampler:
       self.planned.update(c.id for c in requests)

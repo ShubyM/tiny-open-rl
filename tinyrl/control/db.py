@@ -35,9 +35,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_session ON training_runs(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_owner ON training_runs(owner_node, owner_boot, owner_wid);
 CREATE INDEX IF NOT EXISTS idx_commands_run_seq ON commands(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_commands_owner ON commands(owner_node, owner_boot, owner_wid);
-CREATE INDEX IF NOT EXISTS idx_checkpoints_run ON checkpoints(run_id);
-CREATE INDEX IF NOT EXISTS idx_checkpoints_time ON checkpoints(time DESC, uri DESC);
-CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created DESC, id);
 CREATE INDEX IF NOT EXISTS idx_replies_expires ON replies(expires);
 CREATE INDEX IF NOT EXISTS idx_dedup_expires ON dedup(expires);
 CREATE INDEX IF NOT EXISTS idx_stability_expires ON stability(expires);
@@ -268,12 +266,6 @@ class DB(sqlite3.Connection):
     self.add_trainer(run, checkpoint.time, "saved")
     return self.put_checkpoint(checkpoint, run)
 
-  def checkpoint_rows(self, run=None, *, now=None):
-    where = " AND c.run_id=:run" if run is not None else ""
-    order = "c.time,c.rowid" if run is not None else "c.time DESC,c.uri DESC"
-    query = f"SELECT c.* FROM checkpoints c WHERE {VISIBLE_CHECKPOINT}{where} ORDER BY {order}"
-    return self.sql(query, {"run": run, "now": time.time() if now is None else now})
-
   def _checkpoint(self, uri, operation, **params):
     parse_uri(uri)
     query = f"{operation} WHERE uri=:uri AND {VISIBLE_CHECKPOINT}"
@@ -347,11 +339,8 @@ class DB(sqlite3.Connection):
         shutil.rmtree(self.drafts / token, ignore_errors=True)
 
   def pin_transfer(self, token, version, expires, files=None):
-    if expires:
-      data = json.dumps(files) if files is not None else None
-      self.sql("INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)", (token, version, expires, data))
-    else:
-      self.sql("DELETE FROM transfers WHERE token=?", (token,))
+    data = json.dumps(files) if files is not None else None
+    self.sql("INSERT OR REPLACE INTO transfers VALUES (?,?,?,?)", (token, version, expires, data))
 
   def record_stability(self, entries, expires, budget):
     start = end = self.scalar("SELECT start_byte+max(1,length) FROM stability ORDER BY start_byte DESC LIMIT 1") or 0
@@ -369,7 +358,7 @@ class DB(sqlite3.Connection):
     return {k: ref if isinstance(ref, bytes) else (ref, off, n) for k, ref, off, n in rows}
 
   def live_versions(self, sampler_versions):
-    with self:
+    with read_snapshot(self):
       # All durable roots are visible in the same transaction as the command payloads.
       roots = set(sampler_versions)
       query = """SELECT version FROM checkpoints

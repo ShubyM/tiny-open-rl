@@ -12,7 +12,8 @@ from tinyrl.control.db import DB
 from tinyrl.proto import tinker_public_pb2 as pb
 from tinyrl.storage.store import Store
 from tinyrl.types import Cmd, Completion, Op, Role, Run
-from tinyrl.workers.sampler import Out, Sampler, Seq
+from tinyrl.wire import Out, Seq
+from tinyrl.workers.sampler import Sampler
 
 
 class TestSampleProvenance(unittest.IsolatedAsyncioTestCase):

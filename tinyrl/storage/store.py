@@ -5,7 +5,6 @@ is in progress. Publishing the manifest last makes the entire version visible to
 from __future__ import annotations
 
 import http.server
-import io
 import json
 import math
 import os
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
   import torch
   from torch import Tensor
 
-from tinyrl.helpers import cache_key, cached_directory, directory_lock, getenv, logger, publish_directory, span
+from tinyrl.helpers import cache_key, cached_directory, directory_lock, getenv, logger, publish_directory
 
 CKPT = getenv("CKPT", "/tmp/tinyrl")
 CKPT_CACHE = getenv("CKPT_CACHE", "/tmp/tinyrl-cache")
@@ -58,12 +57,8 @@ def tensor_layout(dtype: torch.dtype) -> tuple[str, int]:
 
 def header(path: str | Path) -> dict:
   with open(path, "rb") as f:
-    return read_header(f)
-
-
-def read_header(f) -> dict:
-  n = int.from_bytes(f.read(8), "little")
-  return json.loads(json.loads(f.read(n)).get("__metadata__", {}).get("meta", "{}"))
+    n = int.from_bytes(f.read(8), "little")
+    return json.loads(json.loads(f.read(n)).get("__metadata__", {}).get("meta", "{}"))
 
 
 def parallel(fn, *xs):
@@ -257,7 +252,6 @@ class Store:
             shutil.copy2(source / name, folder / name)
     self.upload_version(version)
 
-  @span("store.put")
   def put(self, tensors: dict[str, Tensor], meta: dict | None = None, *, version: str | None = None) -> str:
     with self.writing(version) as (folder, ref):
       self.write_checkpoint_files(folder, tensors, meta or {})
@@ -269,9 +263,6 @@ class Store:
     if durable and self.remote:
       self.upload_version(ref.partition("@")[0])
     return ref
-
-  def get_blob(self, reference: str) -> bytes:
-    return self.read_cached(reference, lambda folder: (folder / "blob.bin").read_bytes())
 
   def read_stability(self, records):
     """Map each object once per rank. Each sequence keeps its slice alive through cache eviction."""
@@ -386,17 +377,6 @@ class Store:
   def weight_files(self, version: str) -> list[Path]:
     return self.read_cached(version, lambda folder: sorted(folder.glob("*.safetensors")))
 
-  def read_meta(self, reference: str) -> dict:
-    def read(folder, fs, prefix, names):
-      first = sorted(n for n in names if n.endswith(".safetensors"))[0]
-      # Peers stream over HTTP without range support.
-      block_size = 0 if prefix.startswith(("http://", "https://")) else 8192
-      with io.BufferedReader(fs.open(f"{prefix}/{first}", "rb", block_size=block_size)) as f:
-        return read_header(f)
-
-    return self.read_files(reference, lambda folder: header(sorted(folder.glob("*.safetensors"))[0]), read)
-
-  @span("store.get")
   def get(self, version: str) -> tuple[dict[str, Tensor], dict]:
     return read_checkpoint(self.weight_files(version))
 

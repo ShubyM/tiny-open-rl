@@ -6,9 +6,13 @@ import sys
 import token
 import tokenize
 
-from tabulate import tabulate
-
-CODE_TOKENS = (token.OP, token.NAME, token.NUMBER, token.STRING)
+CODE_TOKENS = (
+  token.OP,
+  token.NAME,
+  token.NUMBER,
+  token.STRING,
+  *(getattr(token, name) for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END") if hasattr(token, name)),
+)
 
 
 def is_docstring(t: tokenize.TokenInfo) -> bool:
@@ -39,7 +43,12 @@ def stats(base: str = ".") -> list[list]:
 
 if __name__ == "__main__":
   table = stats(sys.argv[1] if len(sys.argv) > 1 else ".")
-  print(tabulate(table, headers=["Name", "Lines", "Tokens/Line"], floatfmt=".1f") + "\n")
+  width = max(len("Name"), *(len(row[0]) for row in table))
+  print(f"{'Name':<{width}}  {'Lines':>5}  {'Tokens/Line':>11}")
+  print(f"{'-' * width}  -----  -----------")
+  for name, lines, ratio in table:
+    print(f"{name:<{width}}  {lines:5d}  {ratio:11.1f}")
+  print()
 
   total = sum(row[1] for row in table)
   print(f"total lines: {total}")

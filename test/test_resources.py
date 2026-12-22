@@ -14,6 +14,7 @@ import httpx
 
 from tinyrl.api.gateway import app
 from tinyrl.control.controller import Controller
+from tinyrl.control.samples import SamplingSession
 from tinyrl.storage.store import Store
 from tinyrl.types import Checkpoint, Completion, Ev, NodeStatus, Role, Run
 
@@ -319,13 +320,13 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
       for sid in ("z", "a"):
         self.controller.db.heartbeat_session(sid, {"old": 2})
         self.controller.db.sql("UPDATE sessions SET created=1,seen=1 WHERE id=?", (sid,))
-      self.controller.insert_model(Run("trainer", "model", 8, "a"), 1.0)
-      self.controller.insert_model(Run("sampler", "model", 0, "a", role=Role.SAMPLER), 1.0)
+      self.controller.db.add_trainer(Run("trainer", "model", 8, "a"), 1.0)
+      self.controller.samplers["sampler"] = SamplingSession(Run("sampler", "model", 0, "a", role=Role.SAMPLER), 1.0)
       for name in ("c", "a", "b", "expired"):
         record = Checkpoint(f"tinker://trainer/weights/path/{name}", name, 3, 10.0, 1.0 if name == "expired" else None)
         self.controller.db.put_checkpoint(record)
-    self.controller.record_event(Ev.RUN_CREATED, {"run": "trainer"})
-    self.controller.record_event(Ev.RUN_CREATED, {"run": "other"})
+    self.controller.record_event(Ev.RUN_CREATED, "trainer")
+    self.controller.record_event(Ev.RUN_CREATED, "other")
     self.assertEqual((await self.http.get("sessions")).json(), {"sessions": ["a", "z"]})
     doc = (await self.http.get("sessions/a")).json()
     self.assertEqual(
@@ -372,8 +373,8 @@ class TestResources(unittest.IsolatedAsyncioTestCase):
     remote = Controller(str(self.path / "tinyrl.db"))
     self.addAsyncCleanup(remote.aclose)
     with remote.db:
-      remote.insert_model(Run("r", "old", 4, lora={"alpha": 32}), 1.0)
-      remote.insert_model(Run("sid-9", "existing", 2), 1.0)
+      remote.db.add_trainer(Run("r", "old", 4, lora={"alpha": 32}), 1.0)
+      remote.db.add_trainer(Run("sid-9", "existing", 2), 1.0)
       remote.db.put_checkpoint(c)
     query = {
       "source_path": c.uri,

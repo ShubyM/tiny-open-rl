@@ -15,7 +15,7 @@ SCHEDULER = "tinyrl/control/scheduler.py"
 CONTROLLER = "tinyrl/control/controller.py"
 FAIRNESS = "tinyrl/control/fairness.py"
 ACCOUNTING = "tinyrl/workers/accounting.py"
-ORDER = "test.test_scheduler.TestLocalQuantum"
+ORDER = "test.test_grants.TestLocalQuantum"
 BILLING = "test.test_accounting.TestAccounting"
 CLAIM = (
   "test.test_controller.TestController.test_reaped_boot_id_is_fenced_and_gets_reset_without_overwriting_checkpoint"

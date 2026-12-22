@@ -40,7 +40,6 @@ class TestStore(unittest.TestCase):
     saved = saver.put({"w": torch.ones(4)}, {"lora": True, "config": {"r": 4}})
     saver.upload_pending_saves()  # what start() does in the background
 
-    self.assertEqual(loader.read_meta(saved), {"lora": True, "config": {"r": 4}})
     self.assertFalse(os.path.exists(f"{loader.cache}/{saved}"))
     folder, version = loader.local_folder(saved)
     self.assertEqual(sorted(os.listdir(folder)), ["adapter_config.json", "adapter_model.safetensors"])
@@ -98,7 +97,7 @@ class TestStore(unittest.TestCase):
           truncated.wait(0.2)
           publish.set()
           one.result(5)
-          self.assertEqual(reader.get_blob(version), payload)
+          self.assertEqual(bytes(reader.read_stability({"b": (version, 0, len(payload))})["b"]), payload)
         finally:
           publish.set()
           finish.set()
@@ -110,7 +109,7 @@ class TestStore(unittest.TestCase):
       reader = Store(f"file://{tmp}/bucket", cache=f"{tmp}/reader")
       writer.peer = "127.0.0.1:9"
       ref = writer.put_blob(b"stability-bytes", durable=True)
-      self.assertEqual(reader.get_blob(ref), b"stability-bytes")
+      self.assertEqual(bytes(reader.read_stability({"b": (ref, 0, 15)})["b"]), b"stability-bytes")
 
   def test_roundtrips_contiguous_and_non_contiguous_tensors(self):
     store = Store(root=tempfile.mkdtemp())
@@ -250,10 +249,6 @@ class TestStore(unittest.TestCase):
     self.assertTrue(torch.equal(loader.get(version)[0]["w"], torch.ones(4)))
 
   def test_another_node_copies_a_save_from_the_node_that_made_it_before_it_uploads(self):
-    from unittest.mock import patch
-
-    from fsspec.implementations.http import HTTPStreamFile
-
     root = f"memory://tinyrl-test/{uuid.uuid4()}"
     saver, loader = Store(root, cache=tempfile.mkdtemp()), Store(root, cache=tempfile.mkdtemp())
     saver.start()
@@ -264,10 +259,6 @@ class TestStore(unittest.TestCase):
     meta["labels"] = "x" * (64 * 1024)  # The metadata spans several normal range blocks.
     versions = [saver.put({"w": w * step}, meta) for step in range(2)]
     self.assertFalse(saver.fs.exists(f"{saver.base}/objects"))
-    # Streaming HTTP may return a short read even when the connection is healthy.
-    read = HTTPStreamFile.read
-    with patch.object(HTTPStreamFile, "read", lambda src, n=-1: read(src, min(n, 4096))):
-      self.assertEqual(loader.read_meta(versions[0]), meta)
     self.assertIsNone(loader.cached_folder(versions[0]))
     folder, version = loader.local_folder(versions[1])
     self.assertEqual(version, versions[1].partition("@")[0])
@@ -363,7 +354,7 @@ class TestStore(unittest.TestCase):
       with patch.object(store.fs, "exists", side_effect=check_bucket):
         with directory_lock(local):
           (local / "blob.bin").unlink()
-          result = pool.submit(store.get_blob, version)
+          result = pool.submit(lambda: bytes(store.read_stability({"b": (version, 0, len(payload))})["b"]))
           result.add_done_callback(lambda _: checked.set())
           self.assertTrue(checked.wait(3))
           shutil.rmtree(local)

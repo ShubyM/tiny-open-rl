@@ -4,15 +4,15 @@ import time
 import unittest
 import uuid
 
-import torch
-from transformers import LlamaConfig, LlamaForCausalLM
-
 from tinyrl.control.controller import Controller
 from tinyrl.types import Checkpoint
 
 
-def tiny(name: str = "") -> LlamaForCausalLM:
+def tiny(name: str = ""):
   """A two layer Llama with random weights: the same every time, and nothing to download."""
+  import torch
+  from transformers import LlamaConfig, LlamaForCausalLM
+
   torch.manual_seed(0)
   config = LlamaConfig(
     vocab_size=96,
@@ -121,7 +121,7 @@ class FakeEngine:
     pass
 
   async def sample(self, job: dict, name: str | None):
-    from tinyrl.workers.sampler import Out, Seq
+    from tinyrl.wire import Out, Seq
 
     tokens = [(job["prompt"][-1] + 1 + i) % 32 for i in range(job["max_tokens"])]
     top = [{t: -1.0, 0: -2.0} for t in tokens]
@@ -146,8 +146,10 @@ class TinyEngine(FakeEngine):
     self.files[name] = sorted(Path(path).glob("*.safetensors"))
 
   async def sample(self, job, name):
+    import torch
+
     from tinyrl.types import Run
-    from tinyrl.workers.sampler import Out, Seq
+    from tinyrl.wire import Out, Seq
 
     model = self.base
     if name:

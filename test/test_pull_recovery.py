@@ -149,7 +149,7 @@ time.sleep(60)
       first.cancel()
       await asyncio.gather(first, return_exceptions=True)
       self.assertFalse(second.done())
-      self.assertEqual(worker.observe(0).current, (0,))
+      self.assertEqual(worker.observe(0, {}).current, (0,))
     finally:
       ready.set()
       await second
@@ -175,7 +175,7 @@ time.sleep(60)
     )
     self.node.apply(NodePlan([other, self.grant("third", (0,)), self.grant("bad", (1, 2))]))
     self.assertEqual(set(self.node.workers), {"first", "other"})
-    self.assertEqual(self.node.workers["other"].observe(0).current, (0,))
+    self.assertEqual(self.node.workers["other"].observe(0, {}).current, (0,))
 
   async def test_failed_spawn_terminates_the_claim_with_its_original_error(self):
     self.node.open_model = Mock(side_effect=OSError("launcher failed"))
@@ -210,7 +210,7 @@ time.sleep(60)
     self.assertTrue(await self.node.step_once())
     await close_started.wait()
     try:
-      self.assertEqual(worker.observe(0).current, (0,))
+      self.assertEqual(worker.observe(0, {}).current, (0,))
       self.node.apply(NodePlan([other]))
       self.assertNotIn("other", self.node.workers)
     finally:

@@ -141,9 +141,9 @@ def install_resources(api: APIRouter, controller, *, store=None):
     runs = set((await session(session_id))["runs"])
     instant = dict(cat="tinyrl", ph="i", pid=session_id)
     events = [
-      dict(instant, name=e.kind, ts=int(e.t * 1e6), tid=e.body.get("run", "session"), args=e.body)
+      dict(instant, name=e.kind, ts=int(e.t * 1e6), tid=e.body["run"], args=e.body)
       for e in controller.events
-      if e.body.get("run") in runs or e.body.get("session") == session_id
+      if e.body["run"] in runs
     ]
     return {"traceEvents": events}
 
@@ -169,11 +169,11 @@ def install_resources(api: APIRouter, controller, *, store=None):
   async def all_checkpoints(limit: int = 100, offset: int = 0):
     return queries.checkpoints(db, limit=limit, offset=offset)
 
-  @api.post("/checkpoints/search", name="search")
+  @api.post("/checkpoints/search")
   async def search_checkpoints(req: dict = Body({})):
     return queries.search_checkpoints(db, req)
 
-  @api.post("/sessions/search", name="search")
+  @api.post("/sessions/search")
   async def search_sessions(req: dict = Body({})):
     return queries.search_sessions(db, req)
 
