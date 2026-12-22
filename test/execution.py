@@ -5,12 +5,10 @@ import asyncio
 from test.helpers import FakeEngine, tiny
 from tinyrl.control import scheduler
 from tinyrl.node import NodeDaemon
-from tinyrl.workers.model import Model
-from tinyrl.workers.trainer import Trainer
 
 
 class InlineProcess:
-  def __init__(self, trainer: Trainer):
+  def __init__(self, trainer):
     self.trainer, self.proc, self.closed, self.pid = trainer, self, False, None
 
   async def call(self, method, *args):
@@ -45,6 +43,9 @@ class TestNode(NodeDaemon):
     self.processes, self.samplers = {}, {}
 
   def open_trainer(self, worker_id, width, env):
+    from tinyrl.workers.model import Model
+    from tinyrl.workers.trainer import Trainer
+
     process = InlineProcess(Trainer(Model(self.default_model), self.store))
     self.processes[worker_id] = process
     return process

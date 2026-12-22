@@ -1,11 +1,13 @@
 import unittest
 from collections import Counter
 from dataclasses import replace
+from unittest import mock
 
 from tinyrl.control.controller import Controller, Node
+from tinyrl.control.fairness import Budget, admit_samples, rank_runs
 from tinyrl.control.queue import Sample
-from tinyrl.control.scheduler import QUANTUM_MS, WorkerSlot, service_budget
-from tinyrl.types import MAX_SEQS, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
+from tinyrl.control.scheduler import QUANTUM_MS, Allocator, WorkerSlot, service_budget
+from tinyrl.types import MAX_SEQS, Cmd, LocalWorker, NodeStatus, Op, Role, Run, WorkerSpec
 
 
 def inventory(test, *, accounts=None, specs=None, backlogs=None, nodes=None):
@@ -193,3 +195,67 @@ class TestNodePull(unittest.IsolatedAsyncioTestCase):
     status = replace(status, workers={sampler.worker: replace(observed, holding=(first, second))})
     plan = await self.controller.take("node", "boot", status)
     self.assertFalse(any(g.work for g in plan.grants))
+
+
+class TestLocalQuantum(unittest.TestCase):
+  def test_ready_runs_share_service_even_when_commands_have_different_costs(self):
+    heads = [Cmd(run, "1-0", Op.FORWARD_BACKWARD, b"") for run in ("slow", "fast")]
+    service = {"slow": 0.0, "fast": 0.0}
+    for _ in range(11):
+      run = rank_runs(heads, service.__getitem__)[0].run
+      service[run] += 10 if run == "slow" else 1
+    self.assertEqual(service, {"slow": 10.0, "fast": 10.0})
+
+  def test_equal_service_uses_numeric_stream_arrival_order(self):
+    heads = [
+      Cmd("later", "10-0", Op.OPTIM_STEP, b""),
+      Cmd("same_ms_later", "9-10", Op.OPTIM_STEP, b""),
+      Cmd("first", "9-2", Op.OPTIM_STEP, b""),
+    ]
+    self.assertEqual([c.run for c in rank_runs(heads, lambda _: 0)], ["first", "same_ms_later", "later"])
+
+  def test_account_lag_precedes_run_service_and_arrival(self):
+    controller = inventory(self, nodes={"node": 1}, accounts={"current": "alice", "save": "alice", "waiting": "bob"})
+    for run in ("current", "save", "waiting"):
+      controller.submit_command(run, Op.OPTIM_STEP, {})
+    controller.db.sql("UPDATE training_runs SET fair_ms=1000 WHERE id='waiting'")
+    controller.db.sql("INSERT INTO accounts(id,service,seen,lag) VALUES('alice',110,100,10),('bob',0,0,5)")
+    allocator = Allocator(controller, "node")
+    self.assertEqual(next(allocator.turns(Counter())).id, "waiting")
+    self.assertEqual(controller.state().describe(controller.nodes)["lag"], {"alice": 5, "bob": 10})
+    # Drift smaller than the scheduler's precision still breaks ties by run service and numeric arrival.
+    controller.db.sql("UPDATE accounts SET lag=CASE WHEN id='bob' THEN 1e-12 ELSE 0 END")
+    self.assertEqual(next(Allocator(controller, "node").turns(Counter())).id, "current")
+
+  def test_continuous_sampler_saves_share_a_trainer_with_training_work(self):
+    heads = [Cmd("saving", "1-0", Op.SAVE_WEIGHTS_FOR_SAMPLER, b""), Cmd("training", "2-0", Op.OPTIM_STEP, b"")]
+    service = {"saving": 0, "training": 0}
+    for _ in range(12):
+      run = rank_runs(heads, service.__getitem__)[0].run
+      service[run] += 3 if run == "saving" else 1
+    self.assertEqual(service, {"saving": 9, "training": 9})
+
+  def test_sampler_wave_obeys_account_and_version_limits_and_rotates_within_them(self):
+    queues = {
+      run: [Cmd(run, f"{i}-{j}", Op.SAMPLE, b"{}") for j in range(3)] for i, run in enumerate(("a1", "a2", "a3", "b1"))
+    }
+    versions = {"a1": "v1", "a2": "v1", "a3": "v2", "b1": "v1"}
+    rows = {r: [Sample(r, cmd.entry_id, cmd.body, cmd.cost, versions[r], 0) for cmd in q] for r, q in queues.items()}
+    heads = [q[0] for q in rows.values()]
+
+    def admit(n, credit=None):
+      with mock.patch("tinyrl.types.MAX_SEQS", n), mock.patch("tinyrl.types.MAX_LORAS", 1):
+        items = admit_samples(
+          heads,
+          lambda h: rows[h.run],
+          lambda r: r[0],
+          Budget({"a": 1, "b": 1}, credit or {}),
+          lambda _: 0,
+          WorkerSpec(Role.SAMPLER, lora=True),
+          [],
+          n,
+        )
+      return [c.run for c in items]
+
+    self.assertEqual(admit(4), ["a1", "b1", "a2", "b1"])
+    self.assertEqual(admit(3, {"a": -2}), ["b1", "b1", "a1"])
